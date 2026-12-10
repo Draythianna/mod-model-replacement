@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.4
+
+- About 780 more characters have a name. Models the Appearance Menu list only calls "Man 123" or
+  "Woman 123" now show a readable label ("Chart Bachelor", "Police Dispatch MC", "Winery Staff
+  Casual, young"), including workers and story characters that had only a kind. Those labels have
+  no game model name, so the details line shows just the model hash for them.
+- Fixed labels: acronyms ("DJ Pretzel", "Club VIP Guest", "BJ", "Armored SWAT"), "Dr. Bill",
+  "Dre'Quan", "Hammer Lady", and the two main characters ("Lucia Caminos", "Jason Duval").
+- Two nearby models that shared the same label and gender are now numbered ("Local Beach Pop #3").
+- Fixed: the details line for a nearby character no longer shows an empty "Game name" for models
+  that only have a label.
+- The README explains how the ped name table works and how to add names.
+
 ## v0.3.3
 
 - Fixed: replacing a character picked with Pick nearby character (with Lucia, Mandy or any model)

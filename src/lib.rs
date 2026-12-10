@@ -52,7 +52,7 @@ mod ped_tex;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.3";
+pub const MOD_VERSION: &str = "0.3.4";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -3716,8 +3716,11 @@ impl ReplaceMenu {
                 desc.push_str(". Placed by the world at an activity spot (dancing, smoking, sitting, working...)");
             }
             match info.and_then(|i| i.name) {
-                Some((_, game)) => desc.push_str(&format!(". Game name {game}, model {:016X}", model.hash())),
-                None => desc.push_str(&format!(". Model {:016X}", model.hash())),
+                // Some labels have no game name (it isn't known): don't print an empty one.
+                Some((_, game)) if !game.is_empty() => {
+                    desc.push_str(&format!(". Game name {game}, model {:016X}", model.hash()))
+                }
+                _ => desc.push_str(&format!(". Model {:016X}", model.hash())),
             }
             desc.push_str(". Select to make it the replace target.");
             let mut detail = tags.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
@@ -4606,8 +4609,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_version_is_0_3_3() {
-        assert_eq!(MOD_VERSION, "0.3.3");
+    fn mod_version_is_0_3_4() {
+        assert_eq!(MOD_VERSION, "0.3.4");
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -4640,6 +4643,9 @@ mod tests {
         assert!(ped_names::NAMED.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(ped_names::UNNAMED.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(ped_names::NAMED.iter().all(|e| (e.2 as usize) < ped_names::KINDS.len() && !e.3.is_empty()));
+        // A hash is either named or kind-only, never both, and search only reads ASCII.
+        assert!(ped_names::UNNAMED.iter().all(|u| ped_names::NAMED.binary_search_by_key(&u.0, |e| e.0).is_err()));
+        assert!(ped_names::NAMED.iter().all(|e| e.3.is_ascii() && e.3.trim() == e.3));
         assert_eq!(ped_info(Model::from_hash(0)), None);
         let find = |game: &str| ped_names::NAMED.iter().find(|e| e.1 == game).map(|e| Model::from_hash(e.0)).unwrap();
         let mario = find("cs_mario_the_dancer");
