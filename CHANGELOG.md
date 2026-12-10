@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.4
+
+- Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
+- Shorter page title so it fits: "Replace With Game Model".
+
 ## v0.3.3
 
 - Fixed: replacing a character picked with Pick nearby character (with Lucia, Mandy or any model)

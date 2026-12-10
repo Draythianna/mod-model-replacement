@@ -52,7 +52,7 @@ mod ped_tex;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.3";
+pub const MOD_VERSION: &str = "0.3.4";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -3905,7 +3905,7 @@ impl ReplaceMenu {
             Row::submenu("Appearance Menu preset...")
                 .description("A look you saved with the Appearance Menu mod: its character wearing its clothes."),
         );
-        Page::new(PAGE_TO_INGAME, "Replace With In-Game Model", rows)
+        Page::new(PAGE_TO_INGAME, "Replace With Game Model", rows)
     }
 
     fn to_glb_page(&mut self) -> Page {
@@ -4606,8 +4606,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_version_is_0_3_3() {
-        assert_eq!(MOD_VERSION, "0.3.3");
+    fn mod_version_is_0_3_4() {
+        assert_eq!(MOD_VERSION, "0.3.4");
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
