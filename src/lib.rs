@@ -54,7 +54,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.6";
+pub const MOD_VERSION: &str = "0.3.8";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -4725,8 +4725,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_version_is_0_3_6() {
-        assert_eq!(MOD_VERSION, "0.3.6");
+    fn mod_version_matches_the_package() {
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
