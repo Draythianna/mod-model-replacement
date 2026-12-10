@@ -1,7 +1,7 @@
 [package]
 name = "viper-model-replacement"
 description = "VIper model replacement and character swap: replace any ped, vehicle, or object with another in-game model (model -> model swaps, forced outfits, Appearance Menu presets, copy the nearest NPC) or an external .glb / .vrm 3D mesh."
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "LGPL-2.1-or-later"
 publish = false
@@ -14,8 +14,8 @@ name = "viper_model_replacement"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { git = "https://github.com/viper-community/viper", rev = "9d713180032fe0e8c0526cc70cae094373c81bb5" }
-viper-rt = { git = "https://github.com/viper-community/viper", rev = "9d713180032fe0e8c0526cc70cae094373c81bb5" }
+viper = { git = "https://github.com/viper-community/viper", rev = "8711262fd0f5dbda36cbc002e8b427cdc264e93d" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "8711262fd0f5dbda36cbc002e8b427cdc264e93d" }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 zune-jpeg = { version = "0.5", default-features = false }
 

@@ -52,7 +52,7 @@ mod ped_tex;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.4";
+pub const MOD_VERSION: &str = "0.3.5";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
