@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.9
+
+- **Controller menus**: this mod's menu now works with a controller, a native DualSense included. Press **L3 + R3** to open it (with several mods, pick it in the "VIper Mods" list); the D-pad or left stick moves, A / Cross selects, B / Circle goes back, LB / RB change pages, and L3 + R3 closes it. `[viper] pad_menu = false` in its settings turns this off (VIper aa18256e).
+
 ## v0.3.8
 
 - **Apply / Restore say what they do**: the launcher closes while the game runs, so these buttons save your replacements (or the original models) for the next game launch. To change models while you play, open the mod's in-game menu (F8 by default); the status line names your menu key.
