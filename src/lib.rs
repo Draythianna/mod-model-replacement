@@ -8,6 +8,10 @@
 //!   (with live scale, Z-offset, procedural skeletal animation rig, ground contact shadow,
 //!   in-vehicle skip, and line-of-sight occlusion culling).
 //!
+//! A character picked nearby (Pick nearby character) is replaced where it stands: a new character
+//! of the replacement model takes its place and its clothes, since a model redirect only changes
+//! the characters the game makes afterwards.
+//!
 //! **F8** opens the in-game Model Replacement menu. Besides picking a target and a replacement it
 //! can copy the nearest NPC (model and clothes), put a look saved with the Appearance Menu mod on
 //! the replaced character (its character, clothes and body, read from that mod's
@@ -48,7 +52,7 @@ mod ped_tex;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.2";
+pub const MOD_VERSION: &str = "0.3.3";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -435,6 +439,15 @@ struct FrontendState {
     /// config poll so it wins over the config file like it does at startup.
     saved: Option<SavedSwap>,
     first_toml_poll: bool,
+    /// The picked character changed in place ([`FrontendState::tick_entity_swap`]) that still
+    /// gets its forced clothes, and when (game ms, after its own outfit has gone on).
+    entity_dress: Option<(ScriptHandle, u64)>,
+    /// The picked character and the forced clothes it was last dressed in.
+    entity_dressed: Option<(ScriptHandle, ForcedClothing)>,
+    /// The picked character (and model) that couldn't be changed: not tried again.
+    swap_failed: Option<(ScriptHandle, Model)>,
+    /// Frames until the next in-place check.
+    swap_timer: u32,
 }
 
 impl FrontendState {
@@ -1469,6 +1482,10 @@ pub fn register(m: &mut Mod) {
         fallback_instances: Vec::new(),
         saved: None,
         first_toml_poll: true,
+        entity_dress: None,
+        entity_dressed: None,
+        swap_failed: None,
+        swap_timer: 0,
     }));
 
     let st = shared.clone();
@@ -1506,6 +1523,7 @@ pub fn register(m: &mut Mod) {
             }
             s.tick_vehicle(g);
             s.tick_player_keep(g);
+            s.tick_entity_swap(g);
             s.npcs.tick(g);
             if s.native_dump {
                 s.native_dump = false;
@@ -1905,6 +1923,109 @@ impl FrontendState {
     }
 }
 
+/// How long a character changed in place wears its model's own outfit before the forced clothes.
+const ENTITY_DRESS_MS: u64 = 1_500;
+
+impl FrontendState {
+    /// Changes the picked character (a [`Target::Entity`] rule with an in-game model) in place: a
+    /// redirect only changes the characters the game makes from then on, so the one standing there
+    /// is replaced by a new character of the model at its spot, which then wears the forced
+    /// clothes. The rule follows the new character, so picking another model changes it again.
+    fn tick_entity_swap(&mut self, g: &Game<'_>) {
+        self.swap_timer = self.swap_timer.saturating_sub(1);
+        if self.swap_timer > 0 || !self.replacer.is_enabled() {
+            return;
+        }
+        self.swap_timer = 6;
+        let Some(Rule { target: Target::Entity(h), replacement: Replacement::InGame { model: to, clothing } }) =
+            self.replacer.rules().first()
+        else {
+            self.entity_dress = None;
+            return;
+        };
+        let (h, to, clothing) = (*h, *to, clothing.clone());
+        let Some(old) = g.ped_from_handle(h) else { return };
+        if old.model().ok() == Some(to) {
+            // Dressed once its own outfit is on (a new character), or at once when only the
+            // clothes changed (e.g. a preset of the model it already is).
+            let due = match self.entity_dress {
+                Some((dh, at)) if dh == h => g.now_ms() >= at,
+                _ => true,
+            };
+            let dressable = matches!(clothing, ForcedClothing::Items(_) | ForcedClothing::OutfitHash(_));
+            if due && dressable && self.entity_dressed.as_ref() != Some(&(h, clothing.clone())) {
+                self.entity_dress = None;
+                dress_ped(g, &old, &clothing);
+                self.entity_dressed = Some((h, clothing));
+            }
+            return;
+        }
+        if self.swap_failed == Some((h, to)) {
+            return;
+        }
+        let fail = |s: &mut Self, why: &str| {
+            s.swap_failed = Some((h, to));
+            viper::log!("model-replacement: picked character not changed: {why}");
+            let _ = g.notify(&format!("Can't change this character: {why}"));
+        };
+        if g.player().ok().and_then(|p| p.entity().handle().ok()) == Some(h) {
+            return fail(self, "it's you (use Current player model as the target)");
+        }
+        if old.vehicle().ok().flatten().is_some() {
+            return fail(self, "they're in a vehicle; pick them again once they're on foot");
+        }
+        let (Ok(pos), Ok(heading)) = (old.position(), old.heading()) else { return };
+        let new = match g.spawn_ped(to, pos, heading) {
+            Ok(p) => p,
+            Err(Error::ModelStreaming) => return,
+            Err(e) => return fail(self, &format!("{e}")),
+        };
+        let Ok(new_h) = new.entity().handle() else {
+            let _ = new.entity().delete();
+            return fail(self, "the new character has no handle");
+        };
+        if let Err(e) = old.entity().delete() {
+            // A mission's character stays: hide it instead.
+            viper::log!("model-replacement: original character kept hidden ({e})");
+            let _ = old.set_alpha(0);
+        }
+        let _ = new.wander();
+        if let Some(rule) = self.replacer.rules_mut().first_mut() {
+            rule.target = Target::Entity(new_h);
+        }
+        self.entity_dress = Some((new_h, g.now_ms() + ENTITY_DRESS_MS));
+        viper::log!("model-replacement: picked character changed in place -> {}", model_label(to));
+    }
+}
+
+/// Dresses one character in forced clothes (items or an outfit); a model's own outfit is already on.
+fn dress_ped(g: &Game<'_>, ped: &Ped<'_>, clothing: &ForcedClothing) {
+    let items: Vec<Item> = match clothing {
+        ForcedClothing::Items(v) => v.clone(),
+        ForcedClothing::OutfitHash(i) => vec![*i],
+        _ => return,
+    };
+    let Ok(outfit) = Outfit::new(g) else { return };
+    let added = items.iter().filter(|&&i| outfit.add(g, i).is_ok()).count();
+    if added == 0 {
+        outfit.release(g);
+        viper::log!("model-replacement: none of the {} pieces fit the picked character", items.len());
+        return;
+    }
+    let res = outfit.apply(g, ped, move |g, r| {
+        outfit.release(g);
+        match r {
+            Ok(()) => viper::log!("model-replacement: picked character dressed ({added} pieces)"),
+            Err(e) => viper::log!("model-replacement: dressing the picked character failed: {e}"),
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        outfit.release(g);
+        viper::log!("model-replacement: dressing the picked character failed: {e}");
+    }
+}
+
 /// The swap saved with "Save settings" (store keys `swap.*`), loaded on startup.
 #[derive(Clone, Debug, Default)]
 struct SavedSwap {
@@ -2128,6 +2249,8 @@ fn force_clothing(st: &Rc<RefCell<FrontendState>>, g: &Game<'_>, clothing: Force
 /// The Appearance Menu mod's package (its folder under `mods\`) and its presets folder.
 const AM_PACKAGE: &str = "viper_appearance_menu";
 const AM_PRESETS: &str = "presets";
+/// Where the Appearance Menu kept its presets before they were files of their own.
+const AM_OLD_PRESETS: &str = "presets.txt";
 /// How deep to look into the preset folders, and how many presets to list.
 const AM_DEPTH: usize = 8;
 const AM_MAX: usize = 500;
@@ -2184,14 +2307,34 @@ fn list_am_presets(g: &Game<'_>) -> Vec<AmPreset> {
     }
     let mut out = Vec::new();
     walk(g, "", 0, &mut out);
+    // An Appearance Menu older than its preset folders (or not opened since) keeps them in one file.
+    if out.is_empty() {
+        if let Ok(text) = g.read_other_mod_text(AM_PACKAGE, AM_OLD_PRESETS) {
+            out.extend(parse_am_preset_list(&text));
+        }
+    }
     out.sort_by_key(|p| p.path.to_lowercase());
     out
 }
 
+/// The presets of the Appearance Menu's old one-file list, named by their names.
+fn parse_am_preset_list(text: &str) -> Vec<AmPreset> {
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
+        .filter_map(|l| {
+            let name = l.trim().split('|').next()?.trim();
+            let (model, items) = parse_am_preset(l)?;
+            (!name.is_empty()).then(|| AmPreset { path: String::from(name), model, items })
+        })
+        .take(AM_MAX)
+        .collect()
+}
+
 /// Puts an Appearance Menu preset on the replaced character: the replacement becomes the preset's
 /// character (kept for a clothes-only preset) wearing its pieces. Turns replacement on and saves.
-fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) -> Result<Model> {
+fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) -> Result<(Model, bool)> {
     let mut s = st.borrow_mut();
+    s.swap_failed = None;
     let target = match s.primary_target() {
         // A character can't replace vehicles: fall back to the default ped target.
         t if t.targets_vehicles() && !t.targets_peds() => Target::AllPeds { exclude: vec![JASON] },
@@ -2207,17 +2350,23 @@ fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) ->
     } else {
         ForcedClothing::Items(p.items.clone())
     };
+    // A picked character is changed in place and isn't saved (it's gone after a restart).
+    let picked = matches!(target, Target::Entity(_));
     s.set_primary(g, Rule::in_game(target, to, clothing));
-    if let Err(e) = save_saved_state(g, &s) {
-        viper::log!("model-replacement: saving the preset swap failed: {e}");
-    }
+    let saved = !picked && match save_saved_state(g, &s) {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("model-replacement: saving the preset swap failed: {e}");
+            false
+        }
+    };
     viper::log!(
         "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
         p.path,
         to.hash(),
         p.items.len()
     );
-    Ok(to)
+    Ok((to, saved))
 }
 
 fn libm_sin(mut x: f32) -> f32 {
@@ -3195,7 +3344,7 @@ fn target_label(t: &Target) -> String {
         }
         Target::AllVehicles { exclude } if exclude.is_empty() => String::from("All vehicles"),
         Target::AllVehicles { exclude } => format!("All vehicles (-{})", exclude.len()),
-        Target::Entity(h) => format!("Entity {:X}", h.0[0]),
+        Target::Entity(_) => String::from("Picked character"),
     }
 }
 
@@ -3752,6 +3901,10 @@ impl ReplaceMenu {
             Row::submenu("Browse all vehicle models...")
                 .description("Search every vehicle model in the game."),
         );
+        rows.push(
+            Row::submenu("Appearance Menu preset...")
+                .description("A look you saved with the Appearance Menu mod: its character wearing its clothes."),
+        );
         Page::new(PAGE_TO_INGAME, "Replace With In-Game Model", rows)
     }
 
@@ -3945,13 +4098,9 @@ impl ReplaceMenu {
         {
             let mut s = self.shared.borrow_mut();
             s.primary_glb_label.clear();
-            let mut target = s.primary_target();
-            // One picked character can't take an in-game model on its own: swap its model.
-            if let Target::Entity(h) = target {
-                if let Some(m) = g.ped_from_handle(h).and_then(|p| p.model().ok()) {
-                    target = Target::Model(m);
-                }
-            }
+            // A picked character (a single entity) is changed in place by `tick_entity_swap`.
+            let target = s.primary_target();
+            s.swap_failed = None;
             let clothing = match s.primary_clothing() {
                 ForcedClothing::ModelDefault(_) => ForcedClothing::ModelDefault(model),
                 other => other,
@@ -4095,10 +4244,11 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_AM_PRESETS, row } => {
                 if let Some(p) = self.am_presets.get(row).cloned() {
-                    let to = use_am_preset(g, &self.shared, &p)?;
+                    let (to, saved) = use_am_preset(g, &self.shared, &p)?;
                     menu.input(viper::menu::Input::Back);
                     self.refresh_main(menu);
-                    let _ = g.notify(&format!("Preset '{}' on {} (saved)", p.path, model_label(to)));
+                    let note = if saved { " (saved)" } else { "" };
+                    let _ = g.notify(&format!("Preset '{}' on {}{note}", p.path, model_label(to)));
                 }
             }
 
@@ -4172,8 +4322,11 @@ impl MenuHandler for ReplaceMenu {
                 } else if row == n {
                     let p = self.all_peds_page(g, PAGE_ALL_PEDS_TO, "All Ped Models (Replace With)");
                     menu.push(p);
-                } else {
+                } else if row == n + 1 {
                     let p = self.all_vehs_page(g, PAGE_ALL_VEHS_TO, "All Vehicles (Replace With)");
+                    menu.push(p);
+                } else if row == n + 2 {
+                    let p = self.am_presets_page(g);
                     menu.push(p);
                 }
             }
@@ -4200,15 +4353,16 @@ impl MenuHandler for ReplaceMenu {
             Event::Selected { page: PAGE_NEARBY, row } => {
                 if let Some(n) = self.nearby.get(row).cloned() {
                     self.clear_highlight(g);
-                    // An external mesh can go on this one character; an in-game model swap
-                    // replaces the model, so everyone using it changes.
-                    let external = matches!(
-                        self.shared.borrow().replacer.rules().first().map(|r| &r.replacement),
-                        Some(Replacement::ExternalMesh(_) | Replacement::ExternalMeshPool(_))
-                    );
-                    let target = if external { Target::Entity(n.handle) } else { Target::Model(n.model) };
-                    self.set_target(g, menu, target)?;
-                    let _ = g.notify(&format!("Target: {} (model {:016X})", n.name, n.model.hash()));
+                    // Only this character: an in-game model replaces it where it stands, an
+                    // external mesh goes on it.
+                    self.shared.borrow_mut().swap_failed = None;
+                    self.set_target(g, menu, Target::Entity(n.handle))?;
+                    let to = self.shared.borrow().primary_in_game_model();
+                    let msg = match to {
+                        Some(m) => format!("{} becomes {} (pick another under With in-game model)", n.name, model_label(m)),
+                        None => format!("Target: {}", n.name),
+                    };
+                    let _ = g.notify(&msg);
                     menu.input(viper::menu::Input::Back);
                 }
             }
@@ -4452,8 +4606,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_version_is_0_3_2() {
-        assert_eq!(MOD_VERSION, "0.3.2");
+    fn mod_version_is_0_3_3() {
+        assert_eq!(MOD_VERSION, "0.3.3");
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -4533,6 +4687,11 @@ mod tests {
         assert_eq!((model, items.len()), (0, 1));
         assert!(parse_am_preset("Empty|0|").is_none());
         assert!(parse_am_preset("no pipes").is_none());
+        let old_list = "\u{FEFF}Beach|95460BFDB3907738|A1D959D6:44E21C90\r\n|0|A1D959D6:44E21C90\nbroken\nClothes|0|025F155A:44E21C90\n";
+        let list = parse_am_preset_list(old_list);
+        assert_eq!(list.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["Beach", "Clothes"]);
+        assert_eq!(list[0].model, 0x9546_0BFD_B390_7738);
+        assert_eq!(list[1].items.len(), 1);
     }
 
     #[test]

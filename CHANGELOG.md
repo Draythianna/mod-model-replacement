@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.3
+
+- Fixed: replacing a character picked with Pick nearby character (with Lucia, Mandy or any model)
+  did nothing to that character. A model swap only changed the characters the game made
+  afterwards; now the picked character is replaced where they stand (and walks on), and picking
+  another model or look changes them again. A mission's character that the game won't remove is
+  hidden instead.
+- New: "Appearance Menu preset..." under With in-game model: put a look saved with the Appearance
+  Menu mod (its character and clothes) on the target, including a picked nearby character.
+- Appearance Menu presets saved by older versions (one presets.txt file) are listed too.
+
 ## v0.3.2
 
 - The ped pickers now say who each character is instead of a bare hash: story characters by name

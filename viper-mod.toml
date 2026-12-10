@@ -2,6 +2,6 @@
 id = "model-replacement"
 dll = "viper_model_replacement.dll"
 name = "Model Replacement"
-description = "Replace any character, NPC or vehicle (F8 menu): swap in-game models (Jason, Lucia, Mandy, Vickie or any ped/vehicle) with forced outfits, put on a look saved with the Appearance Menu mod, copy the nearest NPC, and save it to load next time. Includes everything Character Swap did."
+description = "Replace any character, NPC or vehicle (F8 menu): swap in-game models (Jason, Lucia, Mandy, Vickie or any ped/vehicle) with forced outfits, put a look saved with the Appearance Menu mod on anyone (also one nearby character you pick), copy the nearest NPC, and save it to load next time. Includes everything Character Swap did."
 license = "LGPL-2.1-or-later"
 abi = 2
