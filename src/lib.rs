@@ -43,11 +43,12 @@ mod draw_spy;
 mod drawable_guard;
 mod fallback_d3d12;
 mod fallback_raster;
+mod ped_names;
 mod ped_tex;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.1";
+pub const MOD_VERSION: &str = "0.3.2";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -3258,7 +3259,8 @@ struct ReplaceMenu {
     glb_files: Vec<String>,
     /// The Appearance Menu presets listed on [`PAGE_AM_PRESETS`].
     am_presets: Vec<AmPreset>,
-    /// The characters listed on [`PAGE_NEARBY`], closest first.
+    /// The characters found by [`PAGE_NEARBY`], closest first, and those shown (its search).
+    nearby_all: Vec<NearbyPed>,
     nearby: Vec<NearbyPed>,
     /// The character highlighted while [`PAGE_NEARBY`] is browsed.
     highlight: Option<Highlight>,
@@ -3272,6 +3274,23 @@ struct NearbyPed {
     handle: ScriptHandle,
     model: Model,
     name: String,
+    /// The page row (label, detail, description) and the tags searched along with the name.
+    row: (String, String, String),
+    tags: String,
+}
+
+impl NearbyPed {
+    fn to_row(&self) -> Row {
+        Row::action(self.row.0.clone()).detail(self.row.1.clone()).description(self.row.2.clone())
+    }
+}
+
+fn nearby_rows(list: &[NearbyPed]) -> Vec<Row> {
+    if list.is_empty() {
+        return vec![Row::action("(Nobody here)")
+            .description("Nobody within 30 m matches. Walk closer to the character, or change the search.")];
+    }
+    list.iter().map(NearbyPed::to_row).collect()
 }
 
 /// The highlighted nearby character: a flashing map blip that follows it, and a see-through pulse
@@ -3304,19 +3323,79 @@ fn ped_model_is_female(m: Model) -> Option<bool> {
     }
 }
 
-/// A ped model's label: its name when known (Jason, Lucia, Mandy, Vickie), otherwise "Woman",
-/// "Man" or "Ped" (from the model's skeleton) and a short tag of the model hash. The game keeps no
-/// names for ped models, so other models can't be named.
+/// What [`ped_names`] knows about a ped model: the kind of character (worker, story character,
+/// pedestrian, bird, ...), and for a named model its label and the game's own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PedInfo {
+    kind: &'static str,
+    /// The readable label and the game's name (e.g. "Local, rich, swimwear",
+    /// "a_m_x_aa_local_swim_mixed_high_00"); `None` for a model whose name isn't known.
+    name: Option<(&'static str, &'static str)>,
+}
+
+fn ped_info(m: Model) -> Option<PedInfo> {
+    let h = m.hash();
+    let kind = |k: u8| ped_names::KINDS.get(k as usize).copied().unwrap_or("");
+    if let Ok(i) = ped_names::NAMED.binary_search_by_key(&h, |e| e.0) {
+        let (_, game, k, label) = ped_names::NAMED[i];
+        return Some(PedInfo { kind: kind(k), name: Some((label, game)) });
+    }
+    let i = ped_names::UNNAMED.binary_search_by_key(&h, |e| e.0).ok()?;
+    Some(PedInfo { kind: kind(ped_names::UNNAMED[i].1), name: None })
+}
+
+/// Whether a character of this kind is a person whose label should say woman or man.
+fn kind_is_person(kind: &str) -> bool {
+    matches!(kind, "pedestrian" | "worker" | "gang" | "extra" | "mission" | "other" | "")
+}
+
+/// A ped model's label: Jason, Lucia, Mandy, Vickie; else the model's label from [`ped_names`]
+/// ("Mario The Dancer", "Local, rich, swimwear (woman)", "Barista cuban (woman)", "Golden eagle");
+/// else "Woman", "Man" or "Ped" (from the model's skeleton) and a short tag of the model hash, plus
+/// the kind when the game's data gives one ("Woman 3F959856 (worker)").
 fn ped_model_label(m: Model) -> String {
     if let Some(&(name, _)) = PRESETS.iter().find(|&&(_, model)| model == m) {
         return String::from(name);
     }
-    let kind = match ped_model_is_female(m) {
-        Some(true) => "Woman",
-        Some(false) => "Man",
-        None => "Ped",
-    };
-    format!("{kind} {:08X}", m.hash() as u32)
+    let info = ped_info(m);
+    let female = ped_model_is_female(m);
+    match info {
+        Some(PedInfo { kind, name: Some((label, _)) }) => match female {
+            Some(f) if kind_is_person(kind) => format!("{label} ({})", if f { "woman" } else { "man" }),
+            _ => String::from(label),
+        },
+        _ => {
+            let who = match female {
+                Some(true) => "Woman",
+                Some(false) => "Man",
+                None => "Ped",
+            };
+            match info {
+                Some(i) => format!("{who} {:08X} ({})", m.hash() as u32, i.kind),
+                None => format!("{who} {:08X}", m.hash() as u32),
+            }
+        }
+    }
+}
+
+/// The ped's population type: how it came into the world (bits 18..21 of the entity's population
+/// word). The game's code treats 1..=5 as its own ambient population; 4 is a ped created at an
+/// activity spot (a scenario point: someone dancing, smoking, sitting, working there), turned into 5
+/// (an ordinary passer-by) once the spot lets go of it; 6 and 7 are kept for a script, and become 5
+/// when the script releases them.
+const POP_SCENARIO: u32 = 4;
+
+fn ped_population(p: &Ped<'_>) -> Option<u32> {
+    let at = p.entity().address().checked_add(viper_rt::layout::game::ENTITY_POPULATION)?;
+    if !viper_rt::engine::plausible(at) {
+        return None;
+    }
+    let r = viper_rt::sys::query(at)?;
+    if !r.readable() || at + 4 > r.base + r.size {
+        return None;
+    }
+    // SAFETY: the 4 bytes were just checked to be committed and readable.
+    Some((unsafe { viper_rt::engine::rd::<u32>(at) } >> 18) & 0xF)
 }
 
 /// Where `pos` is seen from someone at `from` facing along `fwd` with `right` to the right.
@@ -3338,15 +3417,27 @@ fn direction_word(from: Vec3, fwd: Vec3, right: Vec3, pos: Vec3) -> &'static str
     }
 }
 
-/// Whether a ped label matches the search: a word of the label starting with the text (so "man"
-/// finds men, not women), the whole label containing a text with a space, or the model hash.
-fn ped_matches(m: Model, label: &str, query: &str) -> bool {
+/// Whether a ped matches the search. The text searched is the label, the kind of character and
+/// the game's name for the model (so "dancer", "local", "worker", "bird" or "cs_" find them),
+/// and `extra` (the nearby page adds its tags). A word of that text starting with the query
+/// matches (so "man" finds men, not women); a query with a space or an underscore must appear as
+/// it is; and the model hash matches.
+fn ped_matches(m: Model, label: &str, extra: &str, query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
-    let l = label.to_ascii_lowercase();
-    let word_hit = if q.contains(' ') { l.contains(&q) } else { l.split(' ').any(|w| w.starts_with(&q)) };
+    let info = ped_info(m);
+    let mut text = label.to_ascii_lowercase();
+    for s in [info.map_or("", |i| i.kind), info.and_then(|i| i.name).map_or("", |n| n.1), extra] {
+        text.push(' ');
+        text.push_str(&s.to_ascii_lowercase());
+    }
+    let word_hit = if q.contains(' ') || q.contains('_') {
+        text.contains(&q)
+    } else {
+        text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.starts_with(&q))
+    };
     let q_hex = q.strip_prefix("0x").unwrap_or(&q);
     word_hit || (!q_hex.is_empty() && format!("{:016x}", m.hash()).contains(q_hex))
 }
@@ -3406,6 +3497,7 @@ impl ReplaceMenu {
             shown_vehs: Vec::new(),
             glb_files: Vec::new(),
             am_presets: Vec::new(),
+            nearby_all: Vec::new(),
             nearby: Vec::new(),
             highlight: None,
             pulse: 0,
@@ -3413,12 +3505,12 @@ impl ReplaceMenu {
     }
 
     /// Lists the characters within [`NEARBY_RADIUS`] of the player, closest first, each with what
-    /// tells them apart: name (or woman / man), distance and direction, whether a mission or the
-    /// story placed them, the car they're in, and how many nearby share their model.
+    /// tells them apart: name (the model's name from [`ped_names`], or woman / man), the kind of
+    /// character, distance and direction, whether they were placed at an activity spot, whether a
+    /// mission or the story placed them, the car they're in, and how many nearby share their model.
     fn nearby_page(&mut self, g: &Game<'_>) -> Page {
         self.clear_highlight(g);
-        self.nearby.clear();
-        let mut rows = Vec::new();
+        self.nearby_all.clear();
         let me = g.player().ok();
         let my_pos = me.as_ref().and_then(|p| p.position().ok());
         let my_basis = me.as_ref().and_then(|p| p.basis().ok());
@@ -3436,14 +3528,21 @@ impl ReplaceMenu {
                 continue;
             }
             let name = ped_model_label(model);
+            let info = ped_info(model);
             let (dist, dir) = match (my_pos, my_basis) {
                 (Some(at), Some([right, fwd, _])) => (pos.distance(at), direction_word(at, fwd, right, pos)),
                 (Some(at), None) => (pos.distance(at), ""),
                 _ => (0.0, ""),
             };
             let mut tags: Vec<String> = Vec::new();
+            if let Some(i) = info {
+                tags.push(String::from(i.kind));
+            }
             if p.health().is_ok_and(|hp| hp <= 0) {
                 tags.push(String::from("dead"));
+            }
+            if ped_population(p) == Some(POP_SCENARIO) {
+                tags.push(String::from("activity spot"));
             }
             if p.entity().is_ambient().ok() == Some(false) {
                 tags.push(String::from("story / mission"));
@@ -3464,8 +3563,15 @@ impl ReplaceMenu {
             if same > 0 {
                 desc.push_str(&format!(". {same} other nearby share this model"));
             }
-            desc.push_str(&format!(". Model {:016X}. Select to make it the replace target.", model.hash()));
-            let mut detail = tags.first().cloned().unwrap_or_default();
+            if tags.iter().any(|t| t == "activity spot") {
+                desc.push_str(". Placed by the world at an activity spot (dancing, smoking, sitting, working...)");
+            }
+            match info.and_then(|i| i.name) {
+                Some((_, game)) => desc.push_str(&format!(". Game name {game}, model {:016X}", model.hash())),
+                None => desc.push_str(&format!(". Model {:016X}", model.hash())),
+            }
+            desc.push_str(". Select to make it the replace target.");
+            let mut detail = tags.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
             if same > 0 {
                 if !detail.is_empty() {
                     detail.push_str(", ");
@@ -3473,16 +3579,15 @@ impl ReplaceMenu {
                 detail.push_str(&format!("x{}", same + 1));
             }
             let label = if dir.is_empty() { format!("{name} - {dist:.0} m") } else { format!("{name} - {dist:.0} m {dir}") };
-            rows.push(Row::action(label).detail(detail).description(desc));
-            self.nearby.push(NearbyPed { handle, model, name });
+            self.nearby_all.push(NearbyPed { handle, model, name, row: (label, detail, desc), tags: tags.join(" ") });
         }
-        if rows.is_empty() {
-            rows.push(
-                Row::action("(Nobody within 30 m)")
-                    .description("Walk closer to the character you want to replace, then open this page again."),
-            );
+        self.nearby = self.nearby_all.clone();
+        if self.nearby.is_empty() {
+            let rows = vec![Row::action("(Nobody within 30 m)")
+                .description("Walk closer to the character you want to replace, then open this page again.")];
+            return Page::new(PAGE_NEARBY, "Pick Nearby Character", rows);
         }
-        Page::new(PAGE_NEARBY, "Pick Nearby Character", rows)
+        Page::new(PAGE_NEARBY, "Pick Nearby Character", nearby_rows(&self.nearby)).with_search()
     }
 
     /// Takes the highlight off the character it is on (blip removed, alpha back to normal).
@@ -4002,11 +4107,23 @@ impl MenuHandler for ReplaceMenu {
                 self.shown_peds = self
                     .all_peds
                     .iter()
-                    .filter(|(label, m)| ped_matches(*m, label, &text))
+                    .filter(|(label, m)| ped_matches(*m, label, "", &text))
                     .cloned()
                     .collect();
                 if let Some(p) = menu.page_mut() {
                     p.set_rows(ped_rows(&self.shown_peds));
+                }
+            }
+            Event::Search { page: PAGE_NEARBY, text } => {
+                self.clear_highlight(g);
+                self.nearby = self
+                    .nearby_all
+                    .iter()
+                    .filter(|n| ped_matches(n.model, &n.name, &n.tags, &text))
+                    .cloned()
+                    .collect();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(nearby_rows(&self.nearby));
                 }
             }
             Event::Search { page: PAGE_ALL_VEHS_FROM | PAGE_ALL_VEHS_TO, text } => {
@@ -4335,8 +4452,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_version_is_0_3_1() {
-        assert_eq!(MOD_VERSION, "0.3.1");
+    fn mod_version_is_0_3_2() {
+        assert_eq!(MOD_VERSION, "0.3.2");
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -4352,12 +4469,36 @@ mod tests {
     #[test]
     fn ped_search_matches_words_and_hashes() {
         let m = Model::from_hash(0x6B13_B6B4_3F95_9856);
-        assert!(ped_matches(m, "Man 3F959856", "man"));
-        assert!(!ped_matches(m, "Woman 3F959856", "man"));
-        assert!(ped_matches(m, "Woman 3F959856", "wom"));
-        assert!(ped_matches(m, "Woman 3F959856", "3f95"));
-        assert!(ped_matches(m, "Lucia", "0x6b13"));
-        assert!(ped_matches(m, "Lucia", ""));
+        assert!(ped_matches(m, "Man 3F959856", "", "man"));
+        assert!(!ped_matches(m, "Woman 3F959856", "", "man"));
+        assert!(ped_matches(m, "Woman 3F959856", "", "wom"));
+        assert!(ped_matches(m, "Woman 3F959856", "", "3f95"));
+        assert!(ped_matches(m, "Lucia", "", "0x6b13"));
+        assert!(ped_matches(m, "Lucia", "", ""));
+        assert!(ped_matches(m, "Woman 3F959856", "activity spot", "activ"));
+        // "(woman)" is a word: "man" doesn't find it, "woman" does.
+        assert!(!ped_matches(m, "Local, swimwear (woman)", "", "man"));
+        assert!(ped_matches(m, "Local, swimwear (woman)", "", "woman"));
+    }
+
+    #[test]
+    fn ped_names_are_sorted_and_searchable() {
+        assert!(ped_names::NAMED.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(ped_names::UNNAMED.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(ped_names::NAMED.iter().all(|e| (e.2 as usize) < ped_names::KINDS.len() && !e.3.is_empty()));
+        assert_eq!(ped_info(Model::from_hash(0)), None);
+        let find = |game: &str| ped_names::NAMED.iter().find(|e| e.1 == game).map(|e| Model::from_hash(e.0)).unwrap();
+        let mario = find("cs_mario_the_dancer");
+        assert_eq!(ped_info(mario).unwrap().kind, "story character");
+        assert!(ped_matches(mario, "Mario The Dancer", "", "dancer"));
+        let local = find("a_m_x_aa_local_swim_mixed_high_00");
+        let i = ped_info(local).unwrap();
+        assert_eq!((i.kind, i.name.unwrap().0), ("pedestrian", "Local, rich, swimwear"));
+        assert!(ped_matches(local, "Local, rich, swimwear (man)", "", "local"));
+        assert!(ped_matches(local, "Local, rich, swimwear (man)", "", "pedes"));
+        assert!(ped_matches(local, "Local, rich, swimwear (man)", "", "a_m_x_aa_local"));
+        let bird = find("crb_eagle_golden_m_00");
+        assert!(ped_matches(bird, "Golden eagle", "", "bird"));
     }
 
     #[test]

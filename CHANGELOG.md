@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.2
+
+- The ped pickers now say who each character is instead of a bare hash: story characters by name
+  ("Mario The Dancer", "Royce"), pedestrians and workers by what they are ("Local, rich, swimwear
+  (woman)", "Barista", "Car wash staff"), plus gangs, mission characters and animals ("Golden
+  eagle"). About 1,100 ped models are named; the rest show woman / man and their kind when known.
+- Pick nearby character shows each person's name and kind (pedestrian, worker, story character,
+  ...), marks people placed at an activity spot (dancing, smoking, sitting, working), and gets a
+  search box.
+- Search finds characters by name, kind or the game's model name ("dancer", "local", "worker",
+  "bird", "cs_").
+
 ## v0.3.1
 
 - Repository created from the VIper monorepo (`mods/examples/model-replacement`), including the
