@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.6
+
+Character names contributed by Draythianna (from a label list by namssuh):
+
+- About 780 more characters have a name. Models the Appearance Menu list only calls "Man 123" or
+  "Woman 123" now show a readable label ("Chart Bachelor", "Police Dispatch MC", "Winery Staff
+  Casual, young"), including workers and story characters that had only a kind. Those labels have
+  no game model name, so the details line shows just the model hash for them.
+- Fixed labels: acronyms ("DJ Pretzel", "Club VIP Guest", "BJ", "Armored SWAT"), "Dr. Bill",
+  "Dre'Quan", "Hammer Lady", and the two main characters ("Lucia Caminos", "Jason Duval").
+- Two nearby models that shared the same label and gender are now numbered ("Local Beach Pop #3").
+- Fixed: the details line for a nearby character no longer shows an empty "Game name" for models
+  that only have a label.
+- The README explains how the ped name table works and how to add names.
+
 ## v0.3.5
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

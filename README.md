@@ -17,6 +17,20 @@ cargo build --release --locked
 
 The DLL is `target/x86_64-pc-windows-msvc/release/viper_model_replacement.dll`.
 
+## Ped names
+
+The ped pickers show each character by name where it is known, for example "Chart Bachelor" or
+"Winery Staff Casual (woman)". The names are in `src/ped_names.rs`, keyed by the model's 64-bit
+hash:
+
+- `NAMED` lists `(hash, game name, kind, label)`, sorted by hash. The game name is `""` when only a
+  label is known. Write the label without "(woman)" or "(man)": the picker adds that from the
+  model. Keep labels plain ASCII, because search only reads ASCII.
+- `UNNAMED` lists models that have only a kind (worker, story character...). A hash must not be in
+  both tables.
+- `cargo test --lib` checks the order, the kinds and the labels. After adding names, bump the
+  version and the changelog as below.
+
 ## Releasing
 
 Bump `version` in `Cargo.toml`, add a `## v<version>` section to `CHANGELOG.md`, and merge the
