@@ -1,0 +1,4426 @@
+//! Model Replacement (and character swap) mod built on `viper::replace`.
+//!
+//! Replaces any ped, vehicle, or object model with either:
+//! - **Another in-game model**: character swaps (Jason, Lucia, Mandy, Vickie, any ped or vehicle
+//!   model), archetype redirection, live player swap, and optional forced clothing (the target's
+//!   default outfit, a captured outfit, presets, or explicit outfit/item hashes), or
+//! - **An external `.glb` / `.vrm` 3D mesh** loaded from `<game>/mods/models/` via `viper::scene3d`
+//!   (with live scale, Z-offset, procedural skeletal animation rig, ground contact shadow,
+//!   in-vehicle skip, and line-of-sight occlusion culling).
+//!
+//! **F8** opens the in-game Model Replacement menu. Besides picking a target and a replacement it
+//! can copy the nearest NPC (model and clothes), put a look saved with the Appearance Menu mod on
+//! the replaced character (its character, clothes and body, read from that mod's
+//! `mods\viper_appearance_menu\presets\` folder, read only), and save the swap so it loads on
+//! startup.
+//!
+//! This mod replaces the older Character Swap mod: its `mods\viper_character_swap.toml` and its
+//! saved swap are read when this mod has none of its own.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::appearance::{Item, Outfit};
+use viper::facial::{FacialController, FacialPose, FacialPreset};
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::replace::{
+    self, ForcedClothing, MeshSpec, ModelReplacer, Replacement, Rule, Target, DEFAULT_BASE_SLOT,
+};
+use viper::scene3d::{self, AnimRig};
+use viper::schedule::Flow;
+use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
+
+mod draw_spy;
+#[allow(dead_code)]
+mod drawable_guard;
+mod fallback_d3d12;
+mod fallback_raster;
+mod ped_tex;
+mod soldiers;
+mod tex_decode;
+
+pub const MOD_VERSION: &str = "0.3.1";
+
+// Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
+#[cfg(all(not(feature = "model_replacement"), not(test)))]
+viper::register!(register);
+
+const JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
+const LUCIA: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+const MANDY: Model = Model::from_hash(0x9546_0BFD_B390_7738);
+const VICKIE: Model = Model::from_hash(0x6307_3D1E_E4A0_783A);
+
+const DEFAULT_VARIANT: u32 = 0x44E2_1C90;
+
+const PRESETS: &[(&str, Model)] = &[
+    ("Jason", JASON),
+    ("Lucia", LUCIA),
+    ("Mandy", MANDY),
+    ("Vickie", VICKIE),
+];
+
+const SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00, 3.00, 3.60, 4.20];
+const Z_OFFSET_STEPS: &[f32] = &[-1.20, -1.00, -0.95, -0.50, 0.00, 0.50];
+const SHADOW_STEPS: &[Option<f32>] = &[None, Some(0.62), Some(1.35)];
+
+fn female_preset_items() -> Vec<Item> {
+    const FEMALE_OUTFIT: &[(u32, u32)] = &[
+        (0xA1D9_59D6, 0x44E2_1C90),
+        (0xADB2_06B7, 0x44E2_1C90),
+        (0x9B09_8D4E, 0x44E2_1C90),
+        (0x144E_6EE3, 0x44E2_1C90),
+        (0x9A20_772D, 0x44E2_1C90),
+        (0x343C_3D48, 0x44E2_1C90),
+        (0x07D2_7AF3, 0x44E2_1C90),
+        (0x492E_EE75, 0x44E2_1C90),
+        (0x2E50_B2E8, 0x44E2_1C90),
+        (0x20B0_FCC8, 0x44E2_1C90),
+        (0x117D_2B10, 0x44E2_1C90),
+        (0x09EE_558B, 0x44E2_1C90),
+        (0x3556_A951, 0x44E2_1C90),
+        (0xC59B_1098, 0x44E2_1C90),
+        (0x5305_781B, 0x44E2_1C90),
+        (0x9D40_F390, 0x44E2_1C90),
+        (0x776B_20B8, 0x44E2_1C90),
+        (0x72C8_3830, 0x44E2_1C90),
+        (0x9DF0_6B83, 0x44E2_1C90),
+        (0xC4A5_0FF5, 0x44E2_1C90),
+        (0x1058_A252, 0x44E2_1C90),
+        (0x5BA5_864B, 0x44E2_1C90),
+        (0x4940_0CA6, 0x44E2_1C90),
+        (0x446B_58A5, 0x44E2_1C90),
+        (0xAFA8_B4C2, 0x44E2_1C90),
+        (0x375A_F2F1, 0x44E2_1C90),
+        (0xF4D3_656B, 0x44E2_1C90),
+        (0x208B_D7C4, 0x44E2_1C90),
+        (0xE569_0C42, 0x2B48_7652),
+        (0xFC2E_F652, 0x44E2_1C90),
+    ];
+    FEMALE_OUTFIT
+        .iter()
+        .map(|&(hash, variant)| Item { hash, variant })
+        .collect()
+}
+
+fn jason_preset_items() -> Vec<Item> {
+    const JASON_OUTFIT: &[(u32, u32)] = &[
+        (0x41BC_0FED, 0x502D_63B8),
+        (0x025F_155A, 0x44E2_1C90),
+        (0x0A10_293E, 0x44E2_1C90),
+        (0x1AA4_451F, 0x44E2_1C90),
+        (0x1FFA_54DC, 0x44E2_1C90),
+        (0x2578_9079, 0x44E2_1C90),
+        (0x32FE_9E34, 0x44E2_1C90),
+        (0x38C9_2BD2, 0x44E2_1C90),
+        (0x4043_69B4, 0x44E2_1C90),
+        (0x4763_F298, 0x44E2_1C90),
+        (0x55A0_8B23, 0x44E2_1C90),
+        (0x5D08_BCE5, 0x44E2_1C90),
+        (0x6F26_D753, 0x44E2_1C90),
+        (0x7697_8833, 0x44E2_1C90),
+        (0x7D49_E472, 0x339E_BDBA),
+        (0x8797_57F2, 0x44E2_1C90),
+        (0x9035_5D25, 0x44E2_1C90),
+        (0x97CE_A2B6, 0x44E2_1C90),
+        (0x9B35_5F82, 0x44E2_1C90),
+        (0x9BB2_92B4, 0x44E2_1C90),
+        (0xAF03_009B, 0x44E2_1C90),
+        (0xAF85_056D, 0x44E2_1C90),
+        (0xB0D5_2151, 0x44E2_1C90),
+        (0xB202_4167, 0x44E2_1C90),
+        (0xB543_C553, 0x44E2_1C90),
+        (0xB9BA_B173, 0x44E2_1C90),
+        (0xBB79_5106, 0x44E2_1C90),
+        (0xBDBF_EF4D, 0x44E2_1C90),
+        (0xBF43_D9DD, 0x44E2_1C90),
+        (0xC8C7_3DA0, 0x44E2_1C90),
+        (0xCA00_E972, 0x44E2_1C90),
+        (0x8595_C4C1, 0x44E2_1C90),
+        (0x6BFB_DC1A, 0x44E2_1C90),
+        (0x6550_0366, 0x44E2_1C90),
+    ];
+    JASON_OUTFIT
+        .iter()
+        .map(|&(hash, variant)| Item { hash, variant })
+        .collect()
+}
+
+/// Configurable external `.glb` mesh options parsed from `viper.toml` or edited in the F8 menu.
+#[derive(Clone, Debug)]
+struct GlbDefaults {
+    scale: f32,
+    z_offset: f32,
+    rig: AnimRig,
+    shadow_radius: Option<f32>,
+    hide_original: bool,
+    skip_in_vehicle: bool,
+    occlusion_cull: bool,
+    max_distance: Option<f32>,
+    /// Drive the mesh with the ped's live skeleton (`rig = "skeleton"`), bone by bone.
+    skeleton: bool,
+}
+
+impl Default for GlbDefaults {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            z_offset: -1.0,
+            rig: AnimRig::Humanoid6Bone,
+            shadow_radius: Some(0.62),
+            hide_original: true,
+            skip_in_vehicle: true,
+            occlusion_cull: true,
+            max_distance: None,
+            skeleton: false,
+        }
+    }
+}
+
+impl GlbDefaults {
+    fn to_spec(&self, slot: u32, for_vehicle: bool) -> MeshSpec {
+        let mut spec = if for_vehicle {
+            MeshSpec::vehicle(slot)
+        } else {
+            MeshSpec::ped(slot)
+        };
+        spec.scale = self.scale;
+        spec.offset = Vec3::new(0.0, 0.0, self.z_offset);
+        spec.rig = self.rig;
+        spec.shadow_radius = self.shadow_radius;
+        spec.hide_original = self.hide_original;
+        spec.skip_in_vehicle = if for_vehicle { false } else { self.skip_in_vehicle };
+        spec.occlusion_cull = self.occlusion_cull;
+        if let Some(d) = self.max_distance {
+            spec.max_distance = d;
+        }
+        spec
+    }
+}
+
+/// Deferred rule parsed at registration time (before `.glb` files are loaded into `scene3d`).
+#[derive(Clone, Debug)]
+enum ConfigRule {
+    InGame {
+        target: Target,
+        model: Model,
+        clothing: ForcedClothing,
+    },
+    ExternalGlb {
+        target: Target,
+        paths: Vec<String>,
+        opts: GlbDefaults,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FacialTarget {
+    Off,
+    Player,
+    AllPeds,
+}
+
+impl FacialTarget {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "all_peds" | "everyone" | "*" => Self::AllPeds,
+            "off" | "none" | "disabled" => Self::Off,
+            _ => Self::Player,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Player => "Player",
+            Self::AllPeds => "All Peds",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Player,
+            Self::Player => Self::AllPeds,
+            Self::AllPeds => Self::Off,
+        }
+    }
+}
+
+impl VehicleTest {
+    /// Puts back the mesh, shaders and textures, but only while the model is still resident:
+    /// a streamed-out model's memory may already be reused, and its texture slots are gone.
+    fn restore_all(&mut self) {
+        let live: Vec<usize> = self.swaps.iter().filter(|s| s.is_live()).map(|s| s.drawable()).collect();
+        for mut sw in self.swaps.drain(..) {
+            sw.restore();
+        }
+        for (drw, b) in self.tex_backups.drain(..) {
+            if live.contains(&drw) {
+                b.restore();
+            }
+        }
+        for (drw, mi, gi, old) in self.shader_restore.drain(..) {
+            if live.contains(&drw) {
+                let _ = viper::native_vehicle::set_geometry_shader(drw, mi, gi, old);
+            }
+        }
+        self.body_drawables.clear();
+        self.installed_on = None;
+        for (_, saved) in self.alt_hidden.drain(..) {
+            viper::native_vehicle::unhide_geometries(&saved);
+        }
+    }
+
+    /// Hides the alternate drawables (index 1..) of fragType `ft` once.
+    fn hide_alt_of(&mut self, ft: usize) {
+        // A fragType that streamed out and back in (same address) has its headers back.
+        self.alt_hidden.retain(|(f, saved)| *f != ft || viper::native_vehicle::still_hidden(saved));
+        if !self.hide_alt || ft == 0 || self.alt_hidden.iter().any(|(f, _)| *f == ft) {
+            return;
+        }
+        let drws = viper::native_vehicle::frag_type_drawables(ft);
+        let mut saved = Vec::new();
+        for &d in drws.iter().skip(1) {
+            saved.extend(viper::native_vehicle::hide_geometries(d));
+        }
+        viper::dlog!("model-replacement: fragType {ft:#x}: hid {} alternate drawable(s) ({} geometries)", drws.len().saturating_sub(1), saved.len());
+        self.alt_hidden.push((ft, saved));
+    }
+
+    /// Drops (without touching their memory) swaps whose model streamed out.
+    fn prune_dead(&mut self) {
+        let dead: Vec<usize> = self.swaps.iter().filter(|s| !s.is_live()).map(|s| s.drawable()).collect();
+        if dead.is_empty() {
+            return;
+        }
+        for sw in self.swaps.iter().filter(|s| !s.is_live()) {
+            viper::dlog!("model-replacement: drawable {:#x} not live: {}", sw.drawable(), sw.liveness_report());
+        }
+        viper::dlog!("model-replacement: {} vehicle drawable(s) streamed out: {dead:#x?}", dead.len());
+        self.swaps.retain(|s| !dead.contains(&s.drawable()));
+        self.tex_backups.retain(|(d, _)| !dead.contains(d));
+        self.shader_restore.retain(|(d, ..)| !dead.contains(d));
+        self.body_drawables.retain(|d| !dead.contains(d));
+    }
+}
+
+#[derive(Default)]
+struct VehicleTest {
+    go_base: bool,
+    /// `go_to = "x,y,z"`: where the next `go_base` goes instead of the base.
+    go_to: Option<Vec3>,
+    go_retry: f32,
+    /// Teleport attempts so far for the current `go_base` / `go_to`.
+    go_tries: u32,
+    invincible: bool,
+    probe_pending: bool,
+    glb: Option<String>,
+    timer: f32,
+    lazer_models: Vec<u64>,
+    swaps: Vec<viper::native_vehicle::VehicleMeshSwap>,
+    installed_on: Option<usize>,
+    /// The player's outfit before the first `strip_item` (for `restore_outfit`).
+    saved_outfit: Option<viper::appearance::Outfit>,
+    /// Spawn a Lazer in front of the player (retried while the model streams in).
+    spawn_pending: bool,
+    lazer_model: Option<viper::Model>,
+    /// Camera framing the installed Lazer: 0 off, 1 side, 2 front-quarter, 3 top-front.
+    cam_mode: u32,
+    /// `lazer_cam_fwd = metres`: shifts the camera and its target along the vehicle's forward axis.
+    cam_fwd: f32,
+    cam: Option<viper::Camera>,
+    lazer_pos: Option<(Vec3, [Vec3; 3])>,
+    /// Extra drawables to install into: `*( *(veh + a) + b)` for each `(a, b)`.
+    extra_paths: Vec<(usize, usize)>,
+    /// The Lazer this mod spawned (preferred over the nearest one).
+    spawned: Option<usize>,
+    /// Baked texture for the vehicle mesh, bound as `DiffuseTex` once streamed in.
+    tex: Option<viper::textures::RuntimeTexture>,
+    /// Memory scan for drawables sharing the frag drawable's shader group (`vehicle_probe`).
+    scan: Option<viper::native_vehicle::PtrScan>,
+    scan_log_at: f32,
+    /// `vehicle_scan`: the probe also runs the shader-group memory scan.
+    scan_requested: bool,
+    /// Views of the patched pages found elsewhere (`vehicle_alias`), and whether to touch them.
+    alias: Option<viper::native_vehicle::AliasScan>,
+    alias_touch: bool,
+    /// `vehicle_abs = "0x..,0x.."`: install into these drawables instead of the fragment's.
+    abs_drawables: Vec<usize>,
+    /// `vehicle_ft_path = "0x40,0x40,0x108,0x8"`: a drawable reached from the fragType.
+    ft_path: Vec<usize>,
+    /// Per drawable: the texture slots it had before our texture was bound.
+    tex_backups: Vec<(usize, viper::native_mesh::ShaderTextureBackup)>,
+    /// The parsed vehicle GLB (kept to install into high-detail fragments as they stream in).
+    asset: Option<viper::glb::GlbAsset>,
+    /// Bone count of the vehicle's fragment skeleton (identifies its high-detail fragments).
+    base_bones: usize,
+    effects_logged: bool,
+    /// `veh_hide_alt`: hide the alternate drawables of each Lazer fragment (drawn in some
+    /// passes); (fragType, saved headers).
+    hide_alt: bool,
+    alt_hidden: Vec<(usize, Vec<(usize, u64)>)>,
+    /// `veh_tex_flip_v` / `veh_tex_swap_rb`: texture orientation / channel-order experiments.
+    tex_flip_v: bool,
+    /// The `.glb` has a baked texture sidecar (`.tex`): keep its own UVs instead of palette UVs.
+    tex_sidecar: bool,
+    /// `veh_tex_keep = "hash,..."`: samplers of the chosen shader left alone (default: BumpTex).
+    tex_keep: Vec<u32>,
+    tex_swap_rb: bool,
+    /// `veh_shader = N`: the DiffuseTex shader host geometries are pointed at.
+    veh_shader: Option<u16>,
+    /// `lazer_tint = "r,g,b"`: the vehicle's tint (paint shaders multiply the diffuse by it).
+    tint: Option<(u8, u8, u8)>,
+    /// `veh_tex_alpha = 0..255`: overrides the baked texture's alpha (vehicle paint masks).
+    tex_alpha: Option<u8>,
+    /// Geometry shader indices changed to a textured shader: (drawable, model, geom, old index).
+    shader_restore: Vec<(usize, usize, usize, u16)>,
+    body_drawables: Vec<usize>,
+    /// Hide test: drawables whose bucket masks we zeroed, with the originals.
+    hidden: Vec<(usize, [u32; 4])>,
+    hide_paths: Vec<(usize, usize)>,
+    silenced: Vec<(usize, u64)>,
+}
+
+struct FrontendState {
+    auto_enable: bool,
+    replacer: ModelReplacer,
+    config_rules: Vec<ConfigRule>,
+    /// Label of the currently selected `.glb` file(s) for the primary rule (for UI display).
+    primary_glb_label: String,
+    glb_opts: GlbDefaults,
+    prefer_native_mesh: bool,
+    /// One-shot request (toml `native_dump = true`) to dump the host geometry buffers.
+    native_dump: bool,
+    /// Vehicle test (toml `vehicle_glb`, `vehicle_probe`, `go_base`): Lazer jets near the player.
+    veh: VehicleTest,
+    /// NPCs around the player wear these models (toml `npc_glbs`).
+    npcs: soldiers::Npcs,
+    /// toml `play_as = "jason"`: switch the player to Jason (retried while the model streams).
+    play_jason: bool,
+    /// toml `no_ragdoll`: the player never ragdolls (kept applied to whichever ped is the player).
+    no_ragdoll: bool,
+    keep_timer: u32,
+    native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
+    native_swap_key: Option<(usize, String)>,
+    native_swap_failed_ped: Option<usize>,
+    native_tex_seq: u32,
+    facial: FacialController,
+    facial_target: FacialTarget,
+    facial_time: f32,
+    last_facial_log_key: (u8, u8, usize),
+    /// FNV-1a hash of the last `mods/viper_model_replacement.toml` seen on disk (for live Apply).
+    last_toml_hash: u64,
+    toml_poll_timer: f32,
+    /// Diagnostic camera looking at the player (`debug_camera = "front" | "side" | "back"`).
+    debug_cam_mode: u8,
+    /// `cam_npc`: which ped the "npc" debug camera frames (0 = nearest).
+    cam_npc: usize,
+    debug_cam: Option<viper::Camera>,
+    #[allow(dead_code)]
+    debug_cam_lost: u32,
+    /// `true` when host `viper_scene3d_*` is unavailable and we render via built-in D3D12 fallback.
+    using_fallback_renderer: bool,
+    fallback_next_slot: u32,
+    fallback_loaded: Vec<(String, u32)>,
+    fallback_instances: Vec<scene3d::Instance>,
+    /// The swap saved with "Save settings" (or Character Swap's), put back after the first
+    /// config poll so it wins over the config file like it does at startup.
+    saved: Option<SavedSwap>,
+    first_toml_poll: bool,
+}
+
+impl FrontendState {
+    /// Keeps the diagnostic camera 4.8 m from the player (front, side or back), looking at the
+    /// pelvis, or removes it when off.
+    /// Teleports to Mile Zero Air Station (invincible), probes the nearest Lazer, and installs the
+    /// configured `.glb` on it in place.
+    /// Plays as Jason (once) and keeps the player invincible and ragdoll-free.
+    fn tick_player_keep(&mut self, g: &Game<'_>) {
+        if self.play_jason {
+            match g.player().and_then(|me| me.entity().model()) {
+                Ok(m) if m.hash() == JASON.hash() => self.play_jason = false,
+                Ok(_) => match g.set_player_model(JASON) {
+                    Ok(()) => {
+                        viper::dlog!("model-replacement: playing as Jason");
+                        self.play_jason = false;
+                    }
+                    Err(viper::Error::ModelStreaming) => {}
+                    Err(e) => {
+                        viper::log!("model-replacement: play as Jason: {e}");
+                        self.play_jason = false;
+                    }
+                },
+                Err(_) => {}
+            }
+        }
+        self.keep_timer = self.keep_timer.wrapping_add(1);
+        if self.keep_timer % 30 != 0 {
+            return;
+        }
+        if let Ok(me) = g.player() {
+            if self.veh.invincible {
+                let _ = me.set_invincible(true);
+            }
+            if self.no_ragdoll {
+                let _ = me.set_can_ragdoll(false);
+            }
+        }
+    }
+
+    fn tick_vehicle(&mut self, g: &Game<'_>) {
+        let v = &mut self.veh;
+        v.timer -= 1.0 / 60.0;
+        // Retried every ~2 s until the player is actually there (a scripted scene, e.g. sitting
+        // at the TV, undoes or blocks a teleport).
+        if v.go_base {
+            v.go_retry -= 1.0 / 60.0;
+            if let (Ok(me), true) = (g.player(), v.go_retry <= 0.0) {
+                v.go_retry = 2.0;
+                let dest = *v.go_to.get_or_insert(Vec3::new(-6956.0, -6403.0, 24.0));
+                if me.position().map(|p| (p - dest).length() < 150.0).unwrap_or(false) {
+                    v.go_base = false;
+                    v.go_to = None;
+                    v.go_tries = 0;
+                    viper::dlog!("model-replacement: arrived");
+                } else {
+                    let _ = me.set_invincible(true);
+                    // A scripted scene (sitting, a cutscene idle) undoes the teleport: from the
+                    // second try on, drop the player's tasks first.
+                    if v.go_tries > 0 {
+                        let _ = me.clear_tasks();
+                    }
+                    v.go_tries = v.go_tries.saturating_add(1);
+                    let _ = g.set_streaming_focus(Some(dest), 8000);
+                    let _ = me.teleport(dest);
+                    viper::dlog!("model-replacement: teleporting to Mile Zero Air Station (invincible)");
+                }
+            }
+        }
+        // Bind the baked texture once it has streamed in: point the host geometry at a textured
+        // shader if its own has no DiffuseTex, then bind it on every DiffuseTex slot.
+        let unbound: Vec<usize> =
+            v.body_drawables.iter().copied().filter(|d| !v.tex_backups.iter().any(|(b, _)| b == d)).collect();
+        if let (Some(rt), false) = (v.tex, unbound.is_empty()) {
+            if rt.is_ready(g) {
+                if let Some(tp) = viper::native_mesh::resolve_runtime_texture_ptr(g, rt) {
+                    for drw in unbound {
+                        if !viper::native_vehicle::geometry_has_diffuse(drw, 0, 0) {
+                            if let Some(s) = viper::native_vehicle::first_diffuse_shader(drw) {
+                                if let Some(old) = viper::native_vehicle::set_geometry_shader(drw, 0, 0, s) {
+                                    v.shader_restore.push((drw, 0, 0, old));
+                                }
+                            }
+                        }
+                        if let Some(sg) = viper::native_vehicle::drawable_shader_group(drw) {
+                            let b = viper::native_mesh::TextureBindings { diffuse: Some(tp), bump: None, spec: None };
+                            let mut backup = viper::native_mesh::ShaderTextureBackup::default();
+                            let mut n = viper::native_mesh::bind_shader_group_textures(sg, b, &mut backup);
+                            if let Some(si) = v.veh_shader {
+                                // Every sampler of the chosen shader but the normal map.
+                                let hs: Vec<u32> = viper::native_vehicle::shader_sampler_hashes(drw, si)
+                                    .into_iter()
+                                    .filter(|&h| !v.tex_keep.contains(&h))
+                                    .collect();
+                                viper::dlog!("model-replacement: shader {si} samplers bound: {hs:08x?}");
+                                n += viper::native_mesh::bind_shader_group_texture_hashes(sg, &hs, tp, &mut backup);
+                            }
+                            v.tex_backups.push((drw, backup));
+                            viper::dlog!("model-replacement: vehicle texture bound on {drw:#x} ({n} slots)");
+                        } else {
+                            v.tex_backups.push((drw, Default::default()));
+                        }
+                    }
+                }
+            }
+        }
+        // Lazer camera (every frame).
+        if v.cam_mode == 0 {
+            if let Some(cam) = v.cam.take() {
+                let _ = g.stop_rendering_cameras(0);
+                cam.destroy();
+            }
+        } else if let Some((lp, [r, f, u])) = v.lazer_pos {
+            let from = match v.cam_mode {
+                1 => lp + r * 18.0 + u * 3.0,
+                2 => lp + f * 16.0 + r * 10.0 + u * 4.0,
+                4 => lp + f * 40.0 + r * 38.0 + u * 14.0,
+                5 => lp + r * 60.0 + f * v.cam_fwd + u * 6.0,
+                _ => lp + f * 10.0 + u * 14.0,
+            };
+            let fov = if v.cam_mode >= 4 { 16.0 } else { 50.0 };
+            if v.cam.is_none() {
+                if let Ok(cam) = g.create_camera(from, g.rendered_camera().rotation, fov) {
+                    let _ = g.render_cameras(&cam, 0);
+                    v.cam = Some(cam);
+                }
+            }
+            if let Some(cam) = v.cam {
+                let _ = cam.set_position(from);
+                let _ = cam.look_at(from, lp + f * v.cam_fwd + u * 1.5);
+            }
+        }
+        // High-detail fragments: the draw hook reports every fragType drawn; adopt the ones whose
+        // skeleton is the vehicle's (they stream in near the camera and out again).
+        v.prune_dead();
+        let seen = draw_spy::take();
+        let mut hd_alt: Vec<usize> = Vec::new();
+        if let (Some(asset), true) = (v.asset.as_ref(), v.base_bones > 0) {
+            for (_, ft, _) in seen {
+                let Some(d) = viper::native_vehicle::frag_type_drawable(ft) else { continue };
+                if v.body_drawables.contains(&d) || viper::native_vehicle::drawable_bone_count(d) != v.base_bones {
+                    continue;
+                }
+                if viper::native_vehicle::drawable_lod0_verts(d) < 5000 {
+                    continue;
+                }
+                let opts = viper::native_vehicle::VehicleMeshOptions {
+                    collapse_lods: true,
+                    palette_uvs: !v.tex_sidecar,
+                    ..Default::default()
+                };
+                if !v.effects_logged {
+                    v.effects_logged = true;
+                    viper::native_vehicle::log_shader_effects(d);
+                    viper::native_vehicle::log_shader_slots(d);
+                }
+                let (sws, hosts) = viper::native_vehicle::install_vehicle_mesh_every_model(d, asset, &opts);
+                // Host geometries on a paint shader without DiffuseTex: point them at one with it.
+                let ds = viper::native_vehicle::diffuse_shaders(d);
+                let pick = v.veh_shader.filter(|s| ds.contains(s)).or_else(|| ds.first().copied());
+                for &(mi, gi) in &hosts {
+                    if viper::native_vehicle::geometry_shader_has_diffuse(d, mi, gi) && v.veh_shader.is_none() {
+                        continue;
+                    }
+                    if let Some(sidx) = pick {
+                        if let Some(old) = viper::native_vehicle::set_geometry_shader(d, mi, gi, sidx) {
+                            v.shader_restore.push((d, mi, gi, old));
+                            viper::dlog!("model-replacement:   m{mi} g{gi}: shader {old} -> {sidx}");
+                        }
+                    }
+                }
+                if !sws.is_empty() {
+                    viper::dlog!("model-replacement: high-detail fragment {ft:#x} drawable {d:#x} adopted ({} hosts)", sws.len());
+                    hd_alt.push(ft);
+                    // Restored last-first (the first carries the hidden headers and LOD folds).
+                    v.swaps.extend(sws.into_iter().rev());
+                    v.body_drawables.push(d);
+                }
+            }
+        }
+        for ft in hd_alt {
+            v.hide_alt_of(ft);
+        }
+        if v.timer > 0.0 {
+            return;
+        }
+        v.timer = 2.0;
+        if v.spawn_pending {
+            if v.lazer_model.is_none() {
+                v.lazer_model = g
+                    .vehicle_models()
+                    .into_iter()
+                    .find(|m| m.label().to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "lazer"))
+                    .map(|m| m.model);
+            }
+            if let (Some(model), Ok(me)) = (v.lazer_model, g.player()) {
+                if let (Ok(pos), Ok([_r, f, _u])) = (me.position(), me.entity().basis()) {
+                    let at = pos + f * 25.0 + Vec3::new(0.0, 0.0, 1.0);
+                    let heading = me.heading().unwrap_or(0.0);
+                    match g.spawn_vehicle(model, at, heading) {
+                        Ok(veh) => {
+                            let _ = veh.set_invincible(true);
+                            v.spawned = viper::native_vehicle::vehicle_ptr(&veh);
+                            v.spawn_pending = false;
+                            viper::dlog!("model-replacement: spawned a lazer at ({:.0},{:.0},{:.0})", at.x, at.y, at.z);
+                        }
+                        Err(e) => viper::log!("model-replacement: lazer spawn: {e}"),
+                    }
+                }
+            }
+        }
+        if v.invincible {
+            if let Ok(me) = g.player() {
+                let _ = me.set_invincible(true);
+            }
+        }
+        if !v.probe_pending && v.glb.is_none() && v.swaps.is_empty() {
+            return;
+        }
+        if v.lazer_models.is_empty() {
+            for m in g.vehicle_models() {
+                let l = m.label().to_ascii_lowercase();
+                // Whole word: "Street Blazer" is a quad bike.
+                if l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "lazer") {
+                    v.lazer_models.push(m.model.hash());
+                    viper::dlog!("model-replacement: lazer model '{}' {:#x}", m.label(), m.model.hash());
+                }
+            }
+            viper::dlog!("model-replacement: {} lazer model(s) in the catalog", v.lazer_models.len());
+        }
+        let Ok(me) = g.player() else { return };
+        let Ok(pos) = me.position() else { return };
+        let Ok(near) = g.entities_near(viper::EntityKind::Vehicle, pos, 400.0) else { return };
+        let mut best: Option<(f32, viper::Entity<'_>)> = None;
+        for e in near {
+            let Ok(m) = e.model() else { continue };
+            if !v.lazer_models.contains(&m.hash()) {
+                continue;
+            }
+            let mut d = e.position().map(|p| (p - pos).length()).unwrap_or(f32::MAX);
+            if e.as_vehicle().and_then(|x| viper::native_vehicle::vehicle_ptr(&x)) == v.spawned && v.spawned.is_some() {
+                d = -1.0;
+            }
+            if best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, e));
+            }
+        }
+        let Some((dist, lazer)) = best else {
+            if v.probe_pending || v.glb.is_some() {
+                viper::dlog!("model-replacement: no lazer within 400 m");
+            }
+            return;
+        };
+        if let (Ok(p), Ok(b)) = (lazer.position(), lazer.basis()) {
+            v.lazer_pos = Some((p, b));
+        }
+        let Some(lv) = lazer.as_vehicle() else { return };
+        let _ = lv.set_invincible(true);
+        if let Some((r, gg, b)) = v.tint {
+            let _ = lv.set_tint(r, gg, b);
+        }
+        let Some(lp) = viper::native_vehicle::vehicle_ptr(&lv) else { return };
+        if !v.hide_paths.is_empty() {
+            let paths = core::mem::take(&mut v.hide_paths);
+            for (a, b) in paths {
+                let p1 = unsafe { core::ptr::read_unaligned((lp + a) as *const usize) };
+                if p1 < 0x10000 {
+                    continue;
+                }
+                let drw = unsafe { core::ptr::read_unaligned((p1 + b) as *const usize) };
+                if viper::native_vehicle::looks_like_drawable(drw) {
+                    let m = drw + 0x80;
+                    let orig = unsafe { core::ptr::read_unaligned(m as *const [u32; 4]) };
+                    unsafe { core::ptr::write_unaligned(m as *mut [u32; 4], [0; 4]) };
+                    v.hidden.push((drw, orig));
+                    viper::dlog!("model-replacement: hid veh+{a:#x}->+{b:#x} = {drw:#x} (buckets {orig:x?})");
+                } else {
+                    viper::dlog!("model-replacement: veh+{a:#x}->+{b:#x} = {drw:#x} not a drawable");
+                }
+            }
+        }
+        if let Some(al) = v.alias.as_mut() {
+            if al.step(400_000) {
+                viper::dlog!("model-replacement: alias scan done ({} blocks): {:#x?}", al.blocks, al.found);
+                let found = al.found.clone();
+                v.alias = None;
+                for sw in &v.swaps {
+                    let ranges = sw.patched_ranges();
+                    let Some(&(base, _)) = ranges.first() else { continue };
+                    for &a in &found {
+                        let delta = a.wrapping_sub(base);
+                        for &(r, len) in &ranges {
+                            let q = viper_rt::sys::query(r.wrapping_add(delta));
+                            viper::dlog!("model-replacement:   alias of {r:#x} at {:#x}: {:x?}", r.wrapping_add(delta), q.map(|q| (q.base, q.size, q.protect)));
+                            if v.alias_touch {
+                                let n = viper::native_vehicle::touch_pages(r.wrapping_add(delta), len);
+                                viper::dlog!("model-replacement:   touched {n} pages");
+                            }
+                        }
+                    }
+                    if v.alias_touch {
+                        for &(r, len) in &ranges {
+                            let _ = viper::native_vehicle::touch_pages(r, len);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sc) = v.scan.as_mut() {
+            v.scan_log_at += 1.0;
+            if v.scan_log_at as u32 % 4 == 0 {
+                viper::dlog!("model-replacement: scan at {:#x} ({} MB, {} hits)", sc.cursor(), sc.scanned >> 20, sc.hits.len());
+            }
+            if sc.step(192 << 20) {
+                viper::dlog!("model-replacement: scan done ({} MB, {} hits)", sc.scanned >> 20, sc.hits.len());
+                for &(a, t) in sc.hits.iter().take(200) {
+                    let d = a - 0x10;
+                    let dr = viper::native_vehicle::looks_like_drawable(d);
+                    let verts = if dr { viper::native_vehicle::drawable_lod0_verts(d) } else { 0 };
+                    viper::dlog!("model-replacement: hit {a:#x} = {t:#x} drawable={dr} verts={verts}");
+                }
+                v.scan = None;
+            }
+        }
+        if v.probe_pending {
+            v.probe_pending = false;
+            viper::dlog!("model-replacement: probing lazer at {dist:.0} m ({lp:#x})");
+            viper::native_vehicle::probe_vehicle(lp);
+            let frag = viper::native_vehicle::frag_drawable(lp).unwrap_or(0);
+            viper::native_vehicle::log_buffer_addresses(frag);
+            let _ = viper::native_vehicle::handler_frag_types(lp);
+            let (arr, alt) = viper::native_vehicle::frag_drawable_array(lp);
+            viper::dlog!("model-replacement: frag drawable array n={} alt(+0xD8)={alt:#x}", arr.len());
+            for (i, &d) in arr.iter().enumerate() {
+                let ok = viper::native_vehicle::looks_like_drawable(d);
+                let verts = if ok { viper::native_vehicle::drawable_lod0_verts(d) } else { 0 };
+                let rad = unsafe { core::ptr::read_unaligned((d + 0x2C) as *const f32) };
+                viper::dlog!("model-replacement:   [{i}] {d:#x} drawable={ok} verts={verts} radius={rad:.2}");
+                if ok && i > 0 && verts > 200 {
+                    viper::native_vehicle::probe_vehicle_drawable("arr", d, false);
+                }
+            }
+            if !v.ft_path.is_empty() {
+                let d = viper::native_vehicle::resolve_ft_path(lp, &v.ft_path);
+                viper::dlog!("model-replacement: ft path {:x?} -> {d:#x?}", v.ft_path);
+                if let Some(d) = d {
+                    viper::native_vehicle::probe_vehicle_drawable("ftpath", d, false);
+                    viper::native_vehicle::log_buffer_addresses(d);
+                }
+            }
+            if let Ok(me) = g.player() {
+                let dh = viper::native_mesh::ped_draw_handler(&me);
+                for rdp in viper::native_mesh::render_data_ptrs(dh).into_iter().take(1) {
+                    let hair = unsafe { core::ptr::read_unaligned((rdp + 0x150) as *const usize) };
+                    viper::dlog!("model-replacement: ped hair drawable {hair:#x}");
+                    if viper::native_vehicle::looks_like_drawable(hair) {
+                        viper::native_vehicle::log_buffer_addresses(hair);
+                    }
+                }
+            }
+            if !v.scan_requested {
+                return;
+            }
+            let sg = viper::native_vehicle::shader_group_of(frag);
+            viper::dlog!("model-replacement: scanning memory for shader group {sg:#x} (frag {frag:#x})");
+            let inst = viper::native_vehicle::vehicle_frag_inst(lp).unwrap_or(0);
+            let cache = if inst != 0 { unsafe { core::ptr::read_unaligned(inst as *const usize) } } else { 0 };
+            let _ = cache;
+            let win = |a: usize| (a.saturating_sub(1 << 30) & !0xFFFF, a.saturating_add(1 << 30));
+            let ranges = alloc::vec![win(lp), win(inst), win(frag), win(sg)];
+            viper::dlog!("model-replacement: scan windows {ranges:#x?}");
+            let mut targets = alloc::vec![sg, frag];
+            targets.extend(viper::native_vehicle::shader_group_shaders(sg));
+            viper::dlog!("model-replacement: scan targets {targets:#x?}");
+            v.scan = Some(viper::native_vehicle::PtrScan::with_ranges(targets, ranges));
+            v.scan_log_at = 0.0;
+            for &(a, b) in &v.extra_paths {
+                let p1 = unsafe { core::ptr::read_unaligned((lp + a) as *const usize) };
+                if p1 > 0x10000 {
+                    let drw = unsafe { core::ptr::read_unaligned((p1 + b) as *const usize) };
+                    viper::native_vehicle::probe_vehicle_drawable("extra", drw, true);
+                    viper::native_vehicle::log_shader_slots(drw);
+                }
+            }
+        }
+        if let Some(path) = v.glb.clone() {
+            if v.installed_on == Some(lp) {
+                return;
+            }
+            if v.extra_paths.is_empty()
+                && !viper::native_vehicle::frag_drawable(lp).is_some_and(viper::native_vehicle::looks_like_drawable)
+            {
+                // Freshly spawned: its fragment isn't streamed in yet; try again next tick.
+                return;
+            }
+            // Another Lazer of the same model: its fragment is shared and already patched.
+            if let Some(fd) = viper::native_vehicle::frag_drawable(lp) {
+                if v.abs_drawables.is_empty() && v.swaps.iter().any(|s| s.drawable() == fd && s.is_live()) {
+                    viper::dlog!("model-replacement: target lazer now {lp:#x} (same model, already patched)");
+                    v.installed_on = Some(lp);
+                    return;
+                }
+            }
+            v.restore_all();
+            let full = replace::resolve_glb_path(&path);
+            let wide: Vec<u16> = full.encode_utf16().collect();
+            let Some(bytes) = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&wide], ""), replace::MAX_GLB_BYTES) else {
+                viper::log!("model-replacement: vehicle glb not found: {full}");
+                v.glb = None;
+                return;
+            };
+            let asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+                Ok(a) => a,
+                Err(e) => {
+                    viper::log!("model-replacement: vehicle glb parse failed: {e}");
+                    v.glb = None;
+                    return;
+                }
+            };
+            // A baked texture sidecar goes with the .glb's own UVs (else UVs index a colour palette).
+            v.tex_sidecar = {
+                let tp = match full.rfind('.') {
+                    Some(i) => alloc::format!("{}.tex", &full[..i]),
+                    None => alloc::format!("{full}.tex"),
+                };
+                let tw: Vec<u16> = tp.encode_utf16().collect();
+                viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tw], ""), 16).is_some()
+            };
+            let opts = viper::native_vehicle::VehicleMeshOptions { collapse_lods: true, palette_uvs: !v.tex_sidecar, ..Default::default() };
+            v.swaps = if !v.abs_drawables.is_empty() {
+                let mut out = Vec::new();
+                v.body_drawables.clear();
+                for &drw in &v.abs_drawables.clone() {
+                    if !viper::native_vehicle::looks_like_drawable(drw) {
+                        viper::dlog!("model-replacement: {drw:#x} is not a drawable");
+                        continue;
+                    }
+                    viper::native_vehicle::probe_vehicle_drawable("abs", drw, false);
+                    if let Some(sw) = viper::native_vehicle::install_vehicle_mesh(drw, &asset, &opts) {
+                        out.push(sw);
+                        v.body_drawables.push(drw);
+                    }
+                }
+                out
+            } else if v.extra_paths.is_empty() {
+                // Every drawable sharing the fragment's skeleton (base + high-detail).
+                // The fragment drawable is the body (wider searches stalled the frame long enough
+                // to trip the game's hang watchdog).
+                let drws: Vec<usize> = viper::native_vehicle::frag_drawable(lp).into_iter().collect();
+                viper::dlog!("model-replacement: lazer body drawables {drws:#x?}");
+                v.body_drawables = drws.clone();
+                let mut out = Vec::new();
+                for drw in drws {
+                    viper::native_vehicle::log_shader_slots(drw);
+                    if let Some(sw) = viper::native_vehicle::install_vehicle_mesh(drw, &asset, &opts) {
+                        out.push(sw);
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::new();
+                v.body_drawables.clear();
+                for &(a, b) in &v.extra_paths {
+                    let p1 = unsafe { core::ptr::read_unaligned((lp + a) as *const usize) };
+                    if p1 < 0x10000 {
+                        continue;
+                    }
+                    let drw = unsafe { core::ptr::read_unaligned((p1 + b) as *const usize) };
+                    if !viper::native_vehicle::looks_like_drawable(drw) {
+                        viper::dlog!("model-replacement: veh+{a:#x}->+{b:#x} = {drw:#x} is not a drawable");
+                        continue;
+                    }
+                    viper::dlog!("model-replacement: installing into veh+{a:#x}->+{b:#x} = {drw:#x}");
+                    viper::native_vehicle::log_shader_slots(drw);
+                    if let Some(sw) = viper::native_vehicle::install_vehicle_mesh(drw, &asset, &opts) {
+                        out.push(sw);
+                        v.body_drawables.push(drw);
+                    }
+                }
+                out
+            };
+            v.installed_on = Some(lp);
+            viper::dlog!("model-replacement: vehicle install on lazer {lp:#x}: {} swap(s)", v.swaps.len());
+            v.base_bones = v.body_drawables.first().map_or(0, |&d| viper::native_vehicle::drawable_bone_count(d));
+            if let Some(ft) = viper::native_vehicle::vehicle_frag_type(lp) {
+                v.hide_alt_of(ft);
+            }
+            v.asset = Some(asset);
+            // Near the camera the vehicle draws a high-detail fragment instead; watch the draws.
+            draw_spy::WATCH.store(0, core::sync::atomic::Ordering::Relaxed);
+            match draw_spy::install() {
+                Ok(()) => {}
+                Err(e) => viper::log!("model-replacement: fragment draw hook: {e}"),
+            }
+            // Baked texture sidecar.
+            let tex_path = match full.rfind('.') {
+                Some(i) => alloc::format!("{}.tex", &full[..i]),
+                None => alloc::format!("{full}.tex"),
+            };
+            let tw: Vec<u16> = tex_path.encode_utf16().collect();
+            if let Some(b) = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tw], ""), 4096 * 4096 * 4 + 8) {
+                if b.len() >= 8 {
+                    let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    let h = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    if b.len() == 8 + (w as usize) * (h as usize) * 4 {
+                        let name = alloc::format!("viper_veh_{:x}", viper_rt::sys::now_ms() & 0xFFFF_FFFF);
+                        let mut px = b[8..].to_vec();
+                        if v.tex_swap_rb {
+                            for q in px.chunks_exact_mut(4) {
+                                q.swap(0, 2);
+                            }
+                        }
+                        if v.tex_flip_v {
+                            let row = (w as usize) * 4;
+                            let hh = h as usize;
+                            for y in 0..hh / 2 {
+                                let (a, b) = px.split_at_mut((hh - 1 - y) * row);
+                                a[y * row..(y + 1) * row].swap_with_slice(&mut b[..row]);
+                            }
+                        }
+                        if let Some(a) = v.tex_alpha {
+                            for q in px.chunks_exact_mut(4) {
+                                q[3] = a;
+                            }
+                        }
+                        v.tex = g.create_texture(&name, w, h, &px).ok();
+                        viper::dlog!("model-replacement: vehicle texture {tex_path} {w}x{h} queued");
+                    }
+                }
+            }
+        }
+    }
+
+    fn tick_debug_camera(&mut self, g: &Game<'_>) {
+        if self.debug_cam_mode == 0 {
+            if let Some(cam) = self.debug_cam.take() {
+                let _ = g.stop_rendering_cameras(0);
+                cam.destroy();
+            }
+            return;
+        }
+        let Ok(me) = g.player() else { return };
+        let ent = me.entity();
+        let (Ok(pos), Ok([r, f, _u])) = (ent.position(), ent.basis()) else { return };
+        let (from, to) = if self.debug_cam_mode == 4 {
+            // `debug_camera = "npc"`: frame the Nth nearest ped (`cam_npc`, 0 = nearest) full
+            // body, from the player's side of it.
+            let mut near: Vec<(f32, Vec3)> = g
+                .peds_near(pos, 80.0)
+                .into_iter()
+                .filter_map(|p| p.position().ok())
+                .map(|p| ((p - pos).length(), p))
+                .filter(|(d, _)| *d > 1.5)
+                .collect();
+            near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            // cam_npc >= 100: the same ped (n - 100) seen from its far side.
+            let (idx, flip) = if self.cam_npc >= 100 { (self.cam_npc - 100, -1.0) } else { (self.cam_npc, 1.0) };
+            let Some(&(_, np)) = near.get(idx.min(near.len().saturating_sub(1))) else { return };
+            let mut away = (pos - np) * flip;
+            away.z = 0.0;
+            let away = if away.length() > 0.01 { away * (1.0 / away.length()) } else { f };
+            // Behind the player, looking past them at the ped.
+            if flip < 0.0 {
+                (np + away * 5.0 + Vec3::new(0.0, 0.0, 1.2), np + Vec3::new(0.0, 0.0, -0.1))
+            } else {
+                (pos + away * 3.5 + Vec3::new(0.0, 0.0, 1.4), np + Vec3::new(0.0, 0.0, -0.1))
+            }
+        } else {
+            let dir = match self.debug_cam_mode {
+                1 => f,
+                2 => r,
+                _ => f * -1.0,
+            };
+            // Far enough and aimed low enough to frame the whole body, feet included.
+            (pos + dir * 4.8 + Vec3::new(0.0, 0.0, 0.1), pos + Vec3::new(0.0, 0.0, -0.35))
+        };
+        if self.debug_cam.is_none() {
+            let view = g.rendered_camera();
+            match g.create_camera(from, view.rotation, 50.0) {
+                Ok(cam) => {
+                    let r = g.render_cameras(&cam, 0);
+                    viper::log!("model-replacement: debug camera {} -> render {:?}", self.debug_cam_mode, r.err());
+                    self.debug_cam = Some(cam);
+                }
+                Err(e) => {
+                    viper::log!("model-replacement: debug camera failed: {e}");
+                    self.debug_cam_mode = 0;
+                }
+            }
+        }
+        if let Some(cam) = self.debug_cam {
+            let _ = cam.set_position(from);
+            let _ = cam.look_at(from, to);
+        }
+    }
+
+    fn primary_target(&self) -> Target {
+        self.replacer
+            .rules()
+            .first()
+            .map(|r| r.target.clone())
+            .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] })
+    }
+
+    fn primary_clothing(&self) -> ForcedClothing {
+        match self.replacer.rules().first().map(|r| &r.replacement) {
+            Some(Replacement::InGame { clothing, .. }) => clothing.clone(),
+            _ => ForcedClothing::None,
+        }
+    }
+
+    fn primary_summary(&self) -> (String, String, String) {
+        let Some(r) = self.replacer.rules().first() else {
+            return (
+                String::from("None"),
+                String::from("None"),
+                String::from("Default"),
+            );
+        };
+        let from_lbl = target_label(&r.target);
+        match &r.replacement {
+            Replacement::InGame { model, clothing } => (
+                from_lbl,
+                format!("In-Game: {}", model_label(*model)),
+                clothing_summary(clothing),
+            ),
+            Replacement::ExternalMesh(spec) => {
+                let name = if self.primary_glb_label.is_empty() {
+                    format!("slot {}", spec.slot)
+                } else {
+                    self.primary_glb_label.clone()
+                };
+                (
+                    from_lbl,
+                    format!("GLB: {name}"),
+                    format!("{:.2}x / {}", spec.scale, rig_label(spec.rig)),
+                )
+            }
+            Replacement::ExternalMeshPool(specs) => (
+                from_lbl,
+                format!("GLB Pool ({} meshes)", specs.len()),
+                format!("{:.2}x / {}", self.glb_opts.scale, rig_label(self.glb_opts.rig)),
+            ),
+        }
+    }
+
+    fn register_external_mesh(&mut self, path: &str) -> Result<u32> {
+        if fallback_raster::select_backend(scene3d::is_available())
+            == fallback_raster::RendererBackend::HostScene3d
+        {
+            match self.replacer.register_glb_file(path) {
+                Ok(slot) => return Ok(slot),
+                Err(viper::Error::Unsupported(_)) => {
+                    // Host emulator does not expose viper_scene3d_register_glb — fall through.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let key = replace::resolve_glb_path(path);
+        if let Some(&(_, slot)) = self.fallback_loaded.iter().find(|(k, _)| k == &key) {
+            self.using_fallback_renderer = true;
+            return Ok(slot);
+        }
+        if self.fallback_next_slot >= scene3d::MAX_SLOTS {
+            return Err(viper::Error::Refused("no free fallback mesh slots remaining"));
+        }
+
+        if let Err(err) = fallback_d3d12::install_hooks() {
+            viper::log!("model-replacement: D3D12 fallback hook install failed: {err}");
+            return Err(viper::Error::Unsupported("D3D12 fallback hook install failed"));
+        }
+
+        let wide: Vec<u16> = key.encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        let bytes = viper_rt::sys::read_file(&wp, replace::MAX_GLB_BYTES)
+            .ok_or(viper::Error::NotFound)?;
+
+        let slot = self.fallback_next_slot;
+        let (verts, tris, textures) = fallback_d3d12::register_glb_bytes(slot, &bytes).map_err(|e| {
+            viper::log!("model-replacement: failed to parse '{path}' for D3D12 fallback: {e}");
+            viper::Error::InvalidArgument("invalid .glb / .vrm mesh")
+        })?;
+
+        self.fallback_next_slot += 1;
+        self.fallback_loaded.push((key, slot));
+        self.using_fallback_renderer = true;
+        viper::log!(
+            "model-replacement: host scene3d unavailable; loaded '{path}' into built-in D3D12 renderer (slot={slot}, verts={verts}, tris={tris}, textures={textures})"
+        );
+        Ok(slot)
+    }
+
+    fn build_runtime_rules(&mut self) -> Vec<Rule> {
+        let mut out = Vec::new();
+        for cr in self.config_rules.clone() {
+            match cr {
+                ConfigRule::InGame { target, model, clothing } => {
+                    out.push(Rule::in_game(target, model, clothing));
+                }
+                ConfigRule::ExternalGlb { target, paths, opts } => {
+                    let for_vehicle = matches!(target, Target::AllVehicles { .. });
+                    let mut specs = Vec::new();
+                    for p in &paths {
+                        match self.register_external_mesh(p) {
+                            Ok(slot) => {
+                                let mut spec = opts.to_spec(slot, for_vehicle);
+                                if opts.skeleton && !for_vehicle && !self.using_fallback_renderer {
+                                    match self.replacer.register_bone_rig_file(p, opts.scale) {
+                                        Ok(rig) => spec = spec.with_bone_rig(rig),
+                                        Err(e) => viper::log!("model-replacement: skeleton rig for '{p}' failed: {e}"),
+                                    }
+                                }
+                                specs.push(spec);
+                            }
+                            Err(e) => viper::log!("model-replacement: failed to load '{p}': {e}"),
+                        }
+                    }
+                    if specs.len() == 1 {
+                        if let Some(p) = paths.first() {
+                            self.primary_glb_label = p.clone();
+                        }
+                        out.push(Rule::external_mesh(target, specs.remove(0)));
+                    } else if specs.len() > 1 {
+                        self.primary_glb_label = paths.join("|");
+                        out.push(Rule::external_mesh_pool(target, specs));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn sync_glb_opts_to_primary(&mut self) {
+        if let Some(rule) = self.replacer.rules_mut().first_mut() {
+            let for_vehicle = matches!(rule.target, Target::AllVehicles { .. });
+            match &mut rule.replacement {
+                Replacement::ExternalMesh(spec) => {
+                    let slot = spec.slot;
+                    *spec = self.glb_opts.to_spec(slot, for_vehicle);
+                }
+                Replacement::ExternalMeshPool(specs) => {
+                    for spec in specs.iter_mut() {
+                        let slot = spec.slot;
+                        *spec = self.glb_opts.to_spec(slot, for_vehicle);
+                    }
+                }
+                Replacement::InGame { .. } => {}
+            }
+        }
+    }
+
+    fn restore_native_swap(&mut self, g: &Game<'_>) {
+        if let Some(mut swap) = self.native_swap.take() {
+            swap.restore(g);
+        }
+        self.native_swap_key = None;
+        self.native_swap_failed_ped = None;
+    }
+
+    fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
+        if !self.prefer_native_mesh || !self.replacer.is_enabled() {
+            if self.native_swap.is_some() {
+                self.restore_native_swap(g);
+            }
+            return false;
+        }
+        if g.cutscene_active() {
+            return self.native_swap.is_some();
+        }
+
+        let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
+            Some(ConfigRule::ExternalGlb { target, paths, opts })
+                if target.targets_peds() && !paths.is_empty() =>
+            {
+                (target.clone(), paths[0].clone(), opts.scale, opts.z_offset)
+            }
+            _ => {
+                if self.native_swap.is_some() {
+                    self.restore_native_swap(g);
+                }
+                return false;
+            }
+        };
+
+        let Ok(me) = g.player() else {
+            return false;
+        };
+        let Ok(cur_model) = me.model() else {
+            return false;
+        };
+        if !target.matches_model(cur_model, viper::EntityKind::Ped, None) {
+            if self.native_swap.is_some() {
+                self.restore_native_swap(g);
+            }
+            return false;
+        }
+        let dh = viper::native_mesh::ped_draw_handler(&me);
+        if dh == 0 {
+            return false;
+        }
+        let ped_ptr = dh;
+
+        if let Some(ref mut swap) = self.native_swap {
+            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
+                swap.tick_texture(g);
+                return true;
+            }
+            self.restore_native_swap(g);
+        }
+
+        if self.native_swap_failed_ped == Some(ped_ptr) {
+            return false;
+        }
+
+        let full = replace::resolve_glb_path(&glb_path);
+        let wide: Vec<u16> = full.encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        let Some(bytes) = viper_rt::sys::read_file(&wp, replace::MAX_GLB_BYTES) else {
+            viper::log!("model-replacement: native_mesh failed to read '{full}', falling back to scene3d");
+            self.native_swap_failed_ped = Some(ped_ptr);
+            return false;
+        };
+        let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+            Ok(a) => a,
+            Err(e) => {
+                viper::log!("model-replacement: native_mesh failed to parse '{glb_path}': {e}, falling back to scene3d");
+                self.native_swap_failed_ped = Some(ped_ptr);
+                return false;
+            }
+        };
+        if !asset.has_skin_weights() {
+            asset.auto_skin_humanoid();
+        }
+        self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
+        // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
+        // generation) is refused, which would leave the old texture bound.
+        let tex_name = format!("viper_nm_{:x}_{}", viper_rt::sys::now_ms() & 0xFFFF_FFFF, self.native_tex_seq);
+        // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
+        let tex_path = match full.rfind('.') {
+            Some(i) => alloc::format!("{}.tex", &full[..i]),
+            None => alloc::format!("{full}.tex"),
+        };
+        let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
+        let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+        let baked = tex_bytes.as_ref().and_then(|b| {
+            if b.len() < 8 {
+                return None;
+            }
+            let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
+            let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
+            (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
+        });
+        if baked.is_some() {
+            viper::dlog!("model-replacement: using baked texture {tex_path}");
+        }
+        let installed = if viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
+            viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
+        } else {
+            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked)
+        };
+        match installed {
+            Some(swap) => {
+                // Ensure the ped isn't alpha-hidden by a prior scene3d pass.
+                let _ = me.reset_alpha();
+                scene3d::clear();
+                self.native_swap = Some(swap);
+                self.native_swap_key = Some((ped_ptr, glb_path));
+                true
+            }
+            None => {
+                viper::dlog!("model-replacement: native_mesh install returned None for '{glb_path}', falling back to scene3d");
+                self.native_swap_failed_ped = Some(ped_ptr);
+                false
+            }
+        }
+    }
+
+    fn tick_facial(&mut self, g: &Game<'_>, dt: f32) {
+        self.facial_time += dt;
+        if self.facial_target == FacialTarget::Off || !self.facial.enabled {
+            return;
+        }
+        let eff = self.facial.effective_pose(self.facial_time);
+        if eff.is_neutral() {
+            return;
+        }
+        let mut posed_total = 0usize;
+        match self.facial_target {
+            FacialTarget::Off => {}
+            FacialTarget::Player => {
+                if let Ok(me) = g.player() {
+                    posed_total = self.facial.apply_to_ped(&me, self.facial_time);
+                }
+            }
+            FacialTarget::AllPeds => {
+                if let Ok(me) = g.player() {
+                    posed_total = self.facial.apply_to_ped(&me, self.facial_time);
+                    if let Ok(pos) = me.position() {
+                        let nearby = g.peds_near(pos, 40.0);
+                        for ped in nearby.iter().take(24) {
+                            self.facial.apply_to_ped(ped, self.facial_time);
+                        }
+                    }
+                }
+            }
+        }
+        let log_key = (self.facial_target as u8, self.facial.preset as u8, posed_total);
+        if log_key != self.last_facial_log_key {
+            self.last_facial_log_key = log_key;
+            viper::dlog!(
+                "model-replacement: facial posed={} bones (target={}, preset={}, intensity={:.2})",
+                posed_total,
+                self.facial_target.label(),
+                self.facial.preset.name(),
+                self.facial.pose.intensity,
+            );
+        }
+    }
+
+    fn facial_summary(&self) -> String {
+        if self.facial_target == FacialTarget::Off || !self.facial.enabled {
+            return String::from("Off");
+        }
+        let preset = self.facial.preset.name();
+        let pct = (self.facial.pose.intensity * 100.0) as i32;
+        format!("{} ({} · {}%)", self.facial_target.label(), preset, pct)
+    }
+}
+
+fn parse_facial_from_mod(m: &mut Mod) -> (FacialTarget, FacialController) {
+    let target = m
+        .setting("facial_target")
+        .map(FacialTarget::parse)
+        .unwrap_or(FacialTarget::Player);
+    let preset = m
+        .setting("facial_preset")
+        .map(FacialPreset::from_name)
+        .unwrap_or(FacialPreset::Neutral);
+    let mut pose = if preset == FacialPreset::Custom {
+        FacialPose::NEUTRAL
+    } else {
+        preset.to_pose()
+    };
+    if let Some(v) = m.setting("facial_jaw").and_then(parse_f32) {
+        pose.jaw_open = v;
+    }
+    if let Some(v) = m.setting("facial_smile").and_then(parse_f32) {
+        pose.smile = v;
+    }
+    if let Some(v) = m.setting("facial_brow").and_then(parse_f32) {
+        pose.brow_raise = v;
+    }
+    if let Some(v) = m.setting("facial_blink_l").and_then(parse_f32) {
+        pose.blink_left = v;
+    }
+    if let Some(v) = m.setting("facial_blink_r").and_then(parse_f32) {
+        pose.blink_right = v;
+    }
+    if let Some(v) = m.setting("facial_eye_yaw").and_then(parse_f32) {
+        pose.eye_yaw = v;
+    }
+    if let Some(v) = m.setting("facial_eye_pitch").and_then(parse_f32) {
+        pose.eye_pitch = v;
+    }
+    if let Some(v) = m.setting("facial_cheek").and_then(parse_f32) {
+        pose.cheek_puff = v;
+    }
+    if let Some(v) = m.setting("facial_pucker").and_then(parse_f32) {
+        pose.lip_pucker = v;
+    }
+    if let Some(v) = m.setting("facial_intensity").and_then(parse_f32) {
+        pose.intensity = v;
+    }
+    if let Some(b) = m.setting_bool("facial_additive") {
+        pose.additive = b;
+    }
+    let mut ctrl = FacialController::new();
+    ctrl.preset = preset;
+    ctrl.pose = pose.clamped();
+    ctrl.enabled = target != FacialTarget::Off;
+    (target, ctrl)
+}
+
+pub fn register(m: &mut Mod) {
+    m.author("VIper").description(
+        "Model Replacement and character swap: replace any ped, vehicle, or object with another in-game model (forced outfits, Appearance Menu presets, copy the nearest NPC) or an external .glb / .vrm 3D mesh, plus native facial expression control.",
+    );
+
+    let auto_enable = m.setting_bool("enabled").unwrap_or(false);
+    let base_slot = m
+        .setting_u64("base_slot")
+        .map(|v| v as u32)
+        .unwrap_or(DEFAULT_BASE_SLOT);
+    let glb_opts = parse_glb_defaults(m);
+    let config_rules = parse_config_rules(m, &glb_opts);
+    let prefer_native_mesh = m.setting_bool("native_mesh").unwrap_or(true);
+    let (facial_target, facial) = parse_facial_from_mod(m);
+
+    let shared = Rc::new(RefCell::new(FrontendState {
+        auto_enable,
+        replacer: ModelReplacer::with_base_slot(base_slot),
+        config_rules,
+        primary_glb_label: String::new(),
+        glb_opts,
+        prefer_native_mesh,
+        native_dump: false,
+        veh: VehicleTest::default(),
+        npcs: Default::default(),
+        play_jason: false,
+        no_ragdoll: false,
+        keep_timer: 0,
+        native_swap: None,
+        native_swap_key: None,
+        native_swap_failed_ped: None,
+        native_tex_seq: 0,
+        facial,
+        facial_target,
+        facial_time: 0.0,
+        last_facial_log_key: (0, 0, 0),
+        // 0: the first poll applies mods/viper_model_replacement.toml (inside the private bundle,
+        // `m.setting` reads the shared viper.toml instead).
+        last_toml_hash: 0,
+        toml_poll_timer: 0.5,
+        debug_cam_mode: 0,
+        cam_npc: 0,
+        debug_cam: None,
+        debug_cam_lost: 0,
+        using_fallback_renderer: false,
+        fallback_next_slot: base_slot,
+        fallback_loaded: Vec::new(),
+        fallback_instances: Vec::new(),
+        saved: None,
+        first_toml_poll: true,
+    }));
+
+    let st = shared.clone();
+    m.on_start(move |g| {
+        {
+            let mut s = st.borrow_mut();
+            if let Some(saved) = read_saved_swap(g) {
+                s.config_rules = vec![s.saved_config_rule(&saved)];
+                s.auto_enable = saved.enabled;
+                s.saved = Some(saved);
+            }
+            let rules = s.build_runtime_rules();
+            s.replacer.set_rules(g, rules);
+            if s.auto_enable {
+                s.replacer.set_enabled(g, true);
+            }
+        }
+        let tick = st.clone();
+        let mut probed_native = false;
+        let mut probe_delay = 3.0f32;
+        g.every(0, move |g| {
+            let mut s = tick.borrow_mut();
+            let dt = 1.0 / 60.0;
+            if !probed_native {
+                probe_delay -= dt;
+                if probe_delay <= 0.0 {
+                    probed_native = true;
+                    if let Ok(me) = g.player() {
+                        viper::bone_rig::BoneRig::log_skeleton(&me);
+                        if s.prefer_native_mesh {
+                            viper::native_mesh::probe_ped(g, &me);
+                        }
+                    }
+                }
+            }
+            s.tick_vehicle(g);
+            s.tick_player_keep(g);
+            s.npcs.tick(g);
+            if s.native_dump {
+                s.native_dump = false;
+                if let Ok(me) = g.player() {
+                    viper::native_mesh::dump_host_geometry(&me);
+                }
+            }
+            s.toml_poll_timer -= dt;
+            if s.toml_poll_timer <= 0.0 {
+                s.toml_poll_timer = 0.5;
+                if let Some(bytes) = read_config_toml() {
+                    let h = fnv1a_64(&bytes);
+                    if h != s.last_toml_hash {
+                        s.last_toml_hash = h;
+                        if let Ok(text) = core::str::from_utf8(&bytes) {
+                            apply_live_toml(&mut s, g, text);
+                            if s.first_toml_poll {
+                                if let Some(saved) = s.saved.clone() {
+                                    let rule = s.saved_config_rule(&saved);
+                                    s.rebuild_rules(g, vec![rule], saved.enabled);
+                                }
+                            }
+                        }
+                    }
+                }
+                s.first_toml_poll = false;
+            }
+            let native_active = if probed_native {
+                s.tick_native_mesh(g)
+            } else {
+                false
+            };
+            if !native_active {
+                if s.using_fallback_renderer {
+                    s.fallback_instances.clear();
+                    let mut buf = core::mem::take(&mut s.fallback_instances);
+                    s.replacer.collect_instances(g, dt, &mut buf);
+                    if !buf.is_empty() {
+                        let cam = scene3d::SceneCamera::from_game(g);
+                        fallback_d3d12::submit(&cam, &buf);
+                    } else {
+                        fallback_d3d12::clear();
+                    }
+                    s.fallback_instances = buf;
+                } else {
+                    s.replacer.tick(g, dt);
+                }
+            } else if s.using_fallback_renderer {
+                fallback_d3d12::clear();
+            }
+            s.tick_facial(g, dt);
+            s.tick_debug_camera(g);
+            Ok(Flow::Continue)
+        });
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.on_unload(move |g| {
+        draw_spy::uninstall();
+        let mut s = st.borrow_mut();
+        s.npcs.restore(g);
+        ped_tex::uninstall();
+        drawable_guard::uninstall();
+        s.debug_cam_mode = 0;
+        s.tick_debug_camera(g);
+        s.restore_native_swap(g);
+        s.veh.restore_all();
+        if let Some(cam) = s.veh.cam.take() {
+            let _ = g.stop_rendering_cameras(0);
+            cam.destroy();
+        }
+        viper::native_vehicle::unsilence(&s.veh.silenced);
+        s.veh.silenced.clear();
+        for (d, orig) in s.veh.hidden.drain(..) {
+            unsafe { core::ptr::write_unaligned((d + 0x80) as *mut [u32; 4], orig) };
+        }
+        s.replacer.set_enabled(g, false);
+        fallback_d3d12::uninstall();
+        Ok(())
+    });
+
+    m.menu(Key::F8, ReplaceMenu::new(shared.clone()));
+
+    let st = shared.clone();
+    m.unbound_action("toggle", move |g| {
+        let on = {
+            let mut s = st.borrow_mut();
+            let next = !s.replacer.is_enabled();
+            if !next {
+                s.restore_native_swap(g);
+                fallback_d3d12::clear();
+            }
+            s.replacer.set_enabled(g, next);
+            next
+        };
+        g.notify(if on {
+            "Model Replacement: ON"
+        } else {
+            "Model Replacement: OFF"
+        })
+    });
+
+    let st = shared.clone();
+    m.unbound_action("restore_all", move |g| {
+        let mut s = st.borrow_mut();
+        s.restore_native_swap(g);
+        fallback_d3d12::clear();
+        s.replacer.set_enabled(g, false);
+        g.notify("Model Replacement restored")
+    });
+
+    let st = shared.clone();
+    m.unbound_action("everyone_but_jason_mandy", move |g| {
+        let mut s = st.borrow_mut();
+        s.primary_glb_label.clear();
+        let rule = Rule::in_game(
+            Target::AllPeds { exclude: vec![JASON] },
+            MANDY,
+            ForcedClothing::ModelDefault(MANDY),
+        );
+        s.replacer.set_rules(g, vec![rule]);
+        s.replacer.set_enabled(g, true);
+        g.notify("Model Replacement: Everyone except Jason -> Mandy")
+    });
+
+    let st = shared.clone();
+    m.unbound_action("status", move |g| {
+        let s = st.borrow();
+        let (from, to, detail) = s.primary_summary();
+        viper::dlog!(
+            "model-replacement: v={} enabled={} rules={} redirected={} dressed={} glb_instances={} scene3d={} fallback_d3d12={} primary=({} -> {} [{}])",
+            MOD_VERSION,
+            s.replacer.is_enabled(),
+            s.replacer.rules().len(),
+            s.replacer.redirected_count(),
+            s.replacer.dressed_count(),
+            s.replacer.active_mesh_instances(),
+            scene3d::is_available(),
+            fallback_d3d12::is_installed(),
+            from,
+            to,
+            detail,
+        );
+        let _ = g.notify(&format!("Model Replacement: {from} -> {to}"));
+        Ok(())
+    });
+
+    m.unbound_action("probe_native_mesh", |g| {
+        let me = g.player()?;
+        viper::native_mesh::probe_ped(g, &me);
+        g.notify("Native mesh probe written to viper.log")
+    });
+
+    register_character_swap_actions(m, &shared);
+}
+
+/// The actions the Character Swap mod had (bindable under `[keys]`), kept for its users.
+fn register_character_swap_actions(m: &mut Mod, shared: &Rc<RefCell<FrontendState>>) {
+    let st = shared.clone();
+    m.unbound_action("copy_nearest", move |g| copy_nearest_npc(g, &st));
+
+    let st = shared.clone();
+    m.unbound_action("save_settings", move |g| {
+        save_saved_state(g, &st.borrow())?;
+        g.notify("Saved Model Replacement settings (will auto-load on startup)")
+    });
+
+    m.unbound_action("clear_saved", |g| {
+        clear_saved_state(g)?;
+        g.notify("Cleared saved Model Replacement settings")
+    });
+
+    for (name, from, to) in [
+        ("swap_jason_mandy", JASON, MANDY),
+        ("swap_jason_lucia", JASON, LUCIA),
+        ("swap_lucia_jason", LUCIA, JASON),
+        ("swap_lucia_mandy", LUCIA, MANDY),
+    ] {
+        let st = shared.clone();
+        m.unbound_action(name, move |g| set_single_rule(g, &st, Target::Model(from), to));
+    }
+
+    m.unbound_action("tp_city", |g| {
+        // Vice Beach / Ocean Drive strip (high pedestrian density).
+        g.set_waypoint(Vec3::new(1600.0, -300.0, 0.0))?;
+        g.player()?.teleport_to_waypoint()?;
+        g.set_clock(14, 0)?;
+        Ok(())
+    });
+
+    m.unbound_action("gather_mandys", |g| {
+        let me = g.player()?;
+        let pos = me.entity().position()?;
+        let heading = me.heading()?;
+        let mut moved = 0usize;
+        // Up to 6 Mandys in a ring 3.2 m around the player, all facing the player.
+        for p in g.nearby_peds(120.0)? {
+            if moved >= 6 {
+                break;
+            }
+            if p.entity().model().ok() == Some(MANDY) {
+                let angle = heading + (moved as f32) * (core::f32::consts::TAU / 6.0);
+                let spot = Vec3::new(pos.x - libm_sin(angle) * 3.2, pos.y + libm_cos(angle) * 3.2, pos.z);
+                let _ = p.entity().set_position(spot);
+                let _ = p.entity().set_heading(angle + core::f32::consts::PI);
+                let _ = p.stand_still(Some(30_000));
+                moved += 1;
+            }
+        }
+        viper::log!("gather_mandys: placed {moved} Mandy ped(s) in a ring around the player");
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.unbound_action("spawn_from", move |g| {
+        let from = match st.borrow().primary_target() {
+            Target::Model(m) => m,
+            _ => LUCIA,
+        };
+        let me = g.player()?;
+        let pos = me.ahead(2.5)?;
+        let heading = me.heading()? + core::f32::consts::PI;
+        let ped = g.spawn_ped(from, pos, heading)?;
+        let actual = ped.entity().model()?;
+        viper::log!(
+            "spawn_from: requested {} ({}) -> spawned {} ({})",
+            from,
+            model_label(from),
+            actual,
+            model_label(actual),
+        );
+        Ok(())
+    });
+
+    m.unbound_action("dump_outfit", |g| {
+        let me = g.player()?;
+        let o = Outfit::of(g, &me)?;
+        let items = o.items(g);
+        o.release(g);
+        viper::log!("dump_outfit: player {:?} has {} item(s)", me.model(), items.len());
+        for (i, it) in items.iter().enumerate() {
+            viper::log!("  item[{i}]: {:08x}:{:08x}", it.hash, it.variant);
+        }
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.unbound_action("force_outfit_test", move |g| {
+        // The player's current outfit minus its first item, or a known outfit hash if the player
+        // has at most one item.
+        let me = g.player()?;
+        let o = Outfit::of(g, &me)?;
+        let mut items = o.items(g);
+        o.release(g);
+        let clothing = if items.len() > 1 {
+            let removed = items.remove(0);
+            viper::log!(
+                "force_outfit_test: forcing {} items (removed {:08x}:{:08x})",
+                items.len(),
+                removed.hash,
+                removed.variant
+            );
+            ForcedClothing::Items(items)
+        } else {
+            viper::log!("force_outfit_test: forcing outfit hash 0xd83caffb");
+            ForcedClothing::OutfitHash(Item { hash: 0xD83C_AFFB, variant: DEFAULT_VARIANT })
+        };
+        force_clothing(&st, g, clothing);
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.unbound_action("force_outfit_hash", move |g| {
+        force_clothing(&st, g, ForcedClothing::Items(jason_preset_items()));
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.unbound_action("force_female_outfit", move |g| {
+        force_clothing(&st, g, ForcedClothing::Items(female_preset_items()));
+        Ok(())
+    });
+
+    let st = shared.clone();
+    m.unbound_action("force_mandy_default", move |g| {
+        force_clothing(&st, g, ForcedClothing::ModelDefault(MANDY));
+        Ok(())
+    });
+
+    for (name, hash) in [
+        ("force_mandy_efe7", 0xEFE7_506Bu32),
+        ("force_mandy_ed9e", 0xED9E_CA8Eu32),
+        ("force_mandy_a63d", 0xA63D_B1FAu32),
+    ] {
+        let st = shared.clone();
+        m.unbound_action(name, move |g| {
+            force_clothing(&st, g, ForcedClothing::ModelAsset(MANDY, hash));
+            Ok(())
+        });
+    }
+
+    let st = shared.clone();
+    m.unbound_action("clear_clothing", move |g| {
+        force_clothing(&st, g, ForcedClothing::None);
+        g.notify("Forced clothing cleared")
+    });
+}
+
+// =================================================================================================
+// Character swap: saved swap, copy the nearest NPC, Appearance Menu presets
+// =================================================================================================
+
+impl FrontendState {
+    /// The in-game model the primary rule replaces with (`None` for a `.glb` / `.vrm` mesh).
+    fn primary_in_game_model(&self) -> Option<Model> {
+        match self.replacer.rules().first().map(|r| &r.replacement) {
+            Some(Replacement::InGame { model, .. }) => Some(*model),
+            _ => None,
+        }
+    }
+
+    /// Makes `rule` the only rule and turns replacement on.
+    fn set_primary(&mut self, g: &Game<'_>, rule: Rule) {
+        if rule.replacement.is_in_game() {
+            self.restore_native_swap(g);
+            fallback_d3d12::clear();
+            self.primary_glb_label.clear();
+        }
+        self.replacer.set_rules(g, vec![rule]);
+        self.replacer.set_enabled(g, true);
+    }
+
+    /// Forces `clothing` on the primary rule (an in-game model rule; a mesh rule has no clothes).
+    fn set_primary_clothing(&mut self, g: &Game<'_>, clothing: ForcedClothing) {
+        if let Some(rule) = self.replacer.rules_mut().first_mut() {
+            if let Replacement::InGame { clothing: ref mut c, .. } = rule.replacement {
+                *c = clothing;
+            }
+        }
+        self.replacer.bump_clothing();
+        if self.replacer.is_enabled() {
+            self.replacer.tick(g, 0.11);
+        }
+    }
+
+    /// Replaces the config rules, loads their meshes again and applies them.
+    fn rebuild_rules(&mut self, g: &Game<'_>, rules: Vec<ConfigRule>, enabled: bool) {
+        self.restore_native_swap(g);
+        fallback_d3d12::clear();
+        self.config_rules = rules;
+        self.primary_glb_label.clear();
+        // Reuse the slot range: a reload registers every mesh (and skeleton rig segment) again.
+        self.replacer.reset_mesh_slots();
+        self.fallback_loaded.clear();
+        self.fallback_next_slot = DEFAULT_BASE_SLOT;
+        self.using_fallback_renderer = false;
+        let runtime_rules = self.build_runtime_rules();
+        self.replacer.set_rules(g, runtime_rules);
+        self.replacer.set_enabled(g, enabled);
+    }
+
+    /// The rule a saved swap describes (missing parts default to the current primary rule).
+    fn saved_config_rule(&self, saved: &SavedSwap) -> ConfigRule {
+        let target = saved
+            .from
+            .as_deref()
+            .and_then(deserialize_target)
+            .unwrap_or_else(|| self.primary_target());
+        let to_raw = saved.to.as_deref().unwrap_or("mandy");
+        if let Some(paths) = parse_glb_target(to_raw) {
+            return ConfigRule::ExternalGlb { target, paths, opts: self.glb_opts.clone() };
+        }
+        let model = parse_model_token(to_raw).unwrap_or(MANDY);
+        let val = saved.clothing_val.as_deref();
+        let clothing = match saved.clothing_kind.as_deref() {
+            Some("none") => ForcedClothing::None,
+            Some("model_asset") => val
+                .and_then(parse_hex_or_dec_u64)
+                .map(|h| ForcedClothing::ModelAsset(model, h as u32))
+                .unwrap_or(ForcedClothing::ModelDefault(model)),
+            Some("outfit_hash") => val
+                .and_then(parse_item_token)
+                .map(ForcedClothing::OutfitHash)
+                .unwrap_or(ForcedClothing::None),
+            Some("items") => {
+                let items = val.map(parse_items_list).unwrap_or_default();
+                if items.is_empty() {
+                    ForcedClothing::None
+                } else {
+                    ForcedClothing::Items(items)
+                }
+            }
+            _ => ForcedClothing::ModelDefault(model),
+        };
+        ConfigRule::InGame { target, model, clothing }
+    }
+}
+
+/// The swap saved with "Save settings" (store keys `swap.*`), loaded on startup.
+#[derive(Clone, Debug, Default)]
+struct SavedSwap {
+    enabled: bool,
+    from: Option<String>,
+    to: Option<String>,
+    clothing_kind: Option<String>,
+    clothing_val: Option<String>,
+}
+
+const SAVED_KEYS: &[&str] = &[
+    "swap.saved",
+    "swap.enabled",
+    "swap.from",
+    "swap.to",
+    "swap.clothing_kind",
+    "swap.clothing_val",
+];
+
+/// This mod's saved swap, or (when it has none) the one the Character Swap mod saved.
+fn read_saved_swap(g: &Game<'_>) -> Option<SavedSwap> {
+    let store = g.store();
+    if store.get_bool("swap.saved") == Some(true) {
+        return Some(SavedSwap {
+            enabled: store.get_bool("swap.enabled").unwrap_or(true),
+            from: store.get("swap.from"),
+            to: store.get("swap.to"),
+            clothing_kind: store.get("swap.clothing_kind"),
+            clothing_val: store.get("swap.clothing_val"),
+        });
+    }
+    let text = g.read_other_mod_text(LEGACY_PACKAGE, viper::storage::STORE_FILE).ok()?;
+    let saved = parse_legacy_store(&text)?;
+    viper::log!("model-replacement: using the swap saved by Character Swap");
+    Some(saved)
+}
+
+/// Character Swap's `store.txt` (`key<TAB>value` lines): its saved swap, if it saved one.
+fn parse_legacy_store(text: &str) -> Option<SavedSwap> {
+    let get = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.trim_end_matches('\r').split_once('\t'))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| String::from(v))
+            .last()
+    };
+    let truthy = |v: Option<String>| v.map(|v| matches!(v.trim(), "true" | "1" | "yes" | "on"));
+    if truthy(get("swap.saved")) != Some(true) {
+        return None;
+    }
+    Some(SavedSwap {
+        enabled: truthy(get("swap.enabled")).unwrap_or(true),
+        from: get("swap.from"),
+        to: get("swap.to"),
+        clothing_kind: get("swap.clothing_kind"),
+        clothing_val: get("swap.clothing_val"),
+    })
+}
+
+/// Saves the primary rule (target, replacement and forced clothing) to load on startup.
+fn save_saved_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
+    let Some(rule) = s.replacer.rules().first() else {
+        return Err(Error::InvalidArgument("no replacement rule to save"));
+    };
+    let Some(from) = serialize_target(&rule.target) else {
+        return Err(Error::InvalidArgument("a single entity can't be saved as a target"));
+    };
+    let store = g.store();
+    match &rule.replacement {
+        Replacement::InGame { model, clothing } => {
+            store.set("swap.to", format!("0x{:016X}", model.hash()))?;
+            let (kind, val) = match clothing {
+                ForcedClothing::None => ("none", None),
+                ForcedClothing::ModelDefault(_) => ("model_default", None),
+                ForcedClothing::ModelAsset(_, h) => ("model_asset", Some(format!("0x{h:08X}"))),
+                ForcedClothing::OutfitHash(i) => {
+                    ("outfit_hash", Some(format!("0x{:08X}:0x{:08X}", i.hash, i.variant)))
+                }
+                ForcedClothing::Items(items) => {
+                    let parts: Vec<String> =
+                        items.iter().map(|i| format!("0x{:08X}:0x{:08X}", i.hash, i.variant)).collect();
+                    ("items", Some(parts.join(",")))
+                }
+            };
+            store.set("swap.clothing_kind", kind)?;
+            match val {
+                Some(v) => store.set("swap.clothing_val", v)?,
+                None => {
+                    store.remove("swap.clothing_val");
+                }
+            }
+        }
+        _ if !s.primary_glb_label.is_empty() => {
+            store.set("swap.to", format!("glb:{}", s.primary_glb_label))?;
+            store.remove("swap.clothing_kind");
+            store.remove("swap.clothing_val");
+        }
+        _ => return Err(Error::InvalidArgument("this mesh replacement has no file name to save")),
+    }
+    store.set("swap.from", from)?;
+    store.set("swap.enabled", s.replacer.is_enabled())?;
+    store.set("swap.saved", true)?;
+    store.save()
+}
+
+fn clear_saved_state(g: &Game<'_>) -> Result<()> {
+    let store = g.store();
+    for k in SAVED_KEYS {
+        store.remove(k);
+    }
+    store.save()
+}
+
+/// `one:0x..`, `all:0x..,0x..` (every ped except those), `vehicles:..`, `models:..`; `None` for a
+/// single entity (its handle means nothing after a restart).
+fn serialize_target(t: &Target) -> Option<String> {
+    let list = |v: &[Model]| {
+        let parts: Vec<String> = v.iter().map(|m| format!("0x{:016X}", m.hash())).collect();
+        parts.join(",")
+    };
+    match t {
+        Target::Model(m) => Some(format!("one:0x{:016X}", m.hash())),
+        Target::Models(v) => Some(format!("models:{}", list(v))),
+        Target::AllPeds { exclude } => Some(format!("all:{}", list(exclude))),
+        Target::AllVehicles { exclude } => Some(format!("vehicles:{}", list(exclude))),
+        Target::Entity(_) => None,
+    }
+}
+
+fn deserialize_target(s: &str) -> Option<Target> {
+    let list = |rest: &str| -> Vec<Model> {
+        rest.split(',').filter_map(|p| parse_model_token(p.trim())).collect()
+    };
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("one:") {
+        parse_model_token(rest.trim()).map(Target::Model)
+    } else if let Some(rest) = s.strip_prefix("models:") {
+        Some(Target::Models(list(rest)))
+    } else if let Some(rest) = s.strip_prefix("all:") {
+        Some(Target::AllPeds { exclude: list(rest) })
+    } else if let Some(rest) = s.strip_prefix("vehicles:") {
+        Some(Target::AllVehicles { exclude: list(rest) })
+    } else {
+        parse_target_token(s)
+    }
+}
+
+/// Makes the player (and everyone of the player's character) the nearest NPC: its model wearing
+/// its exact clothes. Saved to load on startup.
+fn copy_nearest_npc(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>) -> Result<()> {
+    let me = g.player()?;
+    let my_handle = me.entity().handle().ok();
+    let my_pos = me.position()?;
+    let mut best: Option<(f32, Ped<'_>)> = None;
+    for p in g.nearby_peds(30.0)? {
+        if my_handle.is_some() && p.entity().handle().ok() == my_handle {
+            continue;
+        }
+        let Ok(pos) = p.position() else { continue };
+        let d2 = (pos - my_pos).length();
+        if best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+            best = Some((d2, p));
+        }
+    }
+    let Some((_, nearest)) = best else {
+        return g.notify("No nearby NPC found within 30m");
+    };
+    let target_model = nearest.entity().model()?;
+    let items = Outfit::of(g, &nearest)
+        .map(|o| {
+            let items = o.items(g);
+            o.release(g);
+            items
+        })
+        .unwrap_or_default();
+    let item_count = items.len();
+    let my_model = me.model().unwrap_or(LUCIA);
+    let mut s = st.borrow_mut();
+    let source = match s.primary_target() {
+        Target::Model(m) if m == JASON || m == LUCIA => m,
+        _ if my_model == JASON => JASON,
+        _ => LUCIA,
+    };
+    let clothing = if items.is_empty() {
+        ForcedClothing::ModelDefault(target_model)
+    } else {
+        ForcedClothing::Items(items)
+    };
+    s.set_primary(g, Rule::in_game(Target::Model(source), target_model, clothing));
+    let saved = save_saved_state(g, &s);
+    drop(s);
+    if let Err(e) = saved {
+        viper::log!("model-replacement: saving the copied NPC failed: {e}");
+    }
+    let what = if item_count > 0 { format!("{item_count} items") } else { String::from("default outfit") };
+    g.notify(&format!("Copied nearest NPC {} ({what}) & saved!", model_label(target_model)))
+}
+
+/// Replaces `from` with `to` (keeping the kind of forced clothing) and turns replacement on.
+fn set_single_rule(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, from: Target, to: Model) -> Result<()> {
+    let label = target_label(&from);
+    {
+        let mut s = st.borrow_mut();
+        let clothing = match s.primary_clothing() {
+            ForcedClothing::None if s.primary_in_game_model().is_some() => ForcedClothing::None,
+            ForcedClothing::Items(v) => ForcedClothing::Items(v),
+            ForcedClothing::OutfitHash(i) => ForcedClothing::OutfitHash(i),
+            _ => ForcedClothing::ModelDefault(to),
+        };
+        s.set_primary(g, Rule::in_game(from, to, clothing));
+    }
+    viper::log!("model-replacement: {label} -> {}", model_label(to));
+    g.notify(&format!("Swap: {label} -> {}", model_label(to)))
+}
+
+/// Forces `clothing` on the primary rule and re-dresses at once.
+fn force_clothing(st: &Rc<RefCell<FrontendState>>, g: &Game<'_>, clothing: ForcedClothing) {
+    st.borrow_mut().set_primary_clothing(g, clothing);
+}
+
+/// The Appearance Menu mod's package (its folder under `mods\`) and its presets folder.
+const AM_PACKAGE: &str = "viper_appearance_menu";
+const AM_PRESETS: &str = "presets";
+/// How deep to look into the preset folders, and how many presets to list.
+const AM_DEPTH: usize = 8;
+const AM_MAX: usize = 500;
+
+/// A preset saved by the Appearance Menu: its path under `presets` (without `.txt`), the model it
+/// was saved on (0: clothes only, any character) and its pieces.
+#[derive(Clone)]
+struct AmPreset {
+    path: String,
+    model: u64,
+    items: Vec<Item>,
+}
+
+/// One preset line: `name|MODEL|HASH:STYLE,HASH:STYLE[,NPC]` (the Appearance Menu's format).
+fn parse_am_preset(line: &str) -> Option<(u64, Vec<Item>)> {
+    let mut p = line.trim().splitn(3, '|');
+    let (_name, model, list) = (p.next()?, p.next()?, p.next()?);
+    let model = u64::from_str_radix(model.trim(), 16).ok()?;
+    let hex = |s: &str| {
+        u32::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
+    };
+    let items: Vec<Item> = list
+        .split(',')
+        .filter_map(|i| {
+            let (h, v) = i.split_once(':')?;
+            Some(Item { hash: hex(h)?, variant: hex(v)? })
+        })
+        .collect();
+    (model != 0 || !items.is_empty()).then_some((model, items))
+}
+
+/// Every preset file in the Appearance Menu's presets folder (sorted by path).
+fn list_am_presets(g: &Game<'_>) -> Vec<AmPreset> {
+    fn walk(g: &Game<'_>, rel: &str, depth: usize, out: &mut Vec<AmPreset>) {
+        let dir = if rel.is_empty() { String::from(AM_PRESETS) } else { format!("{AM_PRESETS}/{rel}") };
+        for e in g.other_mod_files(AM_PACKAGE, &dir).unwrap_or_default() {
+            if out.len() >= AM_MAX || e.name.starts_with('_') {
+                continue;
+            }
+            let at = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+            if e.is_dir {
+                if depth < AM_DEPTH {
+                    walk(g, &at, depth + 1, out);
+                }
+            } else if let Some(path) = at.strip_suffix(".txt") {
+                let Ok(text) = g.read_other_mod_text(AM_PACKAGE, &format!("{AM_PRESETS}/{at}")) else {
+                    continue;
+                };
+                if let Some((model, items)) = text.trim_start_matches('\u{FEFF}').lines().find_map(parse_am_preset) {
+                    out.push(AmPreset { path: String::from(path), model, items });
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(g, "", 0, &mut out);
+    out.sort_by_key(|p| p.path.to_lowercase());
+    out
+}
+
+/// Puts an Appearance Menu preset on the replaced character: the replacement becomes the preset's
+/// character (kept for a clothes-only preset) wearing its pieces. Turns replacement on and saves.
+fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) -> Result<Model> {
+    let mut s = st.borrow_mut();
+    let target = match s.primary_target() {
+        // A character can't replace vehicles: fall back to the default ped target.
+        t if t.targets_vehicles() && !t.targets_peds() => Target::AllPeds { exclude: vec![JASON] },
+        t => t,
+    };
+    let to = if p.model != 0 {
+        Model::from_hash(p.model)
+    } else {
+        s.primary_in_game_model().unwrap_or(MANDY)
+    };
+    let clothing = if p.items.is_empty() {
+        ForcedClothing::ModelDefault(to)
+    } else {
+        ForcedClothing::Items(p.items.clone())
+    };
+    s.set_primary(g, Rule::in_game(target, to, clothing));
+    if let Err(e) = save_saved_state(g, &s) {
+        viper::log!("model-replacement: saving the preset swap failed: {e}");
+    }
+    viper::log!(
+        "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
+        p.path,
+        to.hash(),
+        p.items.len()
+    );
+    Ok(to)
+}
+
+fn libm_sin(mut x: f32) -> f32 {
+    while x > core::f32::consts::PI {
+        x -= core::f32::consts::TAU;
+    }
+    while x < -core::f32::consts::PI {
+        x += core::f32::consts::TAU;
+    }
+    let x2 = x * x;
+    let mut t = x;
+    let mut s = x;
+    for n in 1..8 {
+        t *= -x2 / ((2 * n) as f32 * (2 * n + 1) as f32);
+        s += t;
+    }
+    s
+}
+
+fn libm_cos(x: f32) -> f32 {
+    libm_sin(x + core::f32::consts::FRAC_PI_2)
+}
+
+// =================================================================================================
+// Config parsing
+// =================================================================================================
+
+fn parse_glb_defaults(m: &mut Mod) -> GlbDefaults {
+    let mut opts = GlbDefaults::default();
+    if let Some(v) = m.setting("scale").and_then(parse_f32) {
+        opts.scale = v.clamp(0.05, 50.0);
+    }
+    if let Some(v) = m.setting("z_offset").and_then(parse_f32) {
+        opts.z_offset = v.clamp(-10.0, 10.0);
+    }
+    if let Some(r) = m.setting("rig") {
+        opts.rig = parse_rig(r);
+        opts.skeleton = is_skeleton_rig(r);
+    }
+    if let Some(sh) = m.setting("shadow") {
+        let t = sh.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+            opts.shadow_radius = None;
+        } else if let Some(r) = parse_f32(t) {
+            opts.shadow_radius = if r > 0.0 { Some(r) } else { None };
+        }
+    }
+    if let Some(b) = m.setting_bool("hide_original") {
+        opts.hide_original = b;
+    }
+    if let Some(b) = m.setting_bool("skip_in_vehicle") {
+        opts.skip_in_vehicle = b;
+    }
+    if let Some(b) = m.setting_bool("occlusion_cull") {
+        opts.occlusion_cull = b;
+    }
+    if let Some(v) = m.setting("max_distance").and_then(parse_f32) {
+        opts.max_distance = Some(v.clamp(5.0, 500.0));
+    }
+    opts
+}
+
+fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
+    let mut out = Vec::new();
+    if let Some(rules_str) = m.setting("rules") {
+        for part in rules_str.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(rule) = parse_rule_spec(part, glb_opts) {
+                out.push(rule);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    let explicit_models = m.setting("from").is_some() || m.setting("to").is_some();
+    let mut target = m
+        .setting("from")
+        .and_then(parse_target_token)
+        .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
+
+    if let Some(excl_str) = m.setting("exclude") {
+        let extra: Vec<Model> = excl_str
+            .split(',')
+            .filter_map(|p| parse_model_token(p.trim()))
+            .collect();
+        match &mut target {
+            Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
+                for e in extra {
+                    if !exclude.contains(&e) {
+                        exclude.push(e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let to_raw = m.setting("to").map(str::trim).unwrap_or("mandy");
+    if let Some(paths) = parse_glb_target(to_raw) {
+        return vec![ConfigRule::ExternalGlb {
+            target,
+            paths,
+            opts: glb_opts.clone(),
+        }];
+    }
+
+    let to = parse_model_token(to_raw).unwrap_or(MANDY);
+    let clothing = if let Some(items_str) = m.setting("items") {
+        let items = parse_items_list(items_str);
+        if items.is_empty() {
+            ForcedClothing::None
+        } else {
+            ForcedClothing::Items(items)
+        }
+    } else if let Some(mo_str) = m.setting("model_outfit") {
+        let mo_str = mo_str.trim();
+        if mo_str.eq_ignore_ascii_case("default") {
+            ForcedClothing::ModelDefault(to)
+        } else if mo_str.eq_ignore_ascii_case("preset:jason") {
+            ForcedClothing::Items(jason_preset_items())
+        } else if mo_str.eq_ignore_ascii_case("preset:female") {
+            ForcedClothing::Items(female_preset_items())
+        } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
+            ForcedClothing::ModelAsset(to, h as u32)
+        } else {
+            ForcedClothing::None
+        }
+    } else if let Some(outfit_hash) = m.setting_u64("outfit") {
+        let variant = m.setting_u64("variant").unwrap_or(DEFAULT_VARIANT as u64) as u32;
+        ForcedClothing::OutfitHash(Item {
+            hash: outfit_hash as u32,
+            variant,
+        })
+    } else if !explicit_models {
+        ForcedClothing::ModelDefault(to)
+    } else {
+        ForcedClothing::None
+    };
+
+    vec![ConfigRule::InGame {
+        target,
+        model: to,
+        clothing,
+    }]
+}
+
+fn parse_rule_spec(spec: &str, glb_opts: &GlbDefaults) -> Option<ConfigRule> {
+    let (models_part, cloth_part) = match spec.split_once('@') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (spec.trim(), None),
+    };
+    let (from_s, to_s) = models_part.split_once("->")?;
+    let target = parse_target_token(from_s.trim())?;
+    if let Some(paths) = parse_glb_target(to_s.trim()) {
+        return Some(ConfigRule::ExternalGlb {
+            target,
+            paths,
+            opts: glb_opts.clone(),
+        });
+    }
+    let model = parse_model_token(to_s.trim())?;
+    let clothing = match cloth_part {
+        Some(c) if c.eq_ignore_ascii_case("default") => ForcedClothing::ModelDefault(model),
+        Some(c) if c.eq_ignore_ascii_case("preset:jason") => {
+            ForcedClothing::Items(jason_preset_items())
+        }
+        Some(c) if c.eq_ignore_ascii_case("preset:female") => {
+            ForcedClothing::Items(female_preset_items())
+        }
+        Some(c) if !c.is_empty() => parse_item_token(c)
+            .map(ForcedClothing::OutfitHash)
+            .unwrap_or(ForcedClothing::None),
+        _ => ForcedClothing::None,
+    };
+    Some(ConfigRule::InGame {
+        target,
+        model,
+        clothing,
+    })
+}
+
+fn parse_glb_target(s: &str) -> Option<Vec<String>> {
+    let s = s.trim();
+    let body = if let Some(rest) = s
+        .strip_prefix("glb:")
+        .or_else(|| s.strip_prefix("GLB:"))
+        .or_else(|| s.strip_prefix("vrm:"))
+        .or_else(|| s.strip_prefix("VRM:"))
+    {
+        rest.trim()
+    } else if fallback_raster::has_external_mesh_extension(s) {
+        s
+    } else {
+        return None;
+    };
+    let paths: Vec<String> = body
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+fn discover_external_mesh_files() -> Vec<String> {
+    let mut folder = viper::files::game_folder();
+    if !folder.is_empty() && !folder.ends_with('\\') && !folder.ends_with('/') {
+        folder.push('\\');
+    }
+    folder.push_str("mods\\models\\");
+    let wide: Vec<u16> = folder.encode_utf16().collect();
+    let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+    let Some(entries) = viper_rt::sys::list_dir(&wp) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir && fallback_raster::has_external_mesh_extension(&e.name))
+        .map(|e| e.name)
+        .collect();
+    out.sort();
+    out
+}
+
+fn parse_target_token(s: &str) -> Option<Target> {
+    let s = s.trim();
+    if s == "*" || s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") {
+        return Some(Target::AllPeds { exclude: Vec::new() });
+    }
+    if s.eq_ignore_ascii_case("vehicles") || s.eq_ignore_ascii_case("all_vehicles") {
+        return Some(Target::AllVehicles { exclude: Vec::new() });
+    }
+    if let Some(rest) = s.strip_prefix("*-") {
+        let excl: Vec<Model> = rest
+            .split('-')
+            .filter_map(|p| parse_model_token(p.trim()))
+            .collect();
+        return Some(Target::AllPeds { exclude: excl });
+    }
+    parse_model_token(s).map(Target::Model)
+}
+
+fn parse_model_token(s: &str) -> Option<Model> {
+    if s.eq_ignore_ascii_case("jason") {
+        return Some(JASON);
+    }
+    if s.eq_ignore_ascii_case("lucia") {
+        return Some(LUCIA);
+    }
+    if s.eq_ignore_ascii_case("mandy") {
+        return Some(MANDY);
+    }
+    if s.eq_ignore_ascii_case("vickie") || s.eq_ignore_ascii_case("vicky") {
+        return Some(VICKIE);
+    }
+    parse_hex_or_dec_u64(s).map(Model::from_hash)
+}
+
+fn parse_items_list(s: &str) -> Vec<Item> {
+    s.split(',')
+        .filter_map(|p| parse_item_token(p.trim()))
+        .collect()
+}
+
+fn parse_item_token(s: &str) -> Option<Item> {
+    if s.is_empty() {
+        return None;
+    }
+    let (h, v) = match s.split_once(':') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (s.trim(), None),
+    };
+    let hash = parse_hex_or_dec_u64(h)? as u32;
+    let variant = v
+        .and_then(parse_hex_or_dec_u64)
+        .map(|x| x as u32)
+        .unwrap_or(DEFAULT_VARIANT);
+    Some(Item { hash, variant })
+}
+
+fn parse_hex_or_dec_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn parse_f32(s: &str) -> Option<f32> {
+    s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// This mod's config file, `mods\viper_model_replacement.toml`, or (when it has none yet) the one
+/// the Character Swap mod it replaces left behind, `mods\viper_character_swap.toml`.
+fn read_config_toml() -> Option<Vec<u8>> {
+    let mut base = viper::files::game_folder();
+    if base.is_empty() {
+        return None;
+    }
+    if !base.ends_with('\\') && !base.ends_with('/') {
+        base.push('\\');
+    }
+    base.push_str("mods\\");
+    [CONFIG_FILE, LEGACY_CONFIG_FILE].iter().find_map(|name| {
+        let path = format!("{base}{name}");
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        viper_rt::sys::read_file(&wp, 64 * 1024)
+    })
+}
+
+const CONFIG_FILE: &str = "viper_model_replacement.toml";
+/// The config file of the Character Swap mod (merged into this one in 0.3.0).
+const LEGACY_CONFIG_FILE: &str = "viper_character_swap.toml";
+/// The Character Swap mod's package name (its folder under `mods\`, where its saved swap lives).
+const LEGACY_PACKAGE: &str = "viper-character-swap";
+
+fn parse_toml_mod_table(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_mod = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            in_mod = sec.eq_ignore_ascii_case("mod");
+            continue;
+        }
+        if !in_mod {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        out.push((String::from(key), String::from(val)));
+    }
+    out
+}
+
+fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
+    let kv = parse_toml_mod_table(text);
+    let get = |name: &str| -> Option<&str> {
+        kv.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let get_bool = |name: &str| -> Option<bool> {
+        match get(name)?.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    };
+    // Master debug switch: verbose logging, hook counters and the debug tools below
+    // (`debug_camera`, `debug_axes`, `npc_debug_red`) only work with `debug = true`.
+    let debug = get_bool("debug").unwrap_or(false);
+    viper::debug::set(debug);
+
+    let mut opts = GlbDefaults::default();
+    if let Some(v) = get("scale").and_then(parse_f32) {
+        opts.scale = v.clamp(0.05, 50.0);
+    }
+    if let Some(v) = get("z_offset").and_then(parse_f32) {
+        opts.z_offset = v.clamp(-10.0, 10.0);
+    }
+    if let Some(r) = get("rig") {
+        opts.rig = parse_rig(r);
+        opts.skeleton = is_skeleton_rig(r);
+    }
+    if let Some(sh) = get("shadow") {
+        let t = sh.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+            opts.shadow_radius = None;
+        } else if let Some(r) = parse_f32(t) {
+            opts.shadow_radius = if r > 0.0 { Some(r) } else { None };
+        }
+    }
+    if let Some(b) = get_bool("hide_original") {
+        opts.hide_original = b;
+    }
+    if let Some(b) = get_bool("skip_in_vehicle") {
+        opts.skip_in_vehicle = b;
+    }
+    if let Some(b) = get_bool("occlusion_cull") {
+        opts.occlusion_cull = b;
+    }
+    if let Some(v) = get("max_distance").and_then(parse_f32) {
+        opts.max_distance = Some(v.clamp(5.0, 500.0));
+    }
+
+    let mut new_config_rules = Vec::new();
+    if let Some(rules_str) = get("rules") {
+        for part in rules_str.split(',') {
+            let part = part.trim();
+            if !part.is_empty() {
+                if let Some(rule) = parse_rule_spec(part, &opts) {
+                    new_config_rules.push(rule);
+                }
+            }
+        }
+    }
+    if new_config_rules.is_empty() {
+        let mut target = get("from")
+            .and_then(parse_target_token)
+            .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
+        if let Some(excl_str) = get("exclude") {
+            let extra: Vec<Model> = excl_str
+                .split(',')
+                .filter_map(|p| parse_model_token(p.trim()))
+                .collect();
+            match &mut target {
+                Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
+                    for e in extra {
+                        if !exclude.contains(&e) {
+                            exclude.push(e);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let to_raw = get("to").map(str::trim).unwrap_or("mandy");
+        if let Some(paths) = parse_glb_target(to_raw) {
+            new_config_rules.push(ConfigRule::ExternalGlb {
+                target,
+                paths,
+                opts: opts.clone(),
+            });
+        } else {
+            let to = parse_model_token(to_raw).unwrap_or(MANDY);
+            let clothing = if let Some(items_str) = get("items") {
+                let items = parse_items_list(items_str);
+                if items.is_empty() {
+                    ForcedClothing::None
+                } else {
+                    ForcedClothing::Items(items)
+                }
+            } else if let Some(mo_str) = get("model_outfit") {
+                let mo_str = mo_str.trim();
+                if mo_str.eq_ignore_ascii_case("default") {
+                    ForcedClothing::ModelDefault(to)
+                } else if mo_str.eq_ignore_ascii_case("preset:jason") {
+                    ForcedClothing::Items(jason_preset_items())
+                } else if mo_str.eq_ignore_ascii_case("preset:female") {
+                    ForcedClothing::Items(female_preset_items())
+                } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
+                    ForcedClothing::ModelAsset(to, h as u32)
+                } else {
+                    ForcedClothing::None
+                }
+            } else {
+                ForcedClothing::None
+            };
+            new_config_rules.push(ConfigRule::InGame {
+                target,
+                model: to,
+                clothing,
+            });
+        }
+    }
+
+    let enabled = get_bool("enabled").unwrap_or(s.replacer.is_enabled());
+    if let Some(b) = get_bool("native_mesh") {
+        s.prefer_native_mesh = b;
+    }
+    if let Some(b) = get_bool("native_hide_direct") {
+        viper::native_mesh::NATIVE_HIDE_DIRECT.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_skip_md") {
+        viper::native_mesh::NATIVE_SKIP_MD.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("native_host") {
+        let v = v.trim().trim_matches('"');
+        let r = if v == "auto" { u32::MAX } else { v.parse::<u32>().unwrap_or(u32::MAX) };
+        viper::native_mesh::NATIVE_HOST.store(r, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("native_force_index") {
+        let v = v.trim().trim_matches('"');
+        let r = if v == "off" { u32::MAX } else { v.parse::<u32>().unwrap_or(u32::MAX) };
+        viper::native_mesh::NATIVE_FORCE_INDEX.store(r, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("native_region") {
+        let v = v.trim().trim_matches('"');
+        let r = if v == "off" { u32::MAX } else { v.parse::<u32>().unwrap_or(u32::MAX) };
+        viper::native_mesh::NATIVE_REGION.store(r, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("go_to") {
+        let p: Vec<f32> = v.trim().trim_matches('"').split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if p.len() == 3 {
+            s.veh.go_to = Some(Vec3::new(p[0], p[1], p[2]));
+            s.veh.go_base = true;
+        }
+    }
+    if get_bool("go_base") == Some(true) {
+        s.veh.go_base = true;
+        s.veh.invincible = true;
+    }
+    if let Some(b) = get_bool("invincible") {
+        s.veh.invincible = b;
+    }
+    if let Some(v) = get("vehicle_drawables") {
+        let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+        s.veh.extra_paths = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .filter_map(|p| p.split_once("->").and_then(|(a, b)| Some((parse(a)?, parse(b)?))))
+            .collect();
+        s.veh.restore_all();
+        s.veh.installed_on = None;
+    }
+    if let Some(v) = get("silence_abs") {
+        viper::native_vehicle::unsilence(&s.veh.silenced);
+        s.veh.silenced.clear();
+        for t in v.trim().trim_matches('"').split(',') {
+            if let Ok(d) = usize::from_str_radix(t.trim().trim_start_matches("0x"), 16) {
+                if viper::native_vehicle::looks_like_drawable(d) {
+                    let saved = viper::native_vehicle::silence_drawable(d);
+                    viper::dlog!("model-replacement: silenced {d:#x} ({} geometries)", saved.len());
+                    s.veh.silenced.extend(saved);
+                }
+            }
+        }
+    }
+    if let Some(v) = get("hide_abs") {
+        for (d, orig) in s.veh.hidden.drain(..) {
+            unsafe { core::ptr::write_unaligned((d + 0x80) as *mut [u32; 4], orig) };
+        }
+        for t in v.trim().trim_matches('"').split(',') {
+            if let Ok(d) = usize::from_str_radix(t.trim().trim_start_matches("0x"), 16) {
+                if viper::native_vehicle::looks_like_drawable(d) {
+                    let orig = unsafe { core::ptr::read_unaligned((d + 0x80) as *const [u32; 4]) };
+                    unsafe { core::ptr::write_unaligned((d + 0x80) as *mut [u32; 4], [0; 4]) };
+                    s.veh.hidden.push((d, orig));
+                    viper::dlog!("model-replacement: hid {d:#x}");
+                }
+            }
+        }
+    }
+    if let Some(v) = get("md_zero") {
+        // Debug: zero the meshlet count of each listed geometry (`md_zero = 0xgeom,...`).
+        for t in v.trim().trim_matches('"').split(',') {
+            if let Ok(geom) = usize::from_str_radix(t.trim().trim_start_matches("0x"), 16) {
+                let md = unsafe { core::ptr::read_unaligned((geom + 0x40) as *const usize) };
+                if md > 0x10000 && viper::native_vehicle::is_readable(md + 8, 8) {
+                    let h = unsafe { core::ptr::read_unaligned((md + 8) as *const u64) };
+                    unsafe { core::ptr::write_unaligned((md + 8) as *mut u64, h & !0x7FFF) };
+                    viper::dlog!("model-replacement: md_zero geom {geom:#x} md {md:#x} header {h:#x}");
+                }
+            }
+        }
+    }
+    if let Some(v) = get("hide_test") {
+        for (d, orig) in s.veh.hidden.drain(..) {
+            unsafe { core::ptr::write_unaligned((d + 0x80) as *mut [u32; 4], orig) };
+        }
+        let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+        s.veh.hide_paths = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .filter_map(|p| p.split_once("->").and_then(|(a, b)| Some((parse(a)?, parse(b)?))))
+            .collect();
+        s.veh.timer = 0.0;
+    }
+    if let Some(v) = get("lazer_cam") {
+        let v = v.trim().trim_matches('"');
+        s.veh.cam_mode = match v {
+            "side" => 1,
+            "front" => 2,
+            "top" => 3,
+            "far" => 4,
+            "farside" => 5,
+            _ => 0,
+        };
+        // Stop every scripted camera (also ones left by an earlier hot-reload generation).
+        let _ = g.stop_rendering_cameras(0);
+        if let Some(cam) = s.veh.cam.take() {
+            cam.destroy();
+        }
+    }
+    if let Some(v) = get("clock") {
+        if let Ok(h) = v.trim().trim_matches('"').parse::<u32>() {
+            let _ = g.set_clock(h.min(23), 0);
+        }
+    }
+    if get_bool("spawn_lazer") == Some(true) {
+        s.veh.spawn_pending = true;
+    }
+    if get_bool("vehicle_probe") == Some(true) {
+        s.veh.probe_pending = true;
+    }
+    s.veh.scan_requested = get_bool("vehicle_scan") == Some(true);
+    if let Some(v) = get("vehicle_ft_path") {
+        s.veh.ft_path = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .filter_map(|t| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+    }
+    if let Some(v) = get("lazer_tint") {
+        let p: Vec<u8> = v.trim().trim_matches('"').split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        s.veh.tint = (p.len() == 3).then(|| (p[0], p[1], p[2]));
+    }
+    if let Some(v) = get("wanted") {
+        // `wanted = N`: drop never-wanted and set the wanted level (soldiers respond at the base).
+        if let (Ok(n), Ok(me)) = (v.trim().trim_matches('"').parse::<u32>(), g.player()) {
+            let _ = me.never_wanted(false);
+            let _ = me.set_wanted_level(n.min(5));
+            viper::dlog!("model-replacement: wanted level {n}");
+        }
+    }
+    if get_bool("unstick") == Some(true) {
+        // Clear the player's tasks and lift them a little (stuck after a teleport).
+        if let Ok(me) = g.player() {
+            let _ = me.clear_tasks();
+            if let Ok(p) = me.position() {
+                let _ = me.teleport(p + Vec3::new(0.0, 0.0, 1.0));
+            }
+            viper::dlog!("model-replacement: unstick");
+        }
+    }
+    if let Some(v) = get("player_glb") {
+        let v = v.trim().trim_matches('"').trim_start_matches("glb:");
+        s.npcs.player_glb = (!v.is_empty() && v != "off").then(|| String::from(v));
+    }
+    if let Some(v) = get("npc_glbs") {
+        let files: Vec<String> = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .map(|t| String::from(t.trim().trim_start_matches("glb:")))
+            .filter(|t| !t.is_empty() && t != "off")
+            .collect();
+        s.npcs.skip_models = alloc::vec![JASON.hash(), LUCIA.hash()];
+        s.npcs.set_models(g, &files);
+        if !files.is_empty() {
+            match ped_tex::install() {
+                Ok(()) => {}
+                Err(e) => viper::log!("model-replacement: per-draw ped textures not hooked: {e}"),
+            }
+        }
+    }
+    if let Some(v) = get("npc_radius") {
+        s.npcs.radius = v.trim().trim_matches('"').parse().unwrap_or(150.0);
+    }
+    if let Some(v) = get("play_as") {
+        s.play_jason = v.trim().trim_matches('"').eq_ignore_ascii_case("jason");
+    }
+    if let Some(b) = get_bool("no_ragdoll") {
+        s.no_ragdoll = b;
+    }
+    if let Some(v) = get("lazer_cam_fwd") {
+        s.veh.cam_fwd = v.trim().trim_matches('"').parse().unwrap_or(0.0);
+    }
+    s.veh.tex_flip_v = get_bool("veh_tex_flip_v") == Some(true);
+    s.veh.tex_keep = match get("veh_tex_keep") {
+        Some(v) => v.trim().trim_matches('"').split(',').filter_map(|t| u32::from_str_radix(t.trim(), 16).ok()).collect(),
+        None => alloc::vec![0xD7C3_8241],
+    };
+    s.veh.tex_swap_rb = get_bool("veh_tex_swap_rb") == Some(true);
+    s.veh.hide_alt = get_bool("veh_hide_alt") == Some(true);
+    if let Some(v) = get("veh_shader") {
+        s.veh.veh_shader = v.trim().trim_matches('"').parse().ok();
+    }
+    if let Some(v) = get("veh_tex_alpha") {
+        s.veh.tex_alpha = v.trim().trim_matches('"').parse().ok();
+    }
+    if let Some(v) = get("vehicle_abs") {
+        let list: Vec<usize> = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .filter_map(|t| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        if list != s.veh.abs_drawables {
+            s.veh.restore_all();
+            s.veh.abs_drawables = list;
+        }
+    }
+    s.veh.alias_touch = get_bool("vehicle_touch") == Some(true);
+    if get_bool("vehicle_alias") == Some(true) {
+        let start = s.veh.swaps.first().and_then(|sw| sw.patched_ranges().first().copied());
+        if let Some((a, _)) = start {
+            viper::dlog!("model-replacement: alias scan for {a:#x}");
+            s.veh.alias = viper::native_vehicle::AliasScan::new(a);
+        }
+    }
+    if let Some(v) = get("vehicle_glb") {
+        let v = v.trim().trim_matches('"');
+        let new = (!v.is_empty() && v != "off").then(|| alloc::string::String::from(v.trim_start_matches("glb:")));
+        if new != s.veh.glb {
+            s.veh.restore_all();
+            s.veh.installed_on = None;
+            s.veh.glb = new;
+        }
+    }
+    if let Some(b) = get_bool("native_multi") {
+        viper::native_mesh::NATIVE_MULTI.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if get_bool("list_items") == Some(true) {
+        if let Ok(me) = g.player() {
+            if let Ok(o) = viper::appearance::Outfit::of(g, &me) {
+                let items = o.items(g);
+                let mut line = alloc::string::String::new();
+                for (i, it) in items.iter().enumerate() {
+                    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{i}:{:08x}/{} ", it.hash, it.variant));
+                }
+                viper::dlog!("model-replacement: outfit items {line}");
+                o.release(g);
+            }
+        }
+    }
+    if let Some(v) = get("strip_item") {
+        // "N" or "A-B" (indices into the player's current outfit items).
+        let v = v.trim().trim_matches('"');
+        let (a, b) = match v.split_once('-') {
+            Some((x, y)) => (x.trim().parse::<usize>().unwrap_or(1), y.trim().parse::<usize>().unwrap_or(0)),
+            None => {
+                let n = v.parse::<usize>().unwrap_or(usize::MAX);
+                (n, n)
+            }
+        };
+        if let Ok(me) = g.player() {
+            if s.veh.saved_outfit.is_none() {
+                s.veh.saved_outfit = viper::appearance::Outfit::of(g, &me).ok();
+            }
+            if let Ok(o) = viper::appearance::Outfit::of(g, &me) {
+                let items = o.items(g);
+                for idx in a..=b.min(items.len().saturating_sub(1)) {
+                    let it = items[idx];
+                    let _ = me.take_off(it.hash);
+                    viper::dlog!("model-replacement: took off item {idx} {:08x}", it.hash);
+                }
+                o.release(g);
+            }
+        }
+    }
+    if let Some(v) = get("strip_hash") {
+        if let (Ok(me), Ok(h)) = (g.player(), u32::from_str_radix(v.trim().trim_matches('"'), 16)) {
+            let _ = me.take_off(h);
+            viper::dlog!("model-replacement: took off hash {h:08x}");
+        }
+    }
+    if get_bool("restore_outfit") == Some(true) {
+        if let (Ok(me), Some(o)) = (g.player(), s.veh.saved_outfit) {
+            let r = o.apply(g, &me, |_, r| {
+                viper::dlog!("model-replacement: outfit restored: {r:?}");
+                Ok(())
+            });
+            viper::dlog!("model-replacement: restoring outfit: {r:?}");
+        }
+    }
+    if let Some(v) = get("native_hide_drawables") {
+        let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+        let paths: Vec<(usize, usize)> = v
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .filter_map(|p| match p.split_once('+') {
+                Some((a, b)) => Some((parse(a)?, parse(b)?)),
+                None => Some((parse(p)?, usize::MAX)),
+            })
+            .collect();
+        viper::native_mesh::NATIVE_HIDE_PATHS.set(&paths);
+    }
+    if let Some(v) = get("native_kill_comps") {
+        let mut m = 0u64;
+        for part in v.trim().trim_matches('"').split(',') {
+            if let Ok(i) = part.trim().parse::<u32>() {
+                if i < 64 {
+                    m |= 1 << i;
+                }
+            }
+        }
+        viper::native_mesh::NATIVE_KILL_MASK.store(m, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("native_hosts") {
+        let mut m = 0u64;
+        for part in v.trim().trim_matches('"').split(',') {
+            if let Ok(i) = part.trim().parse::<u32>() {
+                if i < 64 {
+                    m |= 1 << i;
+                }
+            }
+        }
+        viper::native_mesh::NATIVE_HOSTS_MASK.store(m, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_minimal") {
+        viper::native_mesh::NATIVE_MINIMAL.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_hide_others") {
+        viper::native_mesh::NATIVE_HIDE_OTHERS.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_in_place") {
+        viper::native_mesh::NATIVE_IN_PLACE.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_own_palette") {
+        viper::native_mesh::NATIVE_OWN_PALETTE.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = get_bool("native_flip_winding") {
+        viper::native_mesh::NATIVE_FLIP_WINDING.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = get("native_vb_test") {
+        if let (Ok(me), Ok(stage)) = (g.player(), v.trim().trim_matches('"').parse::<u32>()) {
+            viper::native_mesh::vb_reencode_test(&me, stage);
+        }
+    }
+    if let Some(b) = get_bool("native_meshlet_test") {
+        if let Ok(me) = g.player() {
+            viper::native_mesh::meshlet_rebuild_test(&me, !b);
+        }
+    }
+    if get_bool("native_dump") == Some(true) {
+        s.native_dump = true;
+    }
+    if let Some(ft) = get("facial_target") {
+        s.facial_target = FacialTarget::parse(ft);
+        s.facial.enabled = s.facial_target != FacialTarget::Off;
+    }
+    if let Some(fp) = get("facial_preset") {
+        let preset = FacialPreset::from_name(fp);
+        s.facial.preset = preset;
+        if preset != FacialPreset::Custom {
+            s.facial.pose = preset.to_pose();
+        }
+    }
+    if let Some(v) = get("facial_jaw").and_then(parse_f32) {
+        s.facial.pose.jaw_open = v;
+    }
+    if let Some(v) = get("facial_smile").and_then(parse_f32) {
+        s.facial.pose.smile = v;
+    }
+    if let Some(v) = get("facial_brow").and_then(parse_f32) {
+        s.facial.pose.brow_raise = v;
+    }
+    if let Some(v) = get("facial_blink_l").and_then(parse_f32) {
+        s.facial.pose.blink_left = v;
+    }
+    if let Some(v) = get("facial_blink_r").and_then(parse_f32) {
+        s.facial.pose.blink_right = v;
+    }
+    if let Some(v) = get("facial_eye_yaw").and_then(parse_f32) {
+        s.facial.pose.eye_yaw = v;
+    }
+    if let Some(v) = get("facial_eye_pitch").and_then(parse_f32) {
+        s.facial.pose.eye_pitch = v;
+    }
+    if let Some(v) = get("facial_cheek").and_then(parse_f32) {
+        s.facial.pose.cheek_puff = v;
+    }
+    if let Some(v) = get("facial_pucker").and_then(parse_f32) {
+        s.facial.pose.lip_pucker = v;
+    }
+    if let Some(v) = get("facial_intensity").and_then(parse_f32) {
+        s.facial.pose.intensity = v;
+    }
+    viper::bone_rig::DEBUG_AXES.store(debug && get_bool("debug_axes").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
+    viper::bone_rig::USE_SKEL_PARENT.store(get_bool("rig_skel_parent").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
+    viper::bone_rig::POSE_FROM_LOCALS.store(
+        get("rig_source").is_some_and(|v| v.trim().eq_ignore_ascii_case("locals")),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    s.debug_cam_mode = match get("debug_camera").filter(|_| debug).map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "front" => 1,
+        Some(v) if v == "side" => 2,
+        Some(v) if v == "back" => 3,
+        Some(v) if v == "npc" => 4,
+        _ => 0,
+    };
+    s.cam_npc = get("cam_npc").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    s.npcs.borrow_mid = get_bool("npc_borrow_mid").unwrap_or(true);
+    s.npcs.debug_red = debug && get_bool("npc_debug_red").unwrap_or(false);
+    s.npcs.hold_hd = get_bool("npc_hold_hd").unwrap_or(false);
+    viper::native_mesh::NATIVE_MID_CH25.store(get_bool("npc_mid_ch25").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
+    if let Some(b) = get_bool("facial_additive") {
+        s.facial.pose.additive = b;
+    }
+    s.facial.pose = s.facial.pose.clamped();
+    s.facial.clear_cache();
+
+    s.glb_opts = opts;
+    s.rebuild_rules(g, new_config_rules, enabled);
+    viper::log!(
+        "model-replacement: live reloaded from the config file (enabled={enabled}, rules={}, native_mesh={}, facial={})",
+        s.replacer.rules().len(),
+        s.prefer_native_mesh,
+        s.facial_summary(),
+    );
+    let _ = g.notify(if enabled {
+        "Model Swapper: applied!"
+    } else {
+        "Model Swapper: disabled"
+    });
+}
+
+fn is_skeleton_rig(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "skeleton" | "bones" | "native_skeleton")
+}
+
+fn parse_rig(s: &str) -> AnimRig {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "humanoid" | "humanoid6bone" | "ped" | "skeleton" | "bones" | "native_skeleton" => {
+            AnimRig::Humanoid6Bone
+        }
+        "quadruped" | "quadrupedgallop" | "horse" => AnimRig::QuadrupedGallop,
+        _ => AnimRig::None,
+    }
+}
+
+fn rig_label(rig: AnimRig) -> &'static str {
+    match rig {
+        AnimRig::None => "Rigid",
+        AnimRig::Humanoid6Bone => "Humanoid 6-Bone",
+        AnimRig::QuadrupedGallop => "Quadruped Gallop",
+    }
+}
+
+fn model_label(m: Model) -> String {
+    for &(name, model) in PRESETS {
+        if model == m {
+            return String::from(name);
+        }
+    }
+    let is_ped = viper_rt::engine::lookup_model(m.hash())
+        .is_some_and(|i| i.kind == viper_rt::layout::game::archetype::TYPE_PED);
+    if is_ped {
+        return ped_model_label(m);
+    }
+    format!("{:016X}", m.hash())
+}
+
+fn target_label(t: &Target) -> String {
+    match t {
+        Target::Model(m) => model_label(*m),
+        Target::Models(list) => format!("{} model(s)", list.len()),
+        Target::AllPeds { exclude } if exclude.is_empty() => String::from("Everyone (all peds)"),
+        Target::AllPeds { exclude } => {
+            let mut s = String::from("Everyone except ");
+            for (i, &m) in exclude.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&model_label(m));
+            }
+            s
+        }
+        Target::AllVehicles { exclude } if exclude.is_empty() => String::from("All vehicles"),
+        Target::AllVehicles { exclude } => format!("All vehicles (-{})", exclude.len()),
+        Target::Entity(h) => format!("Entity {:X}", h.0[0]),
+    }
+}
+
+fn clothing_summary(c: &ForcedClothing) -> String {
+    match c {
+        ForcedClothing::None => String::from("Default"),
+        ForcedClothing::ModelDefault(m) => format!("{} default", model_label(*m)),
+        ForcedClothing::ModelAsset(m, h) => format!("{} {:08X}", model_label(*m), h),
+        ForcedClothing::OutfitHash(i) => format!("Outfit {:08X}", i.hash),
+        ForcedClothing::Items(v) => format!("{} item(s)", v.len()),
+    }
+}
+
+// =================================================================================================
+// In-game Menu (F8)
+// =================================================================================================
+
+const PAGE_MAIN: u32 = 0;
+const PAGE_TARGET: u32 = 1;
+const PAGE_TO_INGAME: u32 = 2;
+const PAGE_TO_GLB: u32 = 3;
+const PAGE_ALL_PEDS_FROM: u32 = 4;
+const PAGE_ALL_PEDS_TO: u32 = 5;
+const PAGE_ALL_VEHS_FROM: u32 = 6;
+const PAGE_ALL_VEHS_TO: u32 = 7;
+const PAGE_CLOTHING: u32 = 8;
+const PAGE_CLOTHING_ITEMS: u32 = 9;
+const PAGE_GLB_OPTS: u32 = 10;
+const PAGE_FACIAL: u32 = 11;
+const PAGE_AM_PRESETS: u32 = 12;
+const PAGE_NEARBY: u32 = 13;
+
+/// How far "Pick nearby character" looks, in metres.
+const NEARBY_RADIUS: f32 = 30.0;
+
+const MAIN_ENABLED: usize = 0;
+const MAIN_TARGET: usize = 1;
+const MAIN_TO_INGAME: usize = 2;
+const MAIN_TO_GLB: usize = 3;
+const MAIN_CLOTHING: usize = 4;
+const MAIN_GLB_OPTS: usize = 5;
+const MAIN_FACIAL: usize = 6;
+const MAIN_APPLY: usize = 7;
+const MAIN_RESTORE: usize = 8;
+const MAIN_COPY_NEAREST: usize = 9;
+const MAIN_AM_PRESET: usize = 10;
+const MAIN_SAVE: usize = 11;
+const MAIN_CLEAR_SAVED: usize = 12;
+
+/// Forced clothing page rows.
+const CLOTHING_SAVE: usize = 6;
+
+struct ReplaceMenu {
+    shared: Rc<RefCell<FrontendState>>,
+    /// Every ped model with its label ([`ped_model_label`]).
+    all_peds: Vec<(String, Model)>,
+    all_vehs: Vec<(String, Model)>,
+    /// The ped / vehicle models listed on the browse pages (narrowed by their search field).
+    shown_peds: Vec<(String, Model)>,
+    shown_vehs: Vec<(String, Model)>,
+    glb_files: Vec<String>,
+    /// The Appearance Menu presets listed on [`PAGE_AM_PRESETS`].
+    am_presets: Vec<AmPreset>,
+    /// The characters listed on [`PAGE_NEARBY`], closest first.
+    nearby: Vec<NearbyPed>,
+    /// The character highlighted while [`PAGE_NEARBY`] is browsed.
+    highlight: Option<Highlight>,
+    /// Frames since the highlight moved (drives the see-through pulse).
+    pulse: u32,
+}
+
+/// A character found around the player by "Pick nearby character".
+#[derive(Clone)]
+struct NearbyPed {
+    handle: ScriptHandle,
+    model: Model,
+    name: String,
+}
+
+/// The highlighted nearby character: a flashing map blip that follows it, and a see-through pulse
+/// on the character itself (only when nothing else had changed its alpha).
+struct Highlight {
+    handle: ScriptHandle,
+    blip: Option<Blip>,
+    pulsing: bool,
+}
+
+/// Whether a ped model is a man (`Some(false)`) or a woman (`Some(true)`), read from the skeleton
+/// rig of the model's archetype (the same four grown-up rigs the Appearance Menu mod tells apart).
+/// `None` for anything else (children, animals) or when the archetype can't be read.
+fn ped_model_is_female(m: Model) -> Option<bool> {
+    const MODEL_RIG: usize = 0x128;
+    let arch = viper_rt::engine::archetype_ptr(m.hash());
+    if !viper_rt::engine::plausible(arch) {
+        return None;
+    }
+    let at = arch + MODEL_RIG;
+    let r = viper_rt::sys::query(at)?;
+    if !r.readable() || at + 4 > r.base + r.size {
+        return None;
+    }
+    // SAFETY: the 4 bytes were just checked to be committed and readable.
+    match unsafe { viper_rt::engine::rd::<u32>(at) } {
+        0xB0EC_E884 | 0xB8BD_4666 => Some(false),
+        0x3AB4_ABB3 | 0xDF83_B9AF => Some(true),
+        _ => None,
+    }
+}
+
+/// A ped model's label: its name when known (Jason, Lucia, Mandy, Vickie), otherwise "Woman",
+/// "Man" or "Ped" (from the model's skeleton) and a short tag of the model hash. The game keeps no
+/// names for ped models, so other models can't be named.
+fn ped_model_label(m: Model) -> String {
+    if let Some(&(name, _)) = PRESETS.iter().find(|&&(_, model)| model == m) {
+        return String::from(name);
+    }
+    let kind = match ped_model_is_female(m) {
+        Some(true) => "Woman",
+        Some(false) => "Man",
+        None => "Ped",
+    };
+    format!("{kind} {:08X}", m.hash() as u32)
+}
+
+/// Where `pos` is seen from someone at `from` facing along `fwd` with `right` to the right.
+fn direction_word(from: Vec3, fwd: Vec3, right: Vec3, pos: Vec3) -> &'static str {
+    let d = pos - from;
+    let (f, r) = (d.dot(fwd), d.dot(right));
+    let (af, ar) = (if f < 0.0 { -f } else { f }, if r < 0.0 { -r } else { r });
+    if af >= 2.0 * ar {
+        if f >= 0.0 { "ahead" } else { "behind" }
+    } else if ar >= 2.0 * af {
+        if r >= 0.0 { "right" } else { "left" }
+    } else {
+        match (f >= 0.0, r >= 0.0) {
+            (true, true) => "ahead-right",
+            (true, false) => "ahead-left",
+            (false, true) => "behind-right",
+            (false, false) => "behind-left",
+        }
+    }
+}
+
+/// Whether a ped label matches the search: a word of the label starting with the text (so "man"
+/// finds men, not women), the whole label containing a text with a space, or the model hash.
+fn ped_matches(m: Model, label: &str, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let l = label.to_ascii_lowercase();
+    let word_hit = if q.contains(' ') { l.contains(&q) } else { l.split(' ').any(|w| w.starts_with(&q)) };
+    let q_hex = q.strip_prefix("0x").unwrap_or(&q);
+    word_hit || (!q_hex.is_empty() && format!("{:016x}", m.hash()).contains(q_hex))
+}
+
+/// Whether a model's label or hash contains the search text.
+fn model_matches(m: Model, label: &str, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let q_hex = q.strip_prefix("0x").unwrap_or(&q);
+    label.to_ascii_lowercase().contains(&q)
+        || (!q_hex.is_empty() && format!("{:016x}", m.hash()).contains(q_hex))
+}
+
+fn ped_rows(models: &[(String, Model)]) -> Vec<Row> {
+    models
+        .iter()
+        .map(|(name, m)| Row::action(name.clone()).detail(format!("{:016X}", m.hash())))
+        .collect()
+}
+
+fn veh_rows(models: &[(String, Model)]) -> Vec<Row> {
+    models
+        .iter()
+        .map(|(name, m)| Row::action(name.clone()).detail(format!("{:016X}", m.hash())))
+        .collect()
+}
+
+fn am_preset_rows(presets: &[AmPreset]) -> Vec<Row> {
+    if presets.is_empty() {
+        return vec![Row::action("(No Appearance Menu presets found)")
+            .description("Save a look in the Appearance Menu mod (Presets > Save) first.")];
+    }
+    presets
+        .iter()
+        .map(|p| {
+            let who = if p.model == 0 {
+                String::from("clothes only")
+            } else {
+                model_label(Model::from_hash(p.model))
+            };
+            Row::action(p.path.replace('/', " / "))
+                .detail(format!("{who}, {} pieces", p.items.len()))
+                .description("The character to replace becomes this preset's character, wearing the preset.")
+        })
+        .collect()
+}
+
+impl ReplaceMenu {
+    fn new(shared: Rc<RefCell<FrontendState>>) -> Self {
+        Self {
+            shared,
+            all_peds: Vec::new(),
+            all_vehs: Vec::new(),
+            shown_peds: Vec::new(),
+            shown_vehs: Vec::new(),
+            glb_files: Vec::new(),
+            am_presets: Vec::new(),
+            nearby: Vec::new(),
+            highlight: None,
+            pulse: 0,
+        }
+    }
+
+    /// Lists the characters within [`NEARBY_RADIUS`] of the player, closest first, each with what
+    /// tells them apart: name (or woman / man), distance and direction, whether a mission or the
+    /// story placed them, the car they're in, and how many nearby share their model.
+    fn nearby_page(&mut self, g: &Game<'_>) -> Page {
+        self.clear_highlight(g);
+        self.nearby.clear();
+        let mut rows = Vec::new();
+        let me = g.player().ok();
+        let my_pos = me.as_ref().and_then(|p| p.position().ok());
+        let my_basis = me.as_ref().and_then(|p| p.basis().ok());
+        let my_handle = me.as_ref().and_then(|p| p.entity().handle().ok());
+        let peds = g.nearby_peds(NEARBY_RADIUS).unwrap_or_default();
+        let models: Vec<Option<Model>> = peds.iter().map(|p| p.model().ok()).collect();
+        if self.all_vehs.is_empty() && peds.iter().any(|p| p.vehicle().ok().flatten().is_some()) {
+            self.all_vehs = g.vehicle_models().into_iter().map(|v| (v.label(), v.model)).collect();
+        }
+        for (i, p) in peds.iter().enumerate() {
+            let (Some(model), Ok(handle), Ok(pos)) = (models[i], p.entity().handle(), p.position()) else {
+                continue;
+            };
+            if Some(handle) == my_handle {
+                continue;
+            }
+            let name = ped_model_label(model);
+            let (dist, dir) = match (my_pos, my_basis) {
+                (Some(at), Some([right, fwd, _])) => (pos.distance(at), direction_word(at, fwd, right, pos)),
+                (Some(at), None) => (pos.distance(at), ""),
+                _ => (0.0, ""),
+            };
+            let mut tags: Vec<String> = Vec::new();
+            if p.health().is_ok_and(|hp| hp <= 0) {
+                tags.push(String::from("dead"));
+            }
+            if p.entity().is_ambient().ok() == Some(false) {
+                tags.push(String::from("story / mission"));
+            }
+            if let Ok(Some(v)) = p.vehicle() {
+                let vm = v.entity().model().ok();
+                let vname = vm
+                    .and_then(|vm| self.all_vehs.iter().find(|(_, m)| *m == vm).map(|(n, _)| n.clone()))
+                    .unwrap_or_else(|| String::from("a vehicle"));
+                tags.push(format!("in {vname}"));
+            }
+            let same = models.iter().filter(|&&m| m == Some(model)).count().saturating_sub(1);
+            let mut desc = format!("{name}, {dist:.0} m {dir}");
+            for t in &tags {
+                desc.push_str(", ");
+                desc.push_str(t);
+            }
+            if same > 0 {
+                desc.push_str(&format!(". {same} other nearby share this model"));
+            }
+            desc.push_str(&format!(". Model {:016X}. Select to make it the replace target.", model.hash()));
+            let mut detail = tags.first().cloned().unwrap_or_default();
+            if same > 0 {
+                if !detail.is_empty() {
+                    detail.push_str(", ");
+                }
+                detail.push_str(&format!("x{}", same + 1));
+            }
+            let label = if dir.is_empty() { format!("{name} - {dist:.0} m") } else { format!("{name} - {dist:.0} m {dir}") };
+            rows.push(Row::action(label).detail(detail).description(desc));
+            self.nearby.push(NearbyPed { handle, model, name });
+        }
+        if rows.is_empty() {
+            rows.push(
+                Row::action("(Nobody within 30 m)")
+                    .description("Walk closer to the character you want to replace, then open this page again."),
+            );
+        }
+        Page::new(PAGE_NEARBY, "Pick Nearby Character", rows)
+    }
+
+    /// Takes the highlight off the character it is on (blip removed, alpha back to normal).
+    fn clear_highlight(&mut self, g: &Game<'_>) {
+        let Some(h) = self.highlight.take() else { return };
+        if let Some(b) = h.blip {
+            let _ = g.remove_blip(b);
+        }
+        if h.pulsing {
+            if let Some(p) = g.ped_from_handle(h.handle) {
+                let _ = p.reset_alpha();
+            }
+        }
+    }
+
+    /// Puts the highlight on the nearby character `row` (or on nobody for `None`), and pulses it.
+    fn update_highlight(&mut self, g: &Game<'_>, row: Option<usize>) {
+        let want = row.and_then(|r| self.nearby.get(r)).map(|n| (n.handle, n.name.clone()));
+        if self.highlight.as_ref().map(|h| h.handle) != want.as_ref().map(|w| w.0) {
+            self.clear_highlight(g);
+            if let Some((handle, name)) = want {
+                if let Some(p) = g.ped_from_handle(handle) {
+                    let blip = g.add_blip_on_ped(BlipType::LOCATION, &p).ok();
+                    if let Some(b) = blip {
+                        let _ = g.set_blip_style(b, BlipType::YELLOW, true);
+                        let _ = g.set_blip_style(b, BlipType::FLASH, true);
+                        let _ = g.set_blip_name(b, &name);
+                    }
+                    // Leave a character alone whose alpha something else set (a hidden one).
+                    let pulsing = p.entity().alpha().ok() == Some(255);
+                    self.highlight = Some(Highlight { handle, blip, pulsing });
+                    self.pulse = 0;
+                }
+            }
+        }
+        if let Some(h) = &self.highlight {
+            if h.pulsing {
+                if let Some(p) = g.ped_from_handle(h.handle) {
+                    self.pulse = self.pulse.wrapping_add(1);
+                    let _ = p.set_alpha(if (self.pulse / 12) % 2 == 0 { 110 } else { 255 });
+                }
+            }
+        }
+    }
+
+    fn am_presets_page(&mut self, g: &Game<'_>) -> Page {
+        self.am_presets = list_am_presets(g);
+        Page::new(PAGE_AM_PRESETS, "Appearance Menu presets", am_preset_rows(&self.am_presets)).with_search()
+    }
+
+    fn main_rows(&self) -> Vec<Row> {
+        let s = self.shared.borrow();
+        let (from_lbl, to_lbl, detail_lbl) = s.primary_summary();
+        let cloth_lbl = clothing_summary(&s.primary_clothing());
+        let glb_detail = format!(
+            "{:.2}x | z={:+.2} | {}",
+            s.glb_opts.scale,
+            s.glb_opts.z_offset,
+            rig_label(s.glb_opts.rig)
+        );
+        let active_tag = if s.replacer.active_mesh_instances() > 0 {
+            format!("{} mesh inst", s.replacer.active_mesh_instances())
+        } else if s.replacer.redirected_count() > 0 {
+            format!("{} redirected", s.replacer.redirected_count())
+        } else {
+            detail_lbl
+        };
+        vec![
+            Row::toggle("Enabled", s.replacer.is_enabled())
+                .detail(active_tag)
+                .description("Enable or disable active model replacement rules."),
+            Row::submenu("Replace target")
+                .detail(from_lbl)
+                .description("Pick which ped(s), vehicle(s), or model to replace."),
+            Row::submenu("With in-game model")
+                .detail(to_lbl.clone())
+                .description("Replace with another in-game ped or vehicle model (Mandy-style)."),
+            Row::submenu("With external .glb mesh")
+                .detail(if s.primary_glb_label.is_empty() {
+                    String::from("Browse mods/models/")
+                } else {
+                    s.primary_glb_label.clone()
+                })
+                .description("Replace with a custom .glb 3D mesh from <game>/mods/models/."),
+            Row::submenu("Forced clothing (in-game)")
+                .detail(cloth_lbl)
+                .description("Force an outfit or clothing items onto replaced in-game peds."),
+            Row::submenu("External mesh options")
+                .detail(glb_detail)
+                .description("Scale, Z-offset, animation rig, ground shadow, and culling."),
+            Row::submenu("Facial expressions")
+                .detail(s.facial_summary())
+                .description("Control native RAGE9 facial bones (presets, jaw, smile, brows, blink)."),
+            Row::action("Apply now").description("Re-apply redirects and forced clothing."),
+            Row::action("Restore all")
+                .description("Undo all redirects, restore alpha, and clear 3D meshes."),
+            Row::action("Copy nearest NPC (model + clothes)")
+                .description("Stand next to any NPC to become them (model and exact outfit); saved for startup."),
+            Row::submenu("Use Appearance Menu preset")
+                .description("Dress the replaced character in a look you saved with the Appearance Menu mod (its character and clothes)."),
+            Row::action("Save settings (auto-load)")
+                .description("Saves the replacement and forced clothing (including edited items) to load on startup."),
+            Row::action("Clear saved settings")
+                .description("Removes the saved settings (back to mods/viper_model_replacement.toml)."),
+        ]
+    }
+
+    fn refresh_main(&self, menu: &mut Menu) {
+        if let Some(p) = menu.page_mut() {
+            if p.id == PAGE_MAIN {
+                p.set_rows(self.main_rows());
+            }
+        }
+    }
+
+    fn target_page(&self) -> Page {
+        let mut rows = Vec::new();
+        for &(name, model) in PRESETS {
+            rows.push(Row::action(name).detail(format!("{:016X}", model.hash())));
+        }
+        rows.push(
+            Row::action("Everyone (all peds)")
+                .description("Replace every ped model in the game."),
+        );
+        rows.push(
+            Row::action("Everyone except Jason")
+                .description("Replace every ped model except Jason."),
+        );
+        rows.push(
+            Row::action("All vehicles")
+                .description("Replace every vehicle in the game."),
+        );
+        rows.push(
+            Row::action("Current player model")
+                .description("Use whoever you are currently playing as."),
+        );
+        rows.push(
+            Row::submenu("Browse all ped models...")
+                .description("Search every ped model in the game."),
+        );
+        rows.push(
+            Row::submenu("Browse all vehicle models...")
+                .description("Search every vehicle model in the game."),
+        );
+        rows.push(
+            Row::submenu("Pick nearby character...")
+                .description("List the characters within 30 m, closest first; the highlighted one flashes and gets a map blip."),
+        );
+        Page::new(PAGE_TARGET, "Replace Target", rows)
+    }
+
+    fn to_ingame_page(&self) -> Page {
+        let mut rows = Vec::new();
+        for &(name, model) in PRESETS {
+            rows.push(Row::action(name).detail(format!("{:016X}", model.hash())));
+        }
+        rows.push(
+            Row::submenu("Browse all ped models...")
+                .description("Search every ped model in the game."),
+        );
+        rows.push(
+            Row::submenu("Browse all vehicle models...")
+                .description("Search every vehicle model in the game."),
+        );
+        Page::new(PAGE_TO_INGAME, "Replace With In-Game Model", rows)
+    }
+
+    fn to_glb_page(&mut self) -> Page {
+        self.glb_files = discover_external_mesh_files();
+        let backend_badge = if scene3d::is_available() {
+            "scene3d"
+        } else {
+            "D3D12"
+        };
+        let mut rows = vec![Row::action("Rescan <game>/mods/models/")
+            .detail(format!("{} files ({backend_badge})", self.glb_files.len()))
+            .description("Refresh the list of .glb / .vrm mesh files in mods/models/.")];
+        if self.glb_files.is_empty() {
+            rows.push(
+                Row::action("(No .glb / .vrm files in mods/models/)")
+                    .description("Drop .glb or .vrm files into <game>/mods/models/ then rescan."),
+            );
+        } else {
+            for name in &self.glb_files {
+                let kind = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".vrm") {
+                    "VRM"
+                } else {
+                    "GLB"
+                };
+                rows.push(
+                    Row::action(name.clone())
+                        .detail(format!("{kind} ({backend_badge})"))
+                        .description("Load and apply this external .glb / .vrm mesh."),
+                );
+            }
+        }
+        Page::new(PAGE_TO_GLB, "External .glb / .vrm Meshes", rows).with_search()
+    }
+
+    fn all_peds_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Page {
+        if self.all_peds.is_empty() {
+            self.all_peds = g.ped_models().into_iter().map(|m| (ped_model_label(m), m)).collect();
+        }
+        self.shown_peds = self.all_peds.clone();
+        Page::new(page_id, title, ped_rows(&self.shown_peds)).with_search()
+    }
+
+    fn all_vehs_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Page {
+        if self.all_vehs.is_empty() {
+            self.all_vehs = g
+                .vehicle_models()
+                .into_iter()
+                .map(|v| (String::from(v.label()), v.model))
+                .collect();
+        }
+        self.shown_vehs = self.all_vehs.clone();
+        Page::new(page_id, title, veh_rows(&self.shown_vehs)).with_search()
+    }
+
+    fn clothing_page(&self) -> Page {
+        let cloth = self.shared.borrow().primary_clothing();
+        Page::new(
+            PAGE_CLOTHING,
+            "Forced Clothing",
+            vec![
+                Row::action("Force target's default outfit")
+                    .detail(clothing_summary(&cloth))
+                    .description("Streams and applies the target character's default outfit."),
+                Row::action("Capture & force current outfit")
+                    .description("Locks the player's current clothing items onto the target."),
+                Row::action("Force preset: Jason outfit")
+                    .description("Forces a 34-item Jason outfit onto the target."),
+                Row::action("Force preset: Female outfit")
+                    .description("Forces a 30-item female outfit onto the target."),
+                Row::submenu("Edit forced items")
+                    .description("Inspect and remove individual forced clothing items."),
+                Row::action("Clear forced clothing")
+                    .description("Let the target wear their default clothing."),
+                Row::action("Save settings (auto-load)")
+                    .description("Saves the replacement and forced clothing (including edited items) for startup."),
+            ],
+        )
+    }
+
+    fn clothing_items_page(&self) -> Page {
+        let items = match self.shared.borrow().primary_clothing() {
+            ForcedClothing::Items(v) => v,
+            ForcedClothing::OutfitHash(i) => vec![i],
+            _ => Vec::new(),
+        };
+        let rows = if items.is_empty() {
+            vec![Row::action("(No forced items)").description("Capture an outfit first.")]
+        } else {
+            items
+                .iter()
+                .map(|i| {
+                    Row::action(format!("Item {:08X}", i.hash))
+                        .detail(format!("var {:08X}", i.variant))
+                        .description("Select to remove this item.")
+                })
+                .collect()
+        };
+        Page::new(PAGE_CLOTHING_ITEMS, "Forced Items", rows)
+    }
+
+    fn glb_opts_page(&self) -> Page {
+        let o = self.shared.borrow().glb_opts.clone();
+        let shadow_lbl = match o.shadow_radius {
+            None => String::from("Off"),
+            Some(r) => format!("{r:.2}m"),
+        };
+        Page::new(
+            PAGE_GLB_OPTS,
+            "External Mesh Options",
+            vec![
+                Row::action("Scale")
+                    .detail(format!("{:.2}x", o.scale))
+                    .description("Cycle mesh scale (0.5x to 4.2x)."),
+                Row::action("Z-Offset")
+                    .detail(format!("{:+.2}m", o.z_offset))
+                    .description("Cycle vertical anchor offset (-1.0m = ped feet)."),
+                Row::action("Animation rig")
+                    .detail(rig_label(o.rig))
+                    .description("Cycle procedural animation rig (Rigid / Humanoid / Quadruped)."),
+                Row::action("Ground shadow")
+                    .detail(shadow_lbl)
+                    .description("Cycle soft ground contact shadow disc radius."),
+                Row::toggle("Hide original entity", o.hide_original)
+                    .description("Set original entity alpha to 0 while replaced."),
+                Row::toggle("Skip when in vehicle", o.skip_in_vehicle)
+                    .description("Show normal ped while seated inside a vehicle."),
+                Row::toggle("Occlusion culling", o.occlusion_cull)
+                    .description("Hide mesh behind buildings and vehicles via raycast."),
+            ],
+        )
+    }
+
+    fn facial_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let p = s.facial.pose;
+        Page::new(
+            PAGE_FACIAL,
+            "Facial Expressions (Native)",
+            vec![
+                Row::action("Target")
+                    .detail(s.facial_target.label())
+                    .description("Cycle who receives facial poses (Off / Player / All Peds)."),
+                Row::action("Preset")
+                    .detail(s.facial.preset.name())
+                    .description("Cycle expression presets (Neutral, Happy, Angry, Surprised, etc.)."),
+                Row::action("Jaw open")
+                    .detail(format!("{}%", (p.jaw_open * 100.0) as i32))
+                    .description("Cycle jaw opening (0% to 100%)."),
+                Row::action("Smile / Frown")
+                    .detail(format!("{:+}%", (p.smile * 100.0) as i32))
+                    .description("Cycle mouth expression (-100% frown to +100% smile)."),
+                Row::action("Brow raise / furrow")
+                    .detail(format!("{:+}%", (p.brow_raise * 100.0) as i32))
+                    .description("Cycle eyebrows (-100% furrow to +100% raised)."),
+                Row::action("Blink")
+                    .detail(format!("L:{}% R:{}%", (p.blink_left * 100.0) as i32, (p.blink_right * 100.0) as i32))
+                    .description("Cycle eye blink (Open / Wink L / Wink R / Closed)."),
+                Row::action("Intensity")
+                    .detail(format!("{}%", (p.intensity * 100.0) as i32))
+                    .description("Cycle overall expression multiplier (50% to 200%)."),
+                Row::toggle("Layer over cutscenes (Additive)", p.additive)
+                    .description("Blend on top of live cutscene & dialogue animations."),
+                Row::action("Reset face")
+                    .description("Return to Neutral expression."),
+            ],
+        )
+    }
+
+    fn set_target(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target) -> Result<()> {
+        let label = target_label(&target);
+        {
+            let mut s = self.shared.borrow_mut();
+            let replacement = s
+                .replacer
+                .rules()
+                .first()
+                .map(|r| r.replacement.clone())
+                .unwrap_or_else(|| Replacement::InGame {
+                    model: MANDY,
+                    clothing: ForcedClothing::ModelDefault(MANDY),
+                });
+            s.replacer.set_rules(g, vec![Rule { target, replacement }]);
+            s.replacer.set_enabled(g, true);
+        }
+        self.refresh_main(menu);
+        g.notify(&format!("Target: {label}"))
+    }
+
+    fn set_in_game_to(&mut self, g: &Game<'_>, menu: &mut Menu, model: Model) -> Result<()> {
+        {
+            let mut s = self.shared.borrow_mut();
+            s.primary_glb_label.clear();
+            let mut target = s.primary_target();
+            // One picked character can't take an in-game model on its own: swap its model.
+            if let Target::Entity(h) = target {
+                if let Some(m) = g.ped_from_handle(h).and_then(|p| p.model().ok()) {
+                    target = Target::Model(m);
+                }
+            }
+            let clothing = match s.primary_clothing() {
+                ForcedClothing::ModelDefault(_) => ForcedClothing::ModelDefault(model),
+                other => other,
+            };
+            s.replacer
+                .set_rules(g, vec![Rule::in_game(target, model, clothing)]);
+            s.replacer.set_enabled(g, true);
+        }
+        self.refresh_main(menu);
+        g.notify(&format!("In-game model: {}", model_label(model)))
+    }
+
+    fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, file: &str) -> Result<()> {
+        let mut s = self.shared.borrow_mut();
+        s.restore_native_swap(g);
+        let slot = s.register_external_mesh(file)?;
+        let target = s.primary_target();
+        let for_vehicle = matches!(target, Target::AllVehicles { .. });
+        let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
+        if s.glb_opts.skeleton && !for_vehicle && !s.using_fallback_renderer {
+            let rig_scale = s.glb_opts.scale;
+            match s.replacer.register_bone_rig_file(file, rig_scale) {
+                Ok(rig) => spec = spec.with_bone_rig(rig),
+                Err(e) => viper::log!("model-replacement: skeleton rig for '{file}' failed: {e}"),
+            }
+        }
+        s.primary_glb_label = String::from(file);
+        let glb_opts = s.glb_opts.clone();
+        s.config_rules = vec![ConfigRule::ExternalGlb {
+            target: target.clone(),
+            paths: vec![String::from(file)],
+            opts: glb_opts,
+        }];
+        s.replacer.set_rules(g, vec![Rule::external_mesh(target, spec)]);
+        s.replacer.set_enabled(g, true);
+        drop(s);
+        self.refresh_main(menu);
+        g.notify(&format!("External mesh: {file}"))
+    }
+
+    fn set_clothing(&mut self, g: &Game<'_>, clothing: ForcedClothing) {
+        self.shared.borrow_mut().set_primary_clothing(g, clothing);
+    }
+
+    fn save(&self, g: &Game<'_>) {
+        let msg = match save_saved_state(g, &self.shared.borrow()) {
+            Ok(()) => String::from("Saved Model Replacement settings (will auto-load on startup)"),
+            Err(e) => format!("Could not save: {e}"),
+        };
+        let _ = g.notify(&msg);
+    }
+}
+
+impl MenuHandler for ReplaceMenu {
+    fn open(&mut self, _: &Game<'_>) -> Result<Page> {
+        Ok(Page::new(PAGE_MAIN, "Model Replacement", self.main_rows()))
+    }
+
+    fn closed(&mut self, g: &Game<'_>) {
+        self.clear_highlight(g);
+    }
+
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        let row = menu.page().filter(|p| p.id == PAGE_NEARBY).map(|p| p.selected());
+        if row.is_some() || self.highlight.is_some() {
+            self.update_highlight(g, row);
+        }
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Toggled { page: PAGE_MAIN, row: MAIN_ENABLED, on } => {
+                if !on {
+                    fallback_d3d12::clear();
+                }
+                self.shared.borrow_mut().replacer.set_enabled(g, on);
+                self.refresh_main(menu);
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_TARGET } => {
+                menu.push(self.target_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_TO_INGAME } => {
+                menu.push(self.to_ingame_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_TO_GLB } => {
+                let p = self.to_glb_page();
+                menu.push(p);
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_CLOTHING } => {
+                menu.push(self.clothing_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_GLB_OPTS } => {
+                menu.push(self.glb_opts_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_FACIAL } => {
+                menu.push(self.facial_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_APPLY } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.replacer.bump_clothing();
+                    s.replacer.set_enabled(g, true);
+                }
+                self.refresh_main(menu);
+                let _ = g.notify("Model Replacement applied");
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_RESTORE } => {
+                let mut s = self.shared.borrow_mut();
+                s.restore_native_swap(g);
+                fallback_d3d12::clear();
+                s.replacer.set_enabled(g, false);
+                drop(s);
+                self.refresh_main(menu);
+                let _ = g.notify("Model Replacement restored");
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_COPY_NEAREST } => {
+                copy_nearest_npc(g, &self.shared)?;
+                self.refresh_main(menu);
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_AM_PRESET } => {
+                let p = self.am_presets_page(g);
+                menu.push(p);
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_SAVE } => self.save(g),
+            Event::Selected { page: PAGE_MAIN, row: MAIN_CLEAR_SAVED } => {
+                clear_saved_state(g)?;
+                self.shared.borrow_mut().saved = None;
+                let _ = g.notify("Cleared saved Model Replacement settings");
+            }
+
+            // Appearance Menu presets
+            Event::Search { page: PAGE_AM_PRESETS, text } => {
+                let q = text.trim().to_lowercase();
+                self.am_presets = list_am_presets(g)
+                    .into_iter()
+                    .filter(|p| q.is_empty() || p.path.to_lowercase().contains(&q))
+                    .collect();
+                if let Some(pg) = menu.page_mut() {
+                    pg.set_rows(am_preset_rows(&self.am_presets));
+                }
+            }
+            Event::Selected { page: PAGE_AM_PRESETS, row } => {
+                if let Some(p) = self.am_presets.get(row).cloned() {
+                    let to = use_am_preset(g, &self.shared, &p)?;
+                    menu.input(viper::menu::Input::Back);
+                    self.refresh_main(menu);
+                    let _ = g.notify(&format!("Preset '{}' on {} (saved)", p.path, model_label(to)));
+                }
+            }
+
+            // Browse pages: search by name or hash
+            Event::Search { page: PAGE_ALL_PEDS_FROM | PAGE_ALL_PEDS_TO, text } => {
+                self.shown_peds = self
+                    .all_peds
+                    .iter()
+                    .filter(|(label, m)| ped_matches(*m, label, &text))
+                    .cloned()
+                    .collect();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(ped_rows(&self.shown_peds));
+                }
+            }
+            Event::Search { page: PAGE_ALL_VEHS_FROM | PAGE_ALL_VEHS_TO, text } => {
+                self.shown_vehs = self
+                    .all_vehs
+                    .iter()
+                    .filter(|(name, m)| model_matches(*m, name, &text))
+                    .cloned()
+                    .collect();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(veh_rows(&self.shown_vehs));
+                }
+            }
+
+            // Target picker
+            Event::Selected { page: PAGE_TARGET, row } => {
+                let n = PRESETS.len();
+                if let Some(&(_, model)) = PRESETS.get(row) {
+                    self.set_target(g, menu, Target::Model(model))?;
+                } else if row == n {
+                    self.set_target(g, menu, Target::AllPeds { exclude: Vec::new() })?;
+                } else if row == n + 1 {
+                    self.set_target(g, menu, Target::AllPeds { exclude: vec![JASON] })?;
+                } else if row == n + 2 {
+                    self.set_target(g, menu, Target::AllVehicles { exclude: Vec::new() })?;
+                } else if row == n + 3 {
+                    let cur = g.player()?.model()?;
+                    self.set_target(g, menu, Target::Model(cur))?;
+                } else if row == n + 4 {
+                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_FROM, "All Ped Models (Target)");
+                    menu.push(p);
+                } else if row == n + 6 {
+                    let p = self.nearby_page(g);
+                    menu.push(p);
+                } else {
+                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_FROM, "All Vehicles (Target)");
+                    menu.push(p);
+                }
+            }
+
+            // In-game model picker
+            Event::Selected { page: PAGE_TO_INGAME, row } => {
+                let n = PRESETS.len();
+                if let Some(&(_, model)) = PRESETS.get(row) {
+                    self.set_in_game_to(g, menu, model)?;
+                } else if row == n {
+                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_TO, "All Ped Models (Replace With)");
+                    menu.push(p);
+                } else {
+                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_TO, "All Vehicles (Replace With)");
+                    menu.push(p);
+                }
+            }
+
+            // External .glb / .vrm picker
+            Event::Selected { page: PAGE_TO_GLB, row } => {
+                if row == 0 {
+                    let p = self.to_glb_page();
+                    if let Some(cur) = menu.page_mut() {
+                        *cur = p;
+                    }
+                } else if let Some(file) = self.glb_files.get(row - 1).cloned() {
+                    if let Err(e) = self.set_glb_to(g, menu, &file) {
+                        let _ = g.notify(&format!("Failed to load {file}: {e}"));
+                    }
+                }
+            }
+
+            Event::Selected { page: PAGE_ALL_PEDS_FROM, row } => {
+                if let Some(&(_, model)) = self.shown_peds.get(row) {
+                    self.set_target(g, menu, Target::Model(model))?;
+                }
+            }
+            Event::Selected { page: PAGE_NEARBY, row } => {
+                if let Some(n) = self.nearby.get(row).cloned() {
+                    self.clear_highlight(g);
+                    // An external mesh can go on this one character; an in-game model swap
+                    // replaces the model, so everyone using it changes.
+                    let external = matches!(
+                        self.shared.borrow().replacer.rules().first().map(|r| &r.replacement),
+                        Some(Replacement::ExternalMesh(_) | Replacement::ExternalMeshPool(_))
+                    );
+                    let target = if external { Target::Entity(n.handle) } else { Target::Model(n.model) };
+                    self.set_target(g, menu, target)?;
+                    let _ = g.notify(&format!("Target: {} (model {:016X})", n.name, n.model.hash()));
+                    menu.input(viper::menu::Input::Back);
+                }
+            }
+            Event::Selected { page: PAGE_ALL_PEDS_TO, row } => {
+                if let Some(&(_, model)) = self.shown_peds.get(row) {
+                    self.set_in_game_to(g, menu, model)?;
+                }
+            }
+            Event::Selected { page: PAGE_ALL_VEHS_FROM, row } => {
+                if let Some(&(_, model)) = self.shown_vehs.get(row) {
+                    self.set_target(g, menu, Target::Model(model))?;
+                }
+            }
+            Event::Selected { page: PAGE_ALL_VEHS_TO, row } => {
+                if let Some(&(_, model)) = self.shown_vehs.get(row) {
+                    self.set_in_game_to(g, menu, model)?;
+                }
+            }
+
+            // Forced clothing submenu
+            Event::Selected { page: PAGE_CLOTHING, row: 0 } => {
+                let to = match self.shared.borrow().replacer.rules().first().map(|r| &r.replacement) {
+                    Some(Replacement::InGame { model, .. }) => *model,
+                    _ => MANDY,
+                };
+                self.set_clothing(g, ForcedClothing::ModelDefault(to));
+                let _ = g.notify(&format!("Forcing {}'s default outfit", model_label(to)));
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: 1 } => {
+                let me = g.player()?;
+                let o = Outfit::of(g, &me)?;
+                let items = o.items(g);
+                o.release(g);
+                if items.is_empty() {
+                    let _ = g.notify("Current ped has no readable outfit items");
+                } else {
+                    let n = items.len();
+                    self.set_clothing(g, ForcedClothing::Items(items));
+                    let _ = g.notify(&format!("Forcing {n} clothing items"));
+                }
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: 2 } => {
+                self.set_clothing(g, ForcedClothing::Items(jason_preset_items()));
+                let _ = g.notify("Forcing Jason preset outfit");
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: 3 } => {
+                self.set_clothing(g, ForcedClothing::Items(female_preset_items()));
+                let _ = g.notify("Forcing female preset outfit");
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: 4 } => {
+                // Nothing forced yet: start from what the player wears.
+                let needs_capture =
+                    !matches!(self.shared.borrow().primary_clothing(), ForcedClothing::Items(_));
+                if needs_capture {
+                    if let Ok(me) = g.player() {
+                        if let Ok(o) = Outfit::of(g, &me) {
+                            let items = o.items(g);
+                            o.release(g);
+                            if !items.is_empty() {
+                                self.set_clothing(g, ForcedClothing::Items(items));
+                            }
+                        }
+                    }
+                }
+                menu.push(self.clothing_items_page());
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: 5 } => {
+                self.set_clothing(g, ForcedClothing::None);
+                let _ = g.notify("Forced clothing cleared");
+            }
+            Event::Selected { page: PAGE_CLOTHING, row: CLOTHING_SAVE } => self.save(g),
+            Event::Selected { page: PAGE_CLOTHING_ITEMS, row } => {
+                let removed = {
+                    let mut s = self.shared.borrow_mut();
+                    let r = match s.replacer.rules_mut().first_mut().map(|r| &mut r.replacement) {
+                        Some(Replacement::InGame {
+                            clothing: ForcedClothing::Items(v),
+                            ..
+                        }) if row < v.len() => Some(v.remove(row)),
+                        _ => None,
+                    };
+                    if r.is_some() {
+                        s.replacer.bump_clothing();
+                    }
+                    r
+                };
+                if let Some(it) = removed {
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.clothing_items_page();
+                    }
+                    let _ = g.notify(&format!("Removed item {:08X}", it.hash));
+                }
+            }
+
+            // External mesh options submenu
+            Event::Selected { page: PAGE_GLB_OPTS, row } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    match row {
+                        0 => {
+                            let idx = SCALE_STEPS
+                                .iter()
+                                .position(|&v| (v - s.glb_opts.scale).abs() < 0.01)
+                                .map(|i| (i + 1) % SCALE_STEPS.len())
+                                .unwrap_or(3);
+                            s.glb_opts.scale = SCALE_STEPS[idx];
+                        }
+                        1 => {
+                            let idx = Z_OFFSET_STEPS
+                                .iter()
+                                .position(|&v| (v - s.glb_opts.z_offset).abs() < 0.01)
+                                .map(|i| (i + 1) % Z_OFFSET_STEPS.len())
+                                .unwrap_or(1);
+                            s.glb_opts.z_offset = Z_OFFSET_STEPS[idx];
+                        }
+                        2 => {
+                            s.glb_opts.rig = match s.glb_opts.rig {
+                                AnimRig::None => AnimRig::Humanoid6Bone,
+                                AnimRig::Humanoid6Bone => AnimRig::QuadrupedGallop,
+                                AnimRig::QuadrupedGallop => AnimRig::None,
+                            };
+                        }
+                        3 => {
+                            let idx = SHADOW_STEPS
+                                .iter()
+                                .position(|&v| v == s.glb_opts.shadow_radius)
+                                .map(|i| (i + 1) % SHADOW_STEPS.len())
+                                .unwrap_or(1);
+                            s.glb_opts.shadow_radius = SHADOW_STEPS[idx];
+                        }
+                        _ => {}
+                    }
+                    s.sync_glb_opts_to_primary();
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.glb_opts_page();
+                }
+            }
+            Event::Toggled { page: PAGE_GLB_OPTS, row, on } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    match row {
+                        4 => s.glb_opts.hide_original = on,
+                        5 => s.glb_opts.skip_in_vehicle = on,
+                        6 => s.glb_opts.occlusion_cull = on,
+                        _ => {}
+                    }
+                    s.sync_glb_opts_to_primary();
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.glb_opts_page();
+                }
+            }
+
+            // Facial expressions submenu
+            Event::Selected { page: PAGE_FACIAL, row } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    match row {
+                        0 => {
+                            s.facial_target = s.facial_target.next();
+                            s.facial.enabled = s.facial_target != FacialTarget::Off;
+                        }
+                        1 => {
+                            let cur = s.facial.preset;
+                            let idx = FacialPreset::ALL
+                                .iter()
+                                .position(|&p| p == cur)
+                                .map(|i| (i + 1) % FacialPreset::ALL.len())
+                                .unwrap_or(0);
+                            let next = FacialPreset::ALL[idx];
+                            s.facial.set_preset(next);
+                        }
+                        2 => {
+                            const STEPS: &[f32] = &[0.0, 0.25, 0.5, 0.75, 1.0];
+                            let cur = s.facial.pose.jaw_open;
+                            let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(1);
+                            s.facial.pose.jaw_open = STEPS[idx];
+                            s.facial.preset = FacialPreset::Custom;
+                        }
+                        3 => {
+                            const STEPS: &[f32] = &[-1.0, -0.5, 0.0, 0.5, 1.0];
+                            let cur = s.facial.pose.smile;
+                            let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(3);
+                            s.facial.pose.smile = STEPS[idx];
+                            s.facial.preset = FacialPreset::Custom;
+                        }
+                        4 => {
+                            const STEPS: &[f32] = &[-1.0, -0.5, 0.0, 0.5, 1.0];
+                            let cur = s.facial.pose.brow_raise;
+                            let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(3);
+                            s.facial.pose.brow_raise = STEPS[idx];
+                            s.facial.preset = FacialPreset::Custom;
+                        }
+                        5 => {
+                            let (bl, br) = (s.facial.pose.blink_left, s.facial.pose.blink_right);
+                            let (nl, nr) = if bl < 0.5 && br < 0.5 {
+                                (1.0, 0.0)
+                            } else if bl >= 0.5 && br < 0.5 {
+                                (0.0, 1.0)
+                            } else if bl < 0.5 && br >= 0.5 {
+                                (1.0, 1.0)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            s.facial.pose.blink_left = nl;
+                            s.facial.pose.blink_right = nr;
+                            s.facial.preset = FacialPreset::Custom;
+                        }
+                        6 => {
+                            const STEPS: &[f32] = &[0.5, 1.0, 1.5, 2.0];
+                            let cur = s.facial.pose.intensity;
+                            let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(1);
+                            s.facial.pose.intensity = STEPS[idx];
+                        }
+                        8 => {
+                            s.facial.set_preset(FacialPreset::Neutral);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.facial_page();
+                }
+            }
+            Event::Toggled { page: PAGE_FACIAL, row: 7, on } => {
+                self.shared.borrow_mut().facial.pose.additive = on;
+                if let Some(p) = menu.page_mut() {
+                    *p = self.facial_page();
+                }
+            }
+
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_version_is_0_3_1() {
+        assert_eq!(MOD_VERSION, "0.3.1");
+        assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn nearby_direction_words() {
+        let (o, f, r) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(direction_word(o, f, r, Vec3::new(0.0, 5.0, 0.0)), "ahead");
+        assert_eq!(direction_word(o, f, r, Vec3::new(0.0, -5.0, 0.0)), "behind");
+        assert_eq!(direction_word(o, f, r, Vec3::new(-5.0, 0.5, 0.0)), "left");
+        assert_eq!(direction_word(o, f, r, Vec3::new(4.0, 4.0, 0.0)), "ahead-right");
+    }
+
+    #[test]
+    fn ped_search_matches_words_and_hashes() {
+        let m = Model::from_hash(0x6B13_B6B4_3F95_9856);
+        assert!(ped_matches(m, "Man 3F959856", "man"));
+        assert!(!ped_matches(m, "Woman 3F959856", "man"));
+        assert!(ped_matches(m, "Woman 3F959856", "wom"));
+        assert!(ped_matches(m, "Woman 3F959856", "3f95"));
+        assert!(ped_matches(m, "Lucia", "0x6b13"));
+        assert!(ped_matches(m, "Lucia", ""));
+    }
+
+    #[test]
+    fn parse_glb_target_accepts_glb_and_vrm() {
+        assert_eq!(
+            parse_glb_target("the Black Beast of Argh.glb"),
+            Some(vec![String::from("the Black Beast of Argh.glb")])
+        );
+        assert_eq!(
+            parse_glb_target("glb:the Black Beast of Argh.glb"),
+            Some(vec![String::from("the Black Beast of Argh.glb")])
+        );
+        assert_eq!(
+            parse_glb_target("avatar.vrm"),
+            Some(vec![String::from("avatar.vrm")])
+        );
+        assert_eq!(
+            parse_glb_target("vrm:hero.VRM|sidekick.glb"),
+            Some(vec![String::from("hero.VRM"), String::from("sidekick.glb")])
+        );
+        assert_eq!(parse_glb_target("mandy"), None);
+    }
+
+    #[test]
+    fn parses_appearance_menu_presets() {
+        // Underscores are not hex: such a line is not a preset.
+        assert!(parse_am_preset("Beach|9546_0BFD_B390_7738|A1D959D6:44E21C90").is_none());
+        let (model, items) = parse_am_preset("Beach|95460BFDB3907738|A1D959D6:44E21C90,0x025F155A:44E21C90,NPC").unwrap();
+        assert_eq!(model, MANDY.hash());
+        assert_eq!(items, vec![Item { hash: 0xA1D9_59D6, variant: 0x44E2_1C90 }, Item { hash: 0x025F_155A, variant: 0x44E2_1C90 }]);
+        let (model, items) = parse_am_preset("Clothes|0|A1D959D6:44E21C90").unwrap();
+        assert_eq!((model, items.len()), (0, 1));
+        assert!(parse_am_preset("Empty|0|").is_none());
+        assert!(parse_am_preset("no pipes").is_none());
+    }
+
+    #[test]
+    fn saved_targets_round_trip() {
+        for t in [
+            Target::Model(JASON),
+            Target::Models(vec![LUCIA, MANDY]),
+            Target::AllPeds { exclude: Vec::new() },
+            Target::AllPeds { exclude: vec![JASON, VICKIE] },
+            Target::AllVehicles { exclude: Vec::new() },
+        ] {
+            let s = serialize_target(&t).unwrap();
+            assert_eq!(deserialize_target(&s), Some(t), "{s}");
+        }
+        // Character Swap wrote `one:` / `all:` the same way.
+        assert_eq!(deserialize_target("all:0xFBF1DAE41545B75D"), Some(Target::AllPeds { exclude: vec![JASON] }));
+        assert_eq!(deserialize_target("*-jason"), Some(Target::AllPeds { exclude: vec![JASON] }));
+        assert_eq!(parse_model_token("Vicky"), Some(VICKIE));
+    }
+
+    #[test]
+    fn reads_character_swap_saved_swap() {
+        let text = "# VIper store\nswap.saved\ttrue\nswap.enabled\tfalse\nswap.from\tone:0xFBF1DAE41545B75D\nswap.to\t0x95460BFDB3907738\nswap.clothing_kind\titems\nswap.clothing_val\t0xA1D959D6:0x44E21C90\n";
+        let s = parse_legacy_store(text).unwrap();
+        assert!(!s.enabled);
+        assert_eq!(s.from.as_deref(), Some("one:0xFBF1DAE41545B75D"));
+        assert_eq!(s.to.as_deref(), Some("0x95460BFDB3907738"));
+        assert_eq!(s.clothing_kind.as_deref(), Some("items"));
+        assert!(parse_legacy_store("swap.saved\tfalse\n").is_none());
+        assert!(parse_legacy_store("").is_none());
+    }
+}
