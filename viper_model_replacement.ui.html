@@ -710,8 +710,8 @@
       <div class="topbar-right">
         <button type="button" class="icon-pill" id="btnOpts">&#9881; Mesh Options</button>
         <button type="button" class="icon-pill" id="btnKeys">&#9000; Hotkeys</button>
-        <button type="button" class="icon-pill" id="disableBtn" title="Restore original models in running game">Restore</button>
-        <button type="button" class="btn-save" id="applyBtn" title="Hot-swap models in the currently running game">&#9889; Apply</button>
+        <button type="button" class="icon-pill" id="disableBtn" title="Use the original models from the next game launch. To change models while you play, open the mod's menu in game (F8 by default).">Restore</button>
+        <button type="button" class="btn-save" id="applyBtn" title="Save these replacements for the next game launch. The launcher closes while you play: to change models in game, open the mod's menu (F8 by default).">&#9889; Apply</button>
       </div>
     </div>
 
@@ -1723,7 +1723,7 @@ function saveSettings(auto, overrideEnabled, bumpSeq) {
   window.viperMod.saveParsed(parsed);
   const st = $("status");
   st.textContent = bumpSeq
-    ? (overrideEnabled === false ? "Restored models in running game!" : "Applied to running game!")
+    ? (overrideEnabled === false ? "Original models from the next launch." : "Applies at the next launch.") + " In game: open the " + (($("key_menu").value || "F8").trim()) + " menu."
     : (auto ? "Saved!" : "Settings saved!");
   st.className = "status-text ok";
   clearTimeout(statusTimer);

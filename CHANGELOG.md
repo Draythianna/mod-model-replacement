@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.8
+
+- **Apply / Restore say what they do**: the launcher closes while the game runs, so these buttons save your replacements (or the original models) for the next game launch. To change models while you play, open the mod's in-game menu (F8 by default); the status line names your menu key.
+
 ## v0.3.7
 
 - **Fixed: an Appearance Menu preset no longer comes back on every character at each start.**
