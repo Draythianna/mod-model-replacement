@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.7
+
+- **Fixed: an Appearance Menu preset no longer comes back on every character at each start.**
+  Picking a preset saved it as a startup rule for whatever the target was at that moment. With
+  the default target ("Everyone except Jason") every character wore the preset after a restart,
+  and Restore all only lasted until then. A preset (and anything put on a picked character) now
+  changes the game only until you quit. Use Save settings to keep a rule.
+- On the first start of this version, a rule that an older version saved by itself from a preset
+  is removed once (a note says so). Rules you saved with Save settings or Copy nearest NPC stay.
+- New in the F8 menu: **Remember rules between sessions** (on by default). Off: the game starts
+  with only the launcher's rules. **Clear saved rules** forgets the saved rule in one click (and
+  Character Swap's old save no longer comes back after it).
+- Launcher page: the same "Remember rules between sessions" switch. "Auto-Enable on Start"
+  looked like it did nothing because a rule saved in game always won over it; with Remember off,
+  it decides alone.
+
 ## v0.3.6
 
 Character names contributed by Draythianna (from a label list by namssuh):

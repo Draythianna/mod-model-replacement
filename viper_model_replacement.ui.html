@@ -699,6 +699,13 @@
           </span>
           <strong>Auto-Enable on Start</strong>
         </label>
+        <label class="toggle-label" title="On: a rule saved in game (F8, Save settings) comes back each time the game starts, instead of these rules. Off: every start uses only the rules on this page. Clear saved rules is in the F8 menu.">
+          <span class="switch">
+            <input id="remember" type="checkbox" checked />
+            <span class="track"><span class="thumb"></span></span>
+          </span>
+          <strong>Remember rules between sessions</strong>
+        </label>
       </div>
       <div class="topbar-right">
         <button type="button" class="icon-pill" id="btnOpts">&#9881; Mesh Options</button>
@@ -1583,7 +1590,7 @@ const ARMY = {
   veh_hide_alt: true,
 };
 const MANAGED_KEYS = new Set([
-  "enabled", "from", "to", "model_outfit", "rules", "scale", "z_offset", "rig", "shadow",
+  "enabled", "remember", "from", "to", "model_outfit", "rules", "scale", "z_offset", "rig", "shadow",
   "max_distance", "base_slot", "hide_original", "skip_in_vehicle", "occlusion_cull", "native_mesh",
   "facial_target", "facial_preset", "facial_additive", "apply_seq", "debug", ...Object.keys(ARMY),
 ]);
@@ -1600,6 +1607,7 @@ function applyState(parsed) {
   $("debug").checked = Boolean(mod.debug);
 
   $("enabled").checked = Boolean(mod.enabled);
+  $("remember").checked = mod.remember !== false && String(mod.remember).toLowerCase() !== "false";
   $("key_menu").value = keys.menu || "F8";
   $("key_toggle").value = keys.toggle || "";
   $("key_restore_all").value = keys.restore_all || "";
@@ -1662,7 +1670,7 @@ function collectParsed() {
     if (v) keys[k] = v;
   }
 
-  const mod = { ...extraMod, enabled: $("enabled").checked };
+  const mod = { ...extraMod, enabled: $("enabled").checked, remember: $("remember").checked };
   if ($("debug").checked) mod.debug = true;
   if ($("army").checked) Object.assign(mod, ARMY);
   if (rules.length === 1) {
@@ -1764,6 +1772,7 @@ $("pickerImportBtn").addEventListener("click", async () => {
 });
 
 $("enabled").addEventListener("change", () => saveSettings(true));
+$("remember").addEventListener("change", () => saveSettings(true));
 $("native_mesh").addEventListener("change", () => saveSettings(true));
 $("army").addEventListener("change", () => saveSettings(true));
 $("debug").addEventListener("change", () => saveSettings(true));

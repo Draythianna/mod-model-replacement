@@ -24,6 +24,11 @@ debug = false
 # Activate replacement rules automatically on game start (default: false).
 enabled = false
 
+# Remember rules between sessions (default: true): load the rule saved in game with F8 ->
+# Save settings at startup (it then replaces the rules below). false: every start uses only the
+# rules in this file. Also switchable in the F8 menu.
+remember = true
+
 # Target ("from"):
 #   "jason", "lucia", "mandy", "vickie", "*", "*-jason", "vehicles", or any 0x... 64-bit model hash.
 # Optional comma-separated exclusions when from = "*" or "vehicles":

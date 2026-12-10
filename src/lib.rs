@@ -40,6 +40,7 @@ use viper::replace::{
 };
 use viper::scene3d::{self, AnimRig};
 use viper::schedule::Flow;
+use saved::SavedSwap;
 use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
 
 mod draw_spy;
@@ -49,6 +50,7 @@ mod fallback_d3d12;
 mod fallback_raster;
 mod ped_names;
 mod ped_tex;
+mod saved;
 mod soldiers;
 mod tex_decode;
 
@@ -439,6 +441,9 @@ struct FrontendState {
     /// config poll so it wins over the config file like it does at startup.
     saved: Option<SavedSwap>,
     first_toml_poll: bool,
+    /// "Remember rules between sessions" (`remember` in the config file, default on): load the
+    /// rule saved with Save settings at startup.
+    remember: bool,
     /// The picked character changed in place ([`FrontendState::tick_entity_swap`]) that still
     /// gets its forced clothes, and when (game ms, after its own outfit has gone on).
     entity_dress: Option<(ScriptHandle, u64)>,
@@ -1482,6 +1487,7 @@ pub fn register(m: &mut Mod) {
         fallback_instances: Vec::new(),
         saved: None,
         first_toml_poll: true,
+        remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
         entity_dress: None,
         entity_dressed: None,
         swap_failed: None,
@@ -1492,7 +1498,17 @@ pub fn register(m: &mut Mod) {
     m.on_start(move |g| {
         {
             let mut s = st.borrow_mut();
-            if let Some(saved) = read_saved_swap(g) {
+            if let Some(text) = read_config_toml().and_then(|b| String::from_utf8(b).ok()) {
+                s.remember = toml_remember(&text);
+            }
+            if migrate_saved(g) {
+                let _ = g.notify("Model Replacement: removed a preset rule an older version saved for everyone");
+            }
+            let saved = if s.remember { read_saved_swap(g) } else { None };
+            if !s.remember {
+                viper::log!("model-replacement: Remember rules between sessions is off: saved rule not loaded");
+            }
+            if let Some(saved) = saved {
                 s.config_rules = vec![s.saved_config_rule(&saved)];
                 s.auto_enable = saved.enabled;
                 s.saved = Some(saved);
@@ -1688,13 +1704,15 @@ fn register_character_swap_actions(m: &mut Mod, shared: &Rc<RefCell<FrontendStat
 
     let st = shared.clone();
     m.unbound_action("save_settings", move |g| {
-        save_saved_state(g, &st.borrow())?;
+        save_explicitly(g, &st)?;
         g.notify("Saved Model Replacement settings (will auto-load on startup)")
     });
 
-    m.unbound_action("clear_saved", |g| {
+    let st = shared.clone();
+    m.unbound_action("clear_saved", move |g| {
         clear_saved_state(g)?;
-        g.notify("Cleared saved Model Replacement settings")
+        st.borrow_mut().saved = None;
+        g.notify("Saved Model Replacement rules cleared")
     });
 
     for (name, from, to) in [
@@ -2026,18 +2044,9 @@ fn dress_ped(g: &Game<'_>, ped: &Ped<'_>, clothing: &ForcedClothing) {
     }
 }
 
-/// The swap saved with "Save settings" (store keys `swap.*`), loaded on startup.
-#[derive(Clone, Debug, Default)]
-struct SavedSwap {
-    enabled: bool,
-    from: Option<String>,
-    to: Option<String>,
-    clothing_kind: Option<String>,
-    clothing_val: Option<String>,
-}
-
 const SAVED_KEYS: &[&str] = &[
     "swap.saved",
+    "swap.source",
     "swap.enabled",
     "swap.from",
     "swap.to",
@@ -2048,19 +2057,58 @@ const SAVED_KEYS: &[&str] = &[
 /// This mod's saved swap, or (when it has none) the one the Character Swap mod saved.
 fn read_saved_swap(g: &Game<'_>) -> Option<SavedSwap> {
     let store = g.store();
-    if store.get_bool("swap.saved") == Some(true) {
-        return Some(SavedSwap {
-            enabled: store.get_bool("swap.enabled").unwrap_or(true),
-            from: store.get("swap.from"),
-            to: store.get("swap.to"),
-            clothing_kind: store.get("swap.clothing_kind"),
-            clothing_val: store.get("swap.clothing_val"),
-        });
+    match saved::saved_origin(store.get_bool("swap.saved")) {
+        saved::SavedOrigin::Ours => return Some(read_own_saved_swap(g)),
+        saved::SavedOrigin::Nothing => return None,
+        saved::SavedOrigin::CharacterSwap => {}
     }
     let text = g.read_other_mod_text(LEGACY_PACKAGE, viper::storage::STORE_FILE).ok()?;
     let saved = parse_legacy_store(&text)?;
     viper::log!("model-replacement: using the swap saved by Character Swap");
     Some(saved)
+}
+
+/// The rule in this mod's store (whether or not `swap.saved` is set).
+fn read_own_saved_swap(g: &Game<'_>) -> SavedSwap {
+    let store = g.store();
+    SavedSwap {
+        enabled: store.get_bool("swap.enabled").unwrap_or(true),
+        from: store.get("swap.from"),
+        to: store.get("swap.to"),
+        clothing_kind: store.get("swap.clothing_kind"),
+        clothing_val: store.get("swap.clothing_val"),
+        source: store.get(saved::SOURCE_KEY),
+    }
+}
+
+/// Once per install: forgets a rule that 0.3.3 to 0.3.6 saved by themselves when an Appearance
+/// Menu preset was picked (it put the preset on every character at each start). Rules saved with
+/// Save settings or Copy nearest NPC record who saved them and are kept.
+fn migrate_saved(g: &Game<'_>) -> bool {
+    let store = g.store();
+    if store.get(saved::MIGRATED_KEY).is_some() {
+        return false;
+    }
+    let mut dropped = false;
+    if store.get_bool("swap.saved") == Some(true) {
+        let swap = read_own_saved_swap(g);
+        let presets: Vec<(u64, Vec<(u32, u32)>)> = list_am_presets(g)
+            .into_iter()
+            .map(|p| (p.model, p.items.iter().map(|i| (i.hash, i.variant)).collect()))
+            .collect();
+        if saved::is_preset_autosave(&swap, &presets) {
+            viper::log!(
+                "model-replacement: dropped a rule an older version saved by itself (from={:?} to={:?})",
+                swap.from,
+                swap.to
+            );
+            let _ = clear_saved_state(g);
+            dropped = true;
+        }
+    }
+    let _ = store.set(saved::MIGRATED_KEY, MOD_VERSION);
+    let _ = store.save();
+    dropped
 }
 
 /// Character Swap's `store.txt` (`key<TAB>value` lines): its saved swap, if it saved one.
@@ -2082,11 +2130,13 @@ fn parse_legacy_store(text: &str) -> Option<SavedSwap> {
         to: get("swap.to"),
         clothing_kind: get("swap.clothing_kind"),
         clothing_val: get("swap.clothing_val"),
+        source: None,
     })
 }
 
-/// Saves the primary rule (target, replacement and forced clothing) to load on startup.
-fn save_saved_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
+/// Saves the primary rule (target, replacement and forced clothing) to load on startup. `source`
+/// says who saved it ("save", "copy_nearest"); only those two ever save.
+fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()> {
     let Some(rule) = s.replacer.rules().first() else {
         return Err(Error::InvalidArgument("no replacement rule to save"));
     };
@@ -2127,15 +2177,19 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
     }
     store.set("swap.from", from)?;
     store.set("swap.enabled", s.replacer.is_enabled())?;
+    store.set(saved::SOURCE_KEY, source)?;
     store.set("swap.saved", true)?;
     store.save()
 }
 
+/// Forgets the saved rule. `swap.saved` stays, as `false`, so Character Swap's old save isn't
+/// picked up instead.
 fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     let store = g.store();
     for k in SAVED_KEYS {
         store.remove(k);
     }
+    store.set("swap.saved", false)?;
     store.save()
 }
 
@@ -2215,7 +2269,7 @@ fn copy_nearest_npc(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>) -> Result<()>
         ForcedClothing::Items(items)
     };
     s.set_primary(g, Rule::in_game(Target::Model(source), target_model, clothing));
-    let saved = save_saved_state(g, &s);
+    let saved = save_saved_state(g, &s, "copy_nearest");
     drop(s);
     if let Err(e) = saved {
         viper::log!("model-replacement: saving the copied NPC failed: {e}");
@@ -2331,7 +2385,9 @@ fn parse_am_preset_list(text: &str) -> Vec<AmPreset> {
 }
 
 /// Puts an Appearance Menu preset on the replaced character: the replacement becomes the preset's
-/// character (kept for a clothes-only preset) wearing its pieces. Turns replacement on and saves.
+/// character (kept for a clothes-only preset) wearing its pieces. Turns replacement on; it is NOT
+/// saved (0.3.3 to 0.3.6 saved it, which put the preset on everyone at each start): Save settings
+/// keeps it. Returns the model and whether the target is one picked character.
 fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) -> Result<(Model, bool)> {
     let mut s = st.borrow_mut();
     s.swap_failed = None;
@@ -2350,23 +2406,16 @@ fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) ->
     } else {
         ForcedClothing::Items(p.items.clone())
     };
-    // A picked character is changed in place and isn't saved (it's gone after a restart).
+    // A picked character is changed in place (it's gone after a restart, nothing to save).
     let picked = matches!(target, Target::Entity(_));
     s.set_primary(g, Rule::in_game(target, to, clothing));
-    let saved = !picked && match save_saved_state(g, &s) {
-        Ok(()) => true,
-        Err(e) => {
-            viper::log!("model-replacement: saving the preset swap failed: {e}");
-            false
-        }
-    };
     viper::log!(
         "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
         p.path,
         to.hash(),
         p.items.len()
     );
-    Ok((to, saved))
+    Ok((to, picked))
 }
 
 fn libm_sin(mut x: f32) -> f32 {
@@ -2681,6 +2730,15 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// This mod's config file, `mods\viper_model_replacement.toml`, or (when it has none yet) the one
 /// the Character Swap mod it replaces left behind, `mods\viper_character_swap.toml`.
 fn read_config_toml() -> Option<Vec<u8>> {
+    let base = mods_folder()?;
+    [CONFIG_FILE, LEGACY_CONFIG_FILE].iter().find_map(|name| {
+        let wp = wide_path(&format!("{base}{name}"));
+        viper_rt::sys::read_file(&wp, 64 * 1024)
+    })
+}
+
+/// `<game>\mods\`.
+fn mods_folder() -> Option<String> {
     let mut base = viper::files::game_folder();
     if base.is_empty() {
         return None;
@@ -2689,12 +2747,57 @@ fn read_config_toml() -> Option<Vec<u8>> {
         base.push('\\');
     }
     base.push_str("mods\\");
-    [CONFIG_FILE, LEGACY_CONFIG_FILE].iter().find_map(|name| {
-        let path = format!("{base}{name}");
-        let wide: Vec<u16> = path.encode_utf16().collect();
-        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
-        viper_rt::sys::read_file(&wp, 64 * 1024)
-    })
+    Some(base)
+}
+
+fn wide_path(path: &str) -> viper_rt::sys::WidePath {
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    viper_rt::sys::WidePath::join(&[&wide], "")
+}
+
+/// Writes `mods\viper_model_replacement.toml` (the file the launcher page edits).
+fn write_config_toml(bytes: &[u8]) -> bool {
+    let Some(base) = mods_folder() else { return false };
+    viper_rt::sys::write_file_atomic(&wide_path(&format!("{base}{CONFIG_FILE}")), bytes)
+}
+
+/// The "Remember rules between sessions" switch in a config file's `[mod]` table (default on).
+fn toml_remember(text: &str) -> bool {
+    parse_toml_mod_table(text)
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(saved::REMEMBER_KEY))
+        .and_then(|(_, v)| match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
+/// Turns "Remember rules between sessions" on or off: written to the config file (where the
+/// launcher page shows it too) without reloading the rules from it.
+fn set_remember(s: &mut FrontendState, on: bool) -> Result<()> {
+    s.remember = on;
+    let text = read_config_toml().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let new = saved::set_mod_key(&text, saved::REMEMBER_KEY, if on { "true" } else { "false" });
+    if !write_config_toml(new.as_bytes()) {
+        return Err(Error::InvalidArgument("could not write mods/viper_model_replacement.toml"));
+    }
+    // The poll sees its own write as unchanged (no reload of the config rules).
+    s.last_toml_hash = fnv1a_64(new.as_bytes());
+    Ok(())
+}
+
+/// Save settings: saves the primary rule, and turns "Remember rules between sessions" on (a
+/// saved rule only loads while it is on).
+fn save_explicitly(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>) -> Result<()> {
+    save_saved_state(g, &st.borrow(), "save")?;
+    let mut s = st.borrow_mut();
+    if !s.remember {
+        set_remember(&mut s, true)?;
+    }
+    Ok(())
 }
 
 const CONFIG_FILE: &str = "viper_model_replacement.toml";
@@ -2856,6 +2959,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
 
     let enabled = get_bool("enabled").unwrap_or(s.replacer.is_enabled());
+    s.remember = get_bool(saved::REMEMBER_KEY).unwrap_or(true);
     if let Some(b) = get_bool("native_mesh") {
         s.prefer_native_mesh = b;
     }
@@ -3392,7 +3496,8 @@ const MAIN_RESTORE: usize = 8;
 const MAIN_COPY_NEAREST: usize = 9;
 const MAIN_AM_PRESET: usize = 10;
 const MAIN_SAVE: usize = 11;
-const MAIN_CLEAR_SAVED: usize = 12;
+const MAIN_REMEMBER: usize = 12;
+const MAIN_CLEAR_SAVED: usize = 13;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -3839,11 +3944,13 @@ impl ReplaceMenu {
             Row::action("Copy nearest NPC (model + clothes)")
                 .description("Stand next to any NPC to become them (model and exact outfit); saved for startup."),
             Row::submenu("Use Appearance Menu preset")
-                .description("Dress the replaced character in a look you saved with the Appearance Menu mod (its character and clothes)."),
+                .description("Puts a look saved with the Appearance Menu mod (its character and clothes) on the target: a picked character, or everyone the target covers. Not saved unless you use Save settings."),
             Row::action("Save settings (auto-load)")
-                .description("Saves the replacement and forced clothing (including edited items) to load on startup."),
-            Row::action("Clear saved settings")
-                .description("Removes the saved settings (back to mods/viper_model_replacement.toml)."),
+                .description("Saves the replacement and forced clothing (including edited items) to load on startup. A picked character can't be saved."),
+            Row::toggle("Remember rules between sessions", s.remember)
+                .description("On: the rule saved with Save settings comes back when the game starts. Off: every start uses only the launcher's rules."),
+            Row::action("Clear saved rules")
+                .description("Forgets the rule saved with Save settings (back to mods/viper_model_replacement.toml)."),
         ]
     }
 
@@ -4149,7 +4256,7 @@ impl ReplaceMenu {
     }
 
     fn save(&self, g: &Game<'_>) {
-        let msg = match save_saved_state(g, &self.shared.borrow()) {
+        let msg = match save_explicitly(g, &self.shared) {
             Ok(()) => String::from("Saved Model Replacement settings (will auto-load on startup)"),
             Err(e) => format!("Could not save: {e}"),
         };
@@ -4228,10 +4335,19 @@ impl MenuHandler for ReplaceMenu {
                 menu.push(p);
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_SAVE } => self.save(g),
+            Event::Toggled { page: PAGE_MAIN, row: MAIN_REMEMBER, on } => {
+                let res = set_remember(&mut self.shared.borrow_mut(), on);
+                self.refresh_main(menu);
+                let _ = g.notify(&match res {
+                    Ok(()) if on => String::from("Saved rules will load when the game starts"),
+                    Ok(()) => String::from("Saved rules won't load at startup (Clear saved rules forgets them)"),
+                    Err(e) => format!("Could not change it: {e}"),
+                });
+            }
             Event::Selected { page: PAGE_MAIN, row: MAIN_CLEAR_SAVED } => {
                 clear_saved_state(g)?;
                 self.shared.borrow_mut().saved = None;
-                let _ = g.notify("Cleared saved Model Replacement settings");
+                let _ = g.notify("Saved Model Replacement rules cleared");
             }
 
             // Appearance Menu presets
@@ -4247,10 +4363,10 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_AM_PRESETS, row } => {
                 if let Some(p) = self.am_presets.get(row).cloned() {
-                    let (to, saved) = use_am_preset(g, &self.shared, &p)?;
+                    let (to, picked) = use_am_preset(g, &self.shared, &p)?;
                     menu.input(viper::menu::Input::Back);
                     self.refresh_main(menu);
-                    let note = if saved { " (saved)" } else { "" };
+                    let note = if picked { " (this character only)" } else { " (Save settings keeps it)" };
                     let _ = g.notify(&format!("Preset '{}' on {}{note}", p.path, model_label(to)));
                 }
             }
