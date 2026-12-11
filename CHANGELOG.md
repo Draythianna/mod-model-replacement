@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.16
+
+- The launcher settings page now updates with the mod. Since the move to this repository the
+  store kept serving an older copy of it, so 0.3.15's Brainrot models pack note and pack check
+  (and the "Remember rules between sessions" switch and the clearer Apply / Restore hints from
+  earlier releases) only show up from this version.
+
 ## v0.3.15
 
 - **The Brainrot models now have a download.** "Brainrot Army" and the brainrot models in the
