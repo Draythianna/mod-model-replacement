@@ -56,7 +56,37 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.14";
+pub const MOD_VERSION: &str = "0.3.17";
+
+/// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
+pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
+    ("en", include_str!("../i18n/en.toml")),
+    ("es", include_str!("../i18n/es.toml")),
+    ("pt-BR", include_str!("../i18n/pt-BR.toml")),
+    ("fr", include_str!("../i18n/fr.toml")),
+    ("de", include_str!("../i18n/de.toml")),
+    ("it", include_str!("../i18n/it.toml")),
+    ("ru", include_str!("../i18n/ru.toml")),
+    ("pl", include_str!("../i18n/pl.toml")),
+    ("tr", include_str!("../i18n/tr.toml")),
+    ("uk", include_str!("../i18n/uk.toml")),
+    ("nl", include_str!("../i18n/nl.toml")),
+    ("cs", include_str!("../i18n/cs.toml")),
+    ("sv", include_str!("../i18n/sv.toml")),
+    ("da", include_str!("../i18n/da.toml")),
+    ("nb", include_str!("../i18n/nb.toml")),
+    ("fi", include_str!("../i18n/fi.toml")),
+    ("ro", include_str!("../i18n/ro.toml")),
+    ("hu", include_str!("../i18n/hu.toml")),
+    ("el", include_str!("../i18n/el.toml")),
+    ("id", include_str!("../i18n/id.toml")),
+    ("vi", include_str!("../i18n/vi.toml")),
+]);
+
+/// A plural count for [`TR`]`.n`.
+fn cnt(n: usize) -> u64 {
+    n as u64
+}
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -245,12 +275,12 @@ impl FacialTarget {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Player => "Player",
-            Self::AllPeds => "All Peds",
-        }
+    fn label(self) -> String {
+        TR.t(match self {
+            Self::Off => "label.off",
+            Self::Player => "label.player",
+            Self::AllPeds => "label.all_peds",
+        })
     }
 
     fn next(self) -> Self {
@@ -283,13 +313,13 @@ impl BodyTarget {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Player => "Player",
-            Self::Picked => "Picked character",
-            Self::NearbyPeds => "Peds near me",
-        }
+    fn label(self) -> String {
+        TR.t(match self {
+            Self::Off => "label.off",
+            Self::Player => "label.player",
+            Self::Picked => "label.picked_character",
+            Self::NearbyPeds => "label.peds_near_me",
+        })
     }
 
     fn next(self) -> Self {
@@ -1240,34 +1270,30 @@ impl FrontendState {
 
     fn primary_summary(&self) -> (String, String, String) {
         let Some(r) = self.replacer.rules().first() else {
-            return (
-                String::from("None"),
-                String::from("None"),
-                String::from("Default"),
-            );
+            return (TR.t("label.none"), TR.t("label.none"), TR.t("label.default"));
         };
         let from_lbl = target_label(&r.target);
         match &r.replacement {
             Replacement::InGame { model, clothing } => (
                 from_lbl,
-                format!("In-Game: {}", model_label(*model)),
+                TR.f("label.in_game", &[("model", &model_label(*model))]),
                 clothing_summary(clothing),
             ),
             Replacement::ExternalMesh(spec) => {
                 let name = if self.primary_glb_label.is_empty() {
-                    format!("slot {}", spec.slot)
+                    TR.f("label.glb_slot", &[("slot", &format!("{}", spec.slot))])
                 } else {
                     self.primary_glb_label.clone()
                 };
                 (
                     from_lbl,
-                    format!("GLB: {name}"),
+                    TR.f("label.glb", &[("file", &name)]),
                     format!("{:.2}x / {}", spec.scale, rig_label(spec.rig)),
                 )
             }
             Replacement::ExternalMeshPool(specs) => (
                 from_lbl,
-                format!("GLB Pool ({} meshes)", specs.len()),
+                TR.n("label.glb_pool", cnt(specs.len()), &[]),
                 format!("{:.2}x / {}", self.glb_opts.scale, rig_label(self.glb_opts.rig)),
             ),
         }
@@ -1549,13 +1575,20 @@ impl FrontendState {
 
     fn body_summary(&self) -> String {
         if self.body_target == BodyTarget::Off {
-            return String::from("Off");
+            return TR.t("label.off");
         }
         let b = self.body;
         if b.is_none() {
-            return format!("{} (unchanged)", self.body_target.label());
+            return TR.f("body.summary_unchanged", &[("target", &self.body_target.label())]);
         }
-        format!("{} (muscle {}, weight {})", self.body_target.label(), b.muscle, b.weight)
+        TR.f(
+            "body.summary",
+            &[
+                ("target", &self.body_target.label()),
+                ("muscle", &format!("{}", b.muscle)),
+                ("weight", &format!("{}", b.weight)),
+            ],
+        )
     }
 
     /// The characters the body shape is for right now.
@@ -1615,11 +1648,14 @@ impl FrontendState {
 
     fn facial_summary(&self) -> String {
         if self.facial_target == FacialTarget::Off || !self.facial.enabled {
-            return String::from("Off");
+            return TR.t("label.off");
         }
-        let preset = self.facial.preset.name();
+        let preset = facial_preset_label(self.facial.preset);
         let pct = (self.facial.pose.intensity * 100.0) as i32;
-        format!("{} ({} · {}%)", self.facial_target.label(), preset, pct)
+        TR.f(
+            "facial.summary",
+            &[("target", &self.facial_target.label()), ("preset", &preset), ("percent", &format!("{pct}"))],
+        )
     }
 }
 
@@ -1765,7 +1801,7 @@ pub fn register(m: &mut Mod) {
                 s.remember = toml_remember(&text);
             }
             if migrate_saved(g) {
-                let _ = g.notify("Model Replacement: removed a preset rule an older version saved for everyone");
+                let _ = g.notify(&TR.t("notify.legacy_preset_removed"));
             }
             let saved = if s.remember { read_saved_swap(g) } else { None };
             if !s.remember {
@@ -1904,11 +1940,7 @@ pub fn register(m: &mut Mod) {
             s.replacer.set_enabled(g, next);
             next
         };
-        g.notify(if on {
-            "Model Replacement: ON"
-        } else {
-            "Model Replacement: OFF"
-        })
+        g.notify(&TR.t(if on { "notify.on" } else { "notify.off" }))
     });
 
     let st = shared.clone();
@@ -1918,7 +1950,7 @@ pub fn register(m: &mut Mod) {
         s.restore_entity_swaps(g);
         fallback_d3d12::clear();
         s.replacer.set_enabled(g, false);
-        g.notify("Model Replacement restored")
+        g.notify(&TR.t("notify.restored"))
     });
 
     let st = shared.clone();
@@ -1932,7 +1964,7 @@ pub fn register(m: &mut Mod) {
         );
         s.replacer.set_rules(g, vec![rule]);
         s.replacer.set_enabled(g, true);
-        g.notify("Model Replacement: Everyone except Jason -> Mandy")
+        g.notify(&TR.t("notify.everyone_but_jason_mandy"))
     });
 
     let st = shared.clone();
@@ -1953,14 +1985,14 @@ pub fn register(m: &mut Mod) {
             to,
             detail,
         );
-        let _ = g.notify(&format!("Model Replacement: {from} -> {to}"));
+        let _ = g.notify(&TR.f("notify.status", &[("target", &from), ("replacement", &to)]));
         Ok(())
     });
 
     m.unbound_action("probe_native_mesh", |g| {
         let me = g.player()?;
         viper::native_mesh::probe_ped(g, &me);
-        g.notify("Native mesh probe written to viper.log")
+        g.notify(&TR.t("notify.probe_written"))
     });
 
     register_character_swap_actions(m, &shared);
@@ -1974,14 +2006,14 @@ fn register_character_swap_actions(m: &mut Mod, shared: &Rc<RefCell<FrontendStat
     let st = shared.clone();
     m.unbound_action("save_settings", move |g| {
         save_explicitly(g, &st)?;
-        g.notify("Saved Model Replacement settings (will auto-load on startup)")
+        g.notify(&TR.t("notify.saved"))
     });
 
     let st = shared.clone();
     m.unbound_action("clear_saved", move |g| {
         clear_saved_state(g)?;
         st.borrow_mut().saved = None;
-        g.notify("Saved Model Replacement rules cleared")
+        g.notify(&TR.t("notify.saved_cleared"))
     });
 
     for (name, from, to) in [
@@ -2116,7 +2148,7 @@ fn register_character_swap_actions(m: &mut Mod, shared: &Rc<RefCell<FrontendStat
     let st = shared.clone();
     m.unbound_action("clear_clothing", move |g| {
         force_clothing(&st, g, ForcedClothing::None);
-        g.notify("Forced clothing cleared")
+        g.notify(&TR.t("notify.clothing_cleared"))
     });
 }
 
@@ -2251,16 +2283,16 @@ impl FrontendState {
         if self.swap_failed == Some((h, to)) {
             return;
         }
-        let fail = |s: &mut Self, why: &str| {
+        let fail = |s: &mut Self, why: &str, shown: &str| {
             s.swap_failed = Some((h, to));
             viper::log!("model-replacement: picked character not changed: {why}");
-            let _ = g.notify(&format!("Can't change this character: {why}"));
+            let _ = g.notify(&TR.f("notify.cant_change", &[("reason", shown)]));
         };
         if g.player().ok().and_then(|p| p.entity().handle().ok()) == Some(h) {
-            return fail(self, "it's you (use Current player model as the target)");
+            return fail(self, "it's you (use Current player model as the target)", &TR.t("reason.is_player"));
         }
         if old.vehicle().ok().flatten().is_some() {
-            return fail(self, "they're in a vehicle; pick them again once they're on foot");
+            return fail(self, "they're in a vehicle; pick them again once they're on foot", &TR.t("reason.in_vehicle"));
         }
         let (Ok(pos), Ok(heading)) = (old.position(), old.heading()) else { return };
         // The task tree is changed between the world update's jobs only.
@@ -2274,11 +2306,11 @@ impl FrontendState {
         let new = match g.spawn_ped(to, pos, heading) {
             Ok(p) => p,
             Err(Error::ModelStreaming) => return,
-            Err(e) => return fail(self, &format!("{e}")),
+            Err(e) => return fail(self, &format!("{e}"), &e.localized()),
         };
         let Ok(new_h) = new.entity().handle() else {
             let _ = new.entity().delete();
-            return fail(self, "the new character has no handle");
+            return fail(self, "the new character has no handle", &TR.t("reason.no_handle"));
         };
         let roots = activity::roots(&old);
         // Copied before the original goes: its tasks go with it.
@@ -2827,7 +2859,7 @@ fn copy_nearest_npc(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>) -> Result<()>
         }
     }
     let Some((_, nearest)) = best else {
-        return g.notify("No nearby NPC found within 30m");
+        return g.notify(&TR.t("notify.no_nearby_npc"));
     };
     let target_model = nearest.entity().model()?;
     let items = Outfit::of(g, &nearest)
@@ -2856,8 +2888,12 @@ fn copy_nearest_npc(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>) -> Result<()>
     if let Err(e) = saved {
         viper::log!("model-replacement: saving the copied NPC failed: {e}");
     }
-    let what = if item_count > 0 { format!("{item_count} items") } else { String::from("default outfit") };
-    g.notify(&format!("Copied nearest NPC {} ({what}) & saved!", model_label(target_model)))
+    let what = if item_count > 0 {
+        TR.n("notify.copied_items", cnt(item_count), &[])
+    } else {
+        TR.t("notify.copied_default_outfit")
+    };
+    g.notify(&TR.f("notify.copied_nearest", &[("model", &model_label(target_model)), ("outfit", &what)]))
 }
 
 /// Replaces `from` with `to` (keeping the kind of forced clothing) and turns replacement on.
@@ -2874,7 +2910,7 @@ fn set_single_rule(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, from: Target, 
         s.set_primary(g, Rule::in_game(from, to, clothing));
     }
     viper::log!("model-replacement: {label} -> {}", model_label(to));
-    g.notify(&format!("Swap: {label} -> {}", model_label(to)))
+    g.notify(&TR.f("notify.swap", &[("target", &label), ("model", &model_label(to))]))
 }
 
 /// Forces `clothing` on the primary rule and re-dresses at once.
@@ -4037,11 +4073,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         s.prefer_native_mesh,
         s.facial_summary(),
     );
-    let _ = g.notify(if enabled {
-        "Model Swapper: applied!"
-    } else {
-        "Model Swapper: disabled"
-    });
+    let _ = g.notify(&TR.t(if enabled { "notify.reloaded_on" } else { "notify.reloaded_off" }));
     #[cfg(feature = "selftest")]
     if let Some(c) = get("selftest") {
         selftest(s, g, c);
@@ -4062,12 +4094,19 @@ fn parse_rig(s: &str) -> AnimRig {
     }
 }
 
-fn rig_label(rig: AnimRig) -> &'static str {
-    match rig {
-        AnimRig::None => "Rigid",
-        AnimRig::Humanoid6Bone => "Humanoid 6-Bone",
-        AnimRig::QuadrupedGallop => "Quadruped Gallop",
-    }
+fn rig_label(rig: AnimRig) -> String {
+    TR.t(match rig {
+        AnimRig::None => "rig.rigid",
+        AnimRig::Humanoid6Bone => "rig.humanoid",
+        AnimRig::QuadrupedGallop => "rig.quadruped",
+    })
+}
+
+/// A facial expression preset as the menu shows it (the config keeps the lowercase id).
+fn facial_preset_label(p: FacialPreset) -> String {
+    let mut key = String::from("facial_preset.");
+    key.push_str(p.name());
+    TR.t(&key)
 }
 
 fn model_label(m: Model) -> String {
@@ -4087,31 +4126,33 @@ fn model_label(m: Model) -> String {
 fn target_label(t: &Target) -> String {
     match t {
         Target::Model(m) => model_label(*m),
-        Target::Models(list) => format!("{} model(s)", list.len()),
-        Target::AllPeds { exclude } if exclude.is_empty() => String::from("Everyone (all peds)"),
+        Target::Models(list) => TR.n("target.models", cnt(list.len()), &[]),
+        Target::AllPeds { exclude } if exclude.is_empty() => TR.t("target.everyone"),
         Target::AllPeds { exclude } => {
-            let mut s = String::from("Everyone except ");
+            let mut s = String::new();
             for (i, &m) in exclude.iter().enumerate() {
                 if i > 0 {
                     s.push_str(", ");
                 }
                 s.push_str(&model_label(m));
             }
-            s
+            TR.f("target.everyone_except", &[("models", &s)])
         }
-        Target::AllVehicles { exclude } if exclude.is_empty() => String::from("All vehicles"),
-        Target::AllVehicles { exclude } => format!("All vehicles (-{})", exclude.len()),
-        Target::Entity(_) => String::from("Picked character"),
+        Target::AllVehicles { exclude } if exclude.is_empty() => TR.t("target.all_vehicles"),
+        Target::AllVehicles { exclude } => {
+            TR.f("target.all_vehicles_except", &[("count", &format!("{}", exclude.len()))])
+        }
+        Target::Entity(_) => TR.t("label.picked_character"),
     }
 }
 
 fn clothing_summary(c: &ForcedClothing) -> String {
     match c {
-        ForcedClothing::None => String::from("Default"),
-        ForcedClothing::ModelDefault(m) => format!("{} default", model_label(*m)),
+        ForcedClothing::None => TR.t("label.default"),
+        ForcedClothing::ModelDefault(m) => TR.f("clothing.model_default", &[("model", &model_label(*m))]),
         ForcedClothing::ModelAsset(m, h) => format!("{} {:08X}", model_label(*m), h),
-        ForcedClothing::OutfitHash(i) => format!("Outfit {:08X}", i.hash),
-        ForcedClothing::Items(v) => format!("{} item(s)", v.len()),
+        ForcedClothing::OutfitHash(i) => TR.f("clothing.outfit", &[("outfit", &format!("{:08X}", i.hash))]),
+        ForcedClothing::Items(v) => TR.n("clothing.items", cnt(v.len()), &[]),
     }
 }
 
@@ -4192,9 +4233,9 @@ enum StagedTo {
 impl StagedTo {
     fn label(&self) -> String {
         match self {
-            StagedTo::InGame(m) => format!("In-Game: {}", model_label(*m)),
-            StagedTo::Preset(p) => format!("Preset: {}", p.path),
-            StagedTo::Glb(f) => format!("GLB: {f}"),
+            StagedTo::InGame(m) => TR.f("label.in_game", &[("model", &model_label(*m))]),
+            StagedTo::Preset(p) => TR.f("label.preset", &[("preset", &p.path)]),
+            StagedTo::Glb(f) => TR.f("label.glb", &[("file", f)]),
         }
     }
 }
@@ -4218,8 +4259,7 @@ impl NearbyPed {
 
 fn nearby_rows(list: &[NearbyPed]) -> Vec<Row> {
     if list.is_empty() {
-        return vec![Row::action("(Nobody here)")
-            .description("Nobody within 30 m matches. Walk closer to the character, or change the search.")];
+        return vec![Row::action(TR.t("nearby.nobody")).description(TR.t("nearby.nobody_desc"))];
     }
     list.iter().map(NearbyPed::to_row).collect()
 }
@@ -4348,6 +4388,13 @@ fn direction_word(from: Vec3, fwd: Vec3, right: Vec3, pos: Vec3) -> &'static str
     }
 }
 
+/// A [`direction_word`] as the menu shows it.
+fn direction_label(word: &str) -> String {
+    let mut key = String::from("direction.");
+    key.push_str(&word.replace('-', "_"));
+    TR.t(&key)
+}
+
 /// Whether a ped matches the search. The text searched is the label, the kind of character and
 /// the game's name for the model (so "dancer", "local", "worker", "bird" or "cs_" find them),
 /// and `extra` (the nearby page adds its tags). A word of that text starting with the query
@@ -4400,20 +4447,19 @@ fn veh_rows(models: &[(String, Model)]) -> Vec<Row> {
 
 fn am_preset_rows(presets: &[AmPreset]) -> Vec<Row> {
     if presets.is_empty() {
-        return vec![Row::action("(No Appearance Menu presets found)")
-            .description("Save a look in the Appearance Menu mod (Presets > Save) first.")];
+        return vec![Row::action(TR.t("presets.none")).description(TR.t("presets.none_desc"))];
     }
     presets
         .iter()
         .map(|p| {
             let who = if p.model == 0 {
-                String::from("clothes only")
+                TR.t("presets.clothes_only")
             } else {
                 model_label(Model::from_hash(p.model))
             };
             Row::action(p.path.replace('/', " / "))
-                .detail(format!("{who}, {} pieces", p.items.len()))
-                .description("The character to replace becomes this preset's character, wearing the preset.")
+                .detail(TR.n("presets.detail", cnt(p.items.len()), &[("who", &who)]))
+                .description(TR.t("presets.desc"))
         })
         .collect()
 }
@@ -4455,7 +4501,7 @@ impl ReplaceMenu {
         viper::log!("model-replacement: target picked, not applied yet: {label}");
         self.staged_target = Some((target, String::from(label)));
         self.back_to_main(menu);
-        let _ = g.notify(&format!("Target: {label}. Pick a replacement if needed, then Apply"));
+        let _ = g.notify(&TR.f("notify.target_staged", &[("target", label)]));
     }
 
     /// Picks the replacement without applying it.
@@ -4464,7 +4510,7 @@ impl ReplaceMenu {
         viper::log!("model-replacement: replacement picked, not applied yet: {label}");
         self.staged_to = Some(to);
         self.back_to_main(menu);
-        let _ = g.notify(&format!("{label}. Pick a target if needed, then Apply"));
+        let _ = g.notify(&TR.f("notify.replacement_staged", &[("replacement", &label)]));
     }
 
     /// Apply: the picked target and replacement become the rule, once. A side not picked keeps
@@ -4478,13 +4524,13 @@ impl ReplaceMenu {
                 s.replacer.set_enabled(g, true);
             }
             self.refresh_main(menu);
-            return g.notify("Model Replacement applied");
+            return g.notify(&TR.t("notify.applied"));
         }
         let has_rule = !self.shared.borrow().replacer.rules().is_empty();
         if !has_rule && (target.is_none() || to.is_none()) {
             self.staged_target = target;
             self.staged_to = to;
-            return g.notify("Pick both a replace target and a replacement, then Apply");
+            return g.notify(&TR.t("notify.pick_both"));
         }
         viper::log!(
             "model-replacement: Apply: target {:?}, replacement {:?}",
@@ -4498,10 +4544,11 @@ impl ReplaceMenu {
             Some(StagedTo::Preset(p)) => {
                 let (m, picked) = use_am_preset(g, &self.shared, &p, target)?;
                 self.refresh_main(menu);
-                let note = if picked { " (this character only)" } else { " (Save settings keeps it)" };
-                g.notify(&format!("Preset '{}' on {}{note}", p.path, model_label(m)))
+                let key = if picked { "notify.preset_on_picked" } else { "notify.preset_on_saved" };
+                g.notify(&TR.f(key, &[("preset", &p.path), ("model", &model_label(m))]))
             }
-            Some(StagedTo::Glb(f)) => self.set_glb_to(g, menu, target, &f).or_else(|e| g.notify(&format!("Failed to load {f}: {e}"))),
+            Some(StagedTo::Glb(f)) => self.set_glb_to(g, menu, target, &f)
+                .or_else(|e| g.notify(&TR.f("notify.load_failed", &[("file", &f), ("error", &e.localized())]))),
             None => self.set_target(g, menu, target),
         };
         self.refresh_main(menu);
@@ -4534,50 +4581,62 @@ impl ReplaceMenu {
             let name = ped_model_label(model);
             let info = ped_info(model);
             let (dist, dir) = match (my_pos, my_basis) {
-                (Some(at), Some([right, fwd, _])) => (pos.distance(at), direction_word(at, fwd, right, pos)),
-                (Some(at), None) => (pos.distance(at), ""),
-                _ => (0.0, ""),
+                (Some(at), Some([right, fwd, _])) => (pos.distance(at), direction_label(direction_word(at, fwd, right, pos))),
+                (Some(at), None) => (pos.distance(at), String::new()),
+                _ => (0.0, String::new()),
             };
             let mut tags: Vec<String> = Vec::new();
             if let Some(i) = info {
                 tags.push(String::from(i.kind));
             }
             if p.health().is_ok_and(|hp| hp <= 0) {
-                tags.push(String::from("dead"));
+                tags.push(TR.t("nearby.tag_dead"));
             }
-            if ped_population(p) == Some(POP_SCENARIO) || activity::Activity::of(p).is_activity() {
-                tags.push(String::from("activity spot"));
+            let at_activity = ped_population(p) == Some(POP_SCENARIO) || activity::Activity::of(p).is_activity();
+            if at_activity {
+                tags.push(TR.t("nearby.tag_activity"));
             }
             if p.entity().is_ambient().ok() == Some(false) {
-                tags.push(String::from("story / mission"));
+                tags.push(TR.t("nearby.tag_story"));
             }
             if let Ok(Some(v)) = p.vehicle() {
                 let vm = v.entity().model().ok();
                 let vname = vm
                     .and_then(|vm| self.all_vehs.iter().find(|(_, m)| *m == vm).map(|(n, _)| n.clone()))
-                    .unwrap_or_else(|| String::from("a vehicle"));
-                tags.push(format!("in {vname}"));
+                    .unwrap_or_else(|| TR.t("nearby.a_vehicle"));
+                tags.push(TR.f("nearby.tag_in_vehicle", &[("vehicle", &vname)]));
             }
             let same = models.iter().filter(|&&m| m == Some(model)).count().saturating_sub(1);
-            let mut desc = format!("{name}, {dist:.0} m {dir}");
+            let dist_s = format!("{dist:.0}");
+            let mut desc = TR.f("nearby.where", &[("name", &name), ("distance", &dist_s), ("direction", &dir)]);
+            if dir.is_empty() {
+                desc = String::from(desc.trim_end());
+            }
             for t in &tags {
                 desc.push_str(", ");
                 desc.push_str(t);
             }
             if same > 0 {
-                desc.push_str(&format!(". {same} other nearby share this model"));
+                desc.push_str(". ");
+                desc.push_str(&TR.n("nearby.same_model", cnt(same), &[]));
             }
-            if tags.iter().any(|t| t == "activity spot") {
-                desc.push_str(". Placed by the world at an activity spot (dancing, smoking, sitting, working...)");
+            if at_activity {
+                desc.push_str(". ");
+                desc.push_str(&TR.t("nearby.activity_note"));
             }
             match info.and_then(|i| i.name) {
                 // Some labels have no game name (it isn't known): don't print an empty one.
                 Some((_, game)) if !game.is_empty() => {
-                    desc.push_str(&format!(". Game name {game}, model {:016X}", model.hash()))
+                    desc.push_str(". ");
+                    desc.push_str(&TR.f("nearby.game_name", &[("game", game), ("hash", &format!("{:016X}", model.hash()))]));
                 }
-                _ => desc.push_str(&format!(". Model {:016X}", model.hash())),
+                _ => {
+                    desc.push_str(". ");
+                    desc.push_str(&TR.f("nearby.model", &[("hash", &format!("{:016X}", model.hash()))]));
+                }
             }
-            desc.push_str(". Select to make it the replace target.");
+            desc.push_str(". ");
+            desc.push_str(&TR.t("nearby.select_hint"));
             let mut detail = tags.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
             if same > 0 {
                 if !detail.is_empty() {
@@ -4585,16 +4644,19 @@ impl ReplaceMenu {
                 }
                 detail.push_str(&format!("x{}", same + 1));
             }
-            let label = if dir.is_empty() { format!("{name} - {dist:.0} m") } else { format!("{name} - {dist:.0} m {dir}") };
+            let label = if dir.is_empty() {
+                TR.f("nearby.row_no_direction", &[("name", &name), ("distance", &dist_s)])
+            } else {
+                TR.f("nearby.row", &[("name", &name), ("distance", &dist_s), ("direction", &dir)])
+            };
             self.nearby_all.push(NearbyPed { handle, model, name, row: (label, detail, desc), tags: tags.join(" ") });
         }
         self.nearby = self.nearby_all.clone();
         if self.nearby.is_empty() {
-            let rows = vec![Row::action("(Nobody within 30 m)")
-                .description("Walk closer to the character you want to replace, then open this page again.")];
-            return Page::new(PAGE_NEARBY, "Pick Nearby Character", rows);
+            let rows = vec![Row::action(TR.t("nearby.nobody_within")).description(TR.t("nearby.nobody_within_desc"))];
+            return Page::new(PAGE_NEARBY, TR.t("nearby.title"), rows);
         }
-        Page::new(PAGE_NEARBY, "Pick Nearby Character", nearby_rows(&self.nearby)).with_search()
+        Page::new(PAGE_NEARBY, TR.t("nearby.title"), nearby_rows(&self.nearby)).with_search()
     }
 
     /// Takes the highlight off the character it is on (blip removed, alpha back to normal).
@@ -4642,17 +4704,17 @@ impl ReplaceMenu {
 
     fn am_presets_page(&mut self, g: &Game<'_>) -> Page {
         self.am_presets = list_am_presets(g);
-        Page::new(PAGE_AM_PRESETS, "Appearance Menu presets", am_preset_rows(&self.am_presets)).with_search()
+        Page::new(PAGE_AM_PRESETS, TR.t("presets.title"), am_preset_rows(&self.am_presets)).with_search()
     }
 
     fn main_rows(&self) -> Vec<Row> {
         let s = self.shared.borrow();
         let (mut from_lbl, mut to_lbl, detail_lbl) = s.primary_summary();
         if let Some((_, label)) = &self.staged_target {
-            from_lbl = format!("{label} (not applied)");
+            from_lbl = TR.f("label.not_applied", &[("label", label)]);
         }
         if let Some(t) = &self.staged_to {
-            to_lbl = format!("{} (not applied)", t.label());
+            to_lbl = TR.f("label.not_applied", &[("label", &t.label())]);
         }
         let pending = self.staged_target.is_some() || self.staged_to.is_some();
         let cloth_lbl = clothing_summary(&s.primary_clothing());
@@ -4663,60 +4725,40 @@ impl ReplaceMenu {
             rig_label(s.glb_opts.rig)
         );
         let active_tag = if s.replacer.active_mesh_instances() > 0 {
-            format!("{} mesh inst", s.replacer.active_mesh_instances())
+            TR.n("label.mesh_instances", cnt(s.replacer.active_mesh_instances()), &[])
         } else if s.replacer.redirected_count() > 0 {
-            format!("{} redirected", s.replacer.redirected_count())
+            TR.n("label.redirected", cnt(s.replacer.redirected_count()), &[])
         } else {
             detail_lbl
         };
         vec![
-            Row::toggle("Enabled", s.replacer.is_enabled())
+            Row::toggle(TR.t("main.enabled"), s.replacer.is_enabled())
                 .detail(active_tag)
-                .description("Enable or disable active model replacement rules."),
-            Row::submenu("Replace target")
-                .detail(from_lbl)
-                .description("Pick which ped(s), vehicle(s), or model to replace. Nothing changes until you select Apply."),
-            Row::submenu("With in-game model")
-                .detail(to_lbl.clone())
-                .description("Replace with another in-game ped or vehicle model (Mandy-style). Nothing changes until you select Apply."),
-            Row::submenu("With external .glb mesh")
+                .description(TR.t("main.enabled_desc")),
+            Row::submenu(TR.t("main.target")).detail(from_lbl).description(TR.t("main.target_desc")),
+            Row::submenu(TR.t("main.in_game")).detail(to_lbl.clone()).description(TR.t("main.in_game_desc")),
+            Row::submenu(TR.t("main.glb"))
                 .detail(if s.primary_glb_label.is_empty() {
-                    String::from("Browse mods/models/")
+                    TR.t("label.browse_models")
                 } else {
                     s.primary_glb_label.clone()
                 })
-                .description("Replace with a custom .glb 3D mesh from <game>/mods/models/. Nothing changes until you select Apply."),
-            Row::submenu("Forced clothing (in-game)")
-                .detail(cloth_lbl)
-                .description("Force an outfit or clothing items onto replaced in-game peds."),
-            Row::submenu("External mesh options")
-                .detail(glb_detail)
-                .description("Scale, Z-offset, animation rig, ground shadow, and culling."),
-            Row::submenu("Facial expressions")
-                .detail(s.facial_summary())
-                .description("Control native RAGE9 facial bones (presets, jaw, smile, brows, blink)."),
-            Row::submenu("Body shape")
-                .detail(s.body_summary())
-                .description("Muscle and weight for the player, a picked character or the peds near you (also replaced characters)."),
+                .description(TR.t("main.glb_desc")),
+            Row::submenu(TR.t("main.clothing")).detail(cloth_lbl).description(TR.t("main.clothing_desc")),
+            Row::submenu(TR.t("main.glb_opts")).detail(glb_detail).description(TR.t("main.glb_opts_desc")),
+            Row::submenu(TR.t("main.facial")).detail(s.facial_summary()).description(TR.t("main.facial_desc")),
+            Row::submenu(TR.t("main.body")).detail(s.body_summary()).description(TR.t("main.body_desc")),
             if pending {
-                Row::action("Apply")
-                    .detail("pending")
-                    .description("Applies the replace target and replacement you picked (a side you didn't pick stays as it is).")
+                Row::action(TR.t("main.apply")).detail(TR.t("label.pending")).description(TR.t("main.apply_desc"))
             } else {
-                Row::action("Apply now").description("Re-apply redirects and forced clothing.")
+                Row::action(TR.t("main.apply_now")).description(TR.t("main.apply_now_desc"))
             },
-            Row::action("Restore all")
-                .description("Undo all redirects, restore alpha, and clear 3D meshes. Characters changed in place: the new one is removed and the original comes back."),
-            Row::action("Copy nearest NPC (model + clothes)")
-                .description("Stand next to any NPC to become them (model and exact outfit); saved for startup."),
-            Row::submenu("Use Appearance Menu preset")
-                .description("Picks a look saved with the Appearance Menu mod (its character and clothes) as the replacement; select Apply to put it on the target. Not saved unless you use Save settings."),
-            Row::action("Save settings (auto-load)")
-                .description("Saves the replacement and forced clothing (including edited items) to load on startup. A picked character can't be saved."),
-            Row::toggle("Remember rules between sessions", s.remember)
-                .description("On: the rule saved with Save settings comes back when the game starts. Off: every start uses only the launcher's rules."),
-            Row::action("Clear saved rules")
-                .description("Forgets the rule saved with Save settings (back to mods/viper_model_replacement.toml)."),
+            Row::action(TR.t("main.restore")).description(TR.t("main.restore_desc")),
+            Row::action(TR.t("main.copy_nearest")).description(TR.t("main.copy_nearest_desc")),
+            Row::submenu(TR.t("main.am_preset")).description(TR.t("main.am_preset_desc")),
+            Row::action(TR.t("main.save")).description(TR.t("main.save_desc")),
+            Row::toggle(TR.t("main.remember"), s.remember).description(TR.t("main.remember_desc")),
+            Row::action(TR.t("main.clear_saved")).description(TR.t("main.clear_saved_desc")),
         ]
     }
 
@@ -4733,35 +4775,16 @@ impl ReplaceMenu {
         for &(name, model) in PRESETS {
             rows.push(Row::action(name).detail(format!("{:016X}", model.hash())));
         }
+        rows.push(Row::action(TR.t("target_page.everyone")).description(TR.t("target_page.everyone_desc")));
         rows.push(
-            Row::action("Everyone (all peds)")
-                .description("Replace every ped model in the game."),
+            Row::action(TR.t("target_page.everyone_but_jason")).description(TR.t("target_page.everyone_but_jason_desc")),
         );
-        rows.push(
-            Row::action("Everyone except Jason")
-                .description("Replace every ped model except Jason."),
-        );
-        rows.push(
-            Row::action("All vehicles")
-                .description("Replace every vehicle in the game."),
-        );
-        rows.push(
-            Row::action("Current player model")
-                .description("Use whoever you are currently playing as."),
-        );
-        rows.push(
-            Row::submenu("Browse all ped models...")
-                .description("Search every ped model in the game."),
-        );
-        rows.push(
-            Row::submenu("Browse all vehicle models...")
-                .description("Search every vehicle model in the game."),
-        );
-        rows.push(
-            Row::submenu("Pick nearby character...")
-                .description("List the characters within 30 m, closest first; the highlighted one flashes and gets a map blip."),
-        );
-        Page::new(PAGE_TARGET, "Replace Target", rows)
+        rows.push(Row::action(TR.t("target_page.all_vehicles")).description(TR.t("target_page.all_vehicles_desc")));
+        rows.push(Row::action(TR.t("target_page.player")).description(TR.t("target_page.player_desc")));
+        rows.push(Row::submenu(TR.t("pick.browse_peds")).description(TR.t("pick.browse_peds_desc")));
+        rows.push(Row::submenu(TR.t("pick.browse_vehicles")).description(TR.t("pick.browse_vehicles_desc")));
+        rows.push(Row::submenu(TR.t("target_page.nearby")).description(TR.t("target_page.nearby_desc")));
+        Page::new(PAGE_TARGET, TR.t("target_page.title"), rows)
     }
 
     fn to_ingame_page(&self) -> Page {
@@ -4769,19 +4792,10 @@ impl ReplaceMenu {
         for &(name, model) in PRESETS {
             rows.push(Row::action(name).detail(format!("{:016X}", model.hash())));
         }
-        rows.push(
-            Row::submenu("Browse all ped models...")
-                .description("Search every ped model in the game."),
-        );
-        rows.push(
-            Row::submenu("Browse all vehicle models...")
-                .description("Search every vehicle model in the game."),
-        );
-        rows.push(
-            Row::submenu("Appearance Menu preset...")
-                .description("A look you saved with the Appearance Menu mod: its character wearing its clothes."),
-        );
-        Page::new(PAGE_TO_INGAME, "Replace With Game Model", rows)
+        rows.push(Row::submenu(TR.t("pick.browse_peds")).description(TR.t("pick.browse_peds_desc")));
+        rows.push(Row::submenu(TR.t("pick.browse_vehicles")).description(TR.t("pick.browse_vehicles_desc")));
+        rows.push(Row::submenu(TR.t("to_page.am_preset")).description(TR.t("to_page.am_preset_desc")));
+        Page::new(PAGE_TO_INGAME, TR.t("to_page.title"), rows)
     }
 
     fn to_glb_page(&mut self) -> Page {
@@ -4791,14 +4805,11 @@ impl ReplaceMenu {
         } else {
             "D3D12"
         };
-        let mut rows = vec![Row::action("Rescan <game>/mods/models/")
-            .detail(format!("{} files ({backend_badge})", self.glb_files.len()))
-            .description("Refresh the list of .glb / .vrm mesh files in mods/models/.")];
+        let mut rows = vec![Row::action(TR.t("glb.rescan"))
+            .detail(TR.n("glb.files", cnt(self.glb_files.len()), &[("backend", backend_badge)]))
+            .description(TR.t("glb.rescan_desc"))];
         if self.glb_files.is_empty() {
-            rows.push(
-                Row::action("(No .glb / .vrm files in mods/models/)")
-                    .description("Drop .glb or .vrm files into <game>/mods/models/ then rescan."),
-            );
+            rows.push(Row::action(TR.t("glb.none")).description(TR.t("glb.none_desc")));
         } else {
             for name in &self.glb_files {
                 let kind = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".vrm") {
@@ -4809,14 +4820,14 @@ impl ReplaceMenu {
                 rows.push(
                     Row::action(name.clone())
                         .detail(format!("{kind} ({backend_badge})"))
-                        .description("Load and apply this external .glb / .vrm mesh."),
+                        .description(TR.t("glb.file_desc")),
                 );
             }
         }
-        Page::new(PAGE_TO_GLB, "External .glb / .vrm Meshes", rows).with_search()
+        Page::new(PAGE_TO_GLB, TR.t("glb.title"), rows).with_search()
     }
 
-    fn all_peds_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Page {
+    fn all_peds_page(&mut self, g: &Game<'_>, page_id: u32, title: String) -> Page {
         if self.all_peds.is_empty() {
             self.all_peds = g.ped_models().into_iter().map(|m| (ped_model_label(m), m)).collect();
         }
@@ -4824,7 +4835,7 @@ impl ReplaceMenu {
         Page::new(page_id, title, ped_rows(&self.shown_peds)).with_search()
     }
 
-    fn all_vehs_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Page {
+    fn all_vehs_page(&mut self, g: &Game<'_>, page_id: u32, title: String) -> Page {
         if self.all_vehs.is_empty() {
             self.all_vehs = g
                 .vehicle_models()
@@ -4840,23 +4851,17 @@ impl ReplaceMenu {
         let cloth = self.shared.borrow().primary_clothing();
         Page::new(
             PAGE_CLOTHING,
-            "Forced Clothing",
+            TR.t("clothing_page.title"),
             vec![
-                Row::action("Force target's default outfit")
+                Row::action(TR.t("clothing_page.default"))
                     .detail(clothing_summary(&cloth))
-                    .description("Streams and applies the target character's default outfit."),
-                Row::action("Capture & force current outfit")
-                    .description("Locks the player's current clothing items onto the target."),
-                Row::action("Force preset: Jason outfit")
-                    .description("Forces a 34-item Jason outfit onto the target."),
-                Row::action("Force preset: Female outfit")
-                    .description("Forces a 30-item female outfit onto the target."),
-                Row::submenu("Edit forced items")
-                    .description("Inspect and remove individual forced clothing items."),
-                Row::action("Clear forced clothing")
-                    .description("Let the target wear their default clothing."),
-                Row::action("Save settings (auto-load)")
-                    .description("Saves the replacement and forced clothing (including edited items) for startup."),
+                    .description(TR.t("clothing_page.default_desc")),
+                Row::action(TR.t("clothing_page.capture")).description(TR.t("clothing_page.capture_desc")),
+                Row::action(TR.t("clothing_page.jason")).description(TR.t("clothing_page.jason_desc")),
+                Row::action(TR.t("clothing_page.female")).description(TR.t("clothing_page.female_desc")),
+                Row::submenu(TR.t("clothing_page.edit")).description(TR.t("clothing_page.edit_desc")),
+                Row::action(TR.t("clothing_page.clear")).description(TR.t("clothing_page.clear_desc")),
+                Row::action(TR.t("main.save")).description(TR.t("clothing_page.save_desc")),
             ],
         )
     }
@@ -4868,48 +4873,43 @@ impl ReplaceMenu {
             _ => Vec::new(),
         };
         let rows = if items.is_empty() {
-            vec![Row::action("(No forced items)").description("Capture an outfit first.")]
+            vec![Row::action(TR.t("items.none")).description(TR.t("items.none_desc"))]
         } else {
             items
                 .iter()
                 .map(|i| {
-                    Row::action(format!("Item {:08X}", i.hash))
+                    Row::action(TR.f("items.item", &[("item", &format!("{:08X}", i.hash))]))
                         .detail(format!("var {:08X}", i.variant))
-                        .description("Select to remove this item.")
+                        .description(TR.t("items.item_desc"))
                 })
                 .collect()
         };
-        Page::new(PAGE_CLOTHING_ITEMS, "Forced Items", rows)
+        Page::new(PAGE_CLOTHING_ITEMS, TR.t("items.title"), rows)
     }
 
     fn glb_opts_page(&self) -> Page {
         let o = self.shared.borrow().glb_opts.clone();
         let shadow_lbl = match o.shadow_radius {
-            None => String::from("Off"),
+            None => TR.t("label.off"),
             Some(r) => format!("{r:.2}m"),
         };
         Page::new(
             PAGE_GLB_OPTS,
-            "External Mesh Options",
+            TR.t("glb_opts.title"),
             vec![
-                Row::action("Scale")
+                Row::action(TR.t("glb_opts.scale"))
                     .detail(format!("{:.2}x", o.scale))
-                    .description("Cycle mesh scale (0.5x to 4.2x)."),
-                Row::action("Z-Offset")
+                    .description(TR.t("glb_opts.scale_desc")),
+                Row::action(TR.t("glb_opts.z_offset"))
                     .detail(format!("{:+.2}m", o.z_offset))
-                    .description("Cycle vertical anchor offset (-1.0m = ped feet)."),
-                Row::action("Animation rig")
-                    .detail(rig_label(o.rig))
-                    .description("Cycle procedural animation rig (Rigid / Humanoid / Quadruped)."),
-                Row::action("Ground shadow")
-                    .detail(shadow_lbl)
-                    .description("Cycle soft ground contact shadow disc radius."),
-                Row::toggle("Hide original entity", o.hide_original)
-                    .description("Set original entity alpha to 0 while replaced."),
-                Row::toggle("Skip when in vehicle", o.skip_in_vehicle)
-                    .description("Show normal ped while seated inside a vehicle."),
-                Row::toggle("Occlusion culling", o.occlusion_cull)
-                    .description("Hide mesh behind buildings and vehicles via raycast."),
+                    .description(TR.t("glb_opts.z_offset_desc")),
+                Row::action(TR.t("glb_opts.rig")).detail(rig_label(o.rig)).description(TR.t("glb_opts.rig_desc")),
+                Row::action(TR.t("glb_opts.shadow")).detail(shadow_lbl).description(TR.t("glb_opts.shadow_desc")),
+                Row::toggle(TR.t("glb_opts.hide_original"), o.hide_original)
+                    .description(TR.t("glb_opts.hide_original_desc")),
+                Row::toggle(TR.t("glb_opts.skip_in_vehicle"), o.skip_in_vehicle)
+                    .description(TR.t("glb_opts.skip_in_vehicle_desc")),
+                Row::toggle(TR.t("glb_opts.occlusion"), o.occlusion_cull).description(TR.t("glb_opts.occlusion_desc")),
             ],
         )
     }
@@ -4919,19 +4919,18 @@ impl ReplaceMenu {
         let b = s.body;
         Page::new(
             PAGE_BODY,
-            "Body shape",
+            TR.t("body_page.title"),
             vec![
-                Row::action("Target")
+                Row::action(TR.t("body_page.target"))
                     .detail(s.body_target.label())
-                    .description("Cycle who gets the body shape (Off / Player / Picked character / Peds near me). Pick a character from the main menu first for \"Picked character\"."),
-                Row::action("Muscle")
+                    .description(TR.t("body_page.target_desc")),
+                Row::action(TR.t("body_page.muscle"))
                     .detail(body_shape::label(body_shape::Axis::Muscle, b.muscle))
-                    .description("Cycle the muscle styles. The order is the game's, not yet sorted by strength. A style that doesn't fit a character's rig is skipped for the nearest one."),
-                Row::action("Weight")
+                    .description(TR.t("body_page.muscle_desc")),
+                Row::action(TR.t("body_page.weight"))
                     .detail(body_shape::label(body_shape::Axis::Weight, b.weight))
-                    .description("Cycle the weight styles (same rules as Muscle)."),
-                Row::action("Reset body")
-                    .description("Take the muscle and weight styles off the target (back to the character's own body)."),
+                    .description(TR.t("body_page.weight_desc")),
+                Row::action(TR.t("body_page.reset")).description(TR.t("body_page.reset_desc")),
             ],
         )
     }
@@ -4941,33 +4940,31 @@ impl ReplaceMenu {
         let p = s.facial.pose;
         Page::new(
             PAGE_FACIAL,
-            "Facial Expressions (Native)",
+            TR.t("facial_page.title"),
             vec![
-                Row::action("Target")
+                Row::action(TR.t("facial_page.target"))
                     .detail(s.facial_target.label())
-                    .description("Cycle who receives facial poses (Off / Player / All Peds)."),
-                Row::action("Preset")
-                    .detail(s.facial.preset.name())
-                    .description("Cycle expression presets (Neutral, Happy, Angry, Surprised, etc.)."),
-                Row::action("Jaw open")
+                    .description(TR.t("facial_page.target_desc")),
+                Row::action(TR.t("facial_page.preset"))
+                    .detail(facial_preset_label(s.facial.preset))
+                    .description(TR.t("facial_page.preset_desc")),
+                Row::action(TR.t("facial_page.jaw"))
                     .detail(format!("{}%", (p.jaw_open * 100.0) as i32))
-                    .description("Cycle jaw opening (0% to 100%)."),
-                Row::action("Smile / Frown")
+                    .description(TR.t("facial_page.jaw_desc")),
+                Row::action(TR.t("facial_page.smile"))
                     .detail(format!("{:+}%", (p.smile * 100.0) as i32))
-                    .description("Cycle mouth expression (-100% frown to +100% smile)."),
-                Row::action("Brow raise / furrow")
+                    .description(TR.t("facial_page.smile_desc")),
+                Row::action(TR.t("facial_page.brow"))
                     .detail(format!("{:+}%", (p.brow_raise * 100.0) as i32))
-                    .description("Cycle eyebrows (-100% furrow to +100% raised)."),
-                Row::action("Blink")
+                    .description(TR.t("facial_page.brow_desc")),
+                Row::action(TR.t("facial_page.blink"))
                     .detail(format!("L:{}% R:{}%", (p.blink_left * 100.0) as i32, (p.blink_right * 100.0) as i32))
-                    .description("Cycle eye blink (Open / Wink L / Wink R / Closed)."),
-                Row::action("Intensity")
+                    .description(TR.t("facial_page.blink_desc")),
+                Row::action(TR.t("facial_page.intensity"))
                     .detail(format!("{}%", (p.intensity * 100.0) as i32))
-                    .description("Cycle overall expression multiplier (50% to 200%)."),
-                Row::toggle("Layer over cutscenes (Additive)", p.additive)
-                    .description("Blend on top of live cutscene & dialogue animations."),
-                Row::action("Reset face")
-                    .description("Return to Neutral expression."),
+                    .description(TR.t("facial_page.intensity_desc")),
+                Row::toggle(TR.t("facial_page.additive"), p.additive).description(TR.t("facial_page.additive_desc")),
+                Row::action(TR.t("facial_page.reset")).description(TR.t("facial_page.reset_desc")),
             ],
         )
     }
@@ -4989,7 +4986,7 @@ impl ReplaceMenu {
             s.replacer.set_enabled(g, true);
         }
         self.refresh_main(menu);
-        g.notify(&format!("Target: {label}"))
+        g.notify(&TR.f("notify.target_set", &[("target", &label)]))
     }
 
     fn set_in_game_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, model: Model) -> Result<()> {
@@ -5007,7 +5004,7 @@ impl ReplaceMenu {
             s.replacer.set_enabled(g, true);
         }
         self.refresh_main(menu);
-        g.notify(&format!("In-game model: {}", model_label(model)))
+        g.notify(&TR.f("notify.in_game_model", &[("model", &model_label(model))]))
     }
 
     fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, file: &str) -> Result<()> {
@@ -5034,7 +5031,7 @@ impl ReplaceMenu {
         s.replacer.set_enabled(g, true);
         drop(s);
         self.refresh_main(menu);
-        g.notify(&format!("External mesh: {file}"))
+        g.notify(&TR.f("notify.external_mesh", &[("file", file)]))
     }
 
     fn set_clothing(&mut self, g: &Game<'_>, clothing: ForcedClothing) {
@@ -5043,8 +5040,8 @@ impl ReplaceMenu {
 
     fn save(&self, g: &Game<'_>) {
         let msg = match save_explicitly(g, &self.shared) {
-            Ok(()) => String::from("Saved Model Replacement settings (will auto-load on startup)"),
-            Err(e) => format!("Could not save: {e}"),
+            Ok(()) => TR.t("notify.saved"),
+            Err(e) => TR.f("notify.save_failed", &[("error", &e.localized())]),
         };
         let _ = g.notify(&msg);
     }
@@ -5052,7 +5049,7 @@ impl ReplaceMenu {
 
 impl MenuHandler for ReplaceMenu {
     fn open(&mut self, _: &Game<'_>) -> Result<Page> {
-        Ok(Page::new(PAGE_MAIN, "Model Replacement", self.main_rows()))
+        Ok(Page::new(PAGE_MAIN, TR.t("main.title"), self.main_rows()))
     }
 
     fn closed(&mut self, g: &Game<'_>) {
@@ -5108,7 +5105,7 @@ impl MenuHandler for ReplaceMenu {
                 s.replacer.set_enabled(g, false);
                 drop(s);
                 self.refresh_main(menu);
-                let _ = g.notify("Model Replacement restored");
+                let _ = g.notify(&TR.t("notify.restored"));
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_COPY_NEAREST } => {
                 copy_nearest_npc(g, &self.shared)?;
@@ -5123,15 +5120,15 @@ impl MenuHandler for ReplaceMenu {
                 let res = set_remember(&mut self.shared.borrow_mut(), on);
                 self.refresh_main(menu);
                 let _ = g.notify(&match res {
-                    Ok(()) if on => String::from("Saved rules will load when the game starts"),
-                    Ok(()) => String::from("Saved rules won't load at startup (Clear saved rules forgets them)"),
-                    Err(e) => format!("Could not change it: {e}"),
+                    Ok(()) if on => TR.t("notify.remember_on"),
+                    Ok(()) => TR.t("notify.remember_off"),
+                    Err(e) => TR.f("notify.remember_failed", &[("error", &e.localized())]),
                 });
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_CLEAR_SAVED } => {
                 clear_saved_state(g)?;
                 self.shared.borrow_mut().saved = None;
-                let _ = g.notify("Saved Model Replacement rules cleared");
+                let _ = g.notify(&TR.t("notify.saved_cleared"));
             }
 
             // Appearance Menu presets
@@ -5207,13 +5204,13 @@ impl MenuHandler for ReplaceMenu {
                     let label = target_label(&t);
                     self.stage_target(g, menu, t, &label);
                 } else if row == n + 4 {
-                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_FROM, "All Ped Models (Target)");
+                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_FROM, TR.t("target_page.all_peds_title"));
                     menu.push(p);
                 } else if row == n + 6 {
                     let p = self.nearby_page(g);
                     menu.push(p);
                 } else {
-                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_FROM, "All Vehicles (Target)");
+                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_FROM, TR.t("target_page.all_vehicles_title"));
                     menu.push(p);
                 }
             }
@@ -5224,10 +5221,10 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(&(_, model)) = PRESETS.get(row) {
                     self.stage_to(g, menu, StagedTo::InGame(model));
                 } else if row == n {
-                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_TO, "All Ped Models (Replace With)");
+                    let p = self.all_peds_page(g, PAGE_ALL_PEDS_TO, TR.t("to_page.all_peds_title"));
                     menu.push(p);
                 } else if row == n + 1 {
-                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_TO, "All Vehicles (Replace With)");
+                    let p = self.all_vehs_page(g, PAGE_ALL_VEHS_TO, TR.t("to_page.all_vehicles_title"));
                     menu.push(p);
                 } else if row == n + 2 {
                     let p = self.am_presets_page(g);
@@ -5283,7 +5280,7 @@ impl MenuHandler for ReplaceMenu {
                     _ => MANDY,
                 };
                 self.set_clothing(g, ForcedClothing::ModelDefault(to));
-                let _ = g.notify(&format!("Forcing {}'s default outfit", model_label(to)));
+                let _ = g.notify(&TR.f("notify.forcing_default", &[("model", &model_label(to))]));
             }
             Event::Selected { page: PAGE_CLOTHING, row: 1 } => {
                 let me = g.player()?;
@@ -5291,20 +5288,20 @@ impl MenuHandler for ReplaceMenu {
                 let items = o.items(g);
                 o.release(g);
                 if items.is_empty() {
-                    let _ = g.notify("Current ped has no readable outfit items");
+                    let _ = g.notify(&TR.t("notify.no_outfit_items"));
                 } else {
                     let n = items.len();
                     self.set_clothing(g, ForcedClothing::Items(items));
-                    let _ = g.notify(&format!("Forcing {n} clothing items"));
+                    let _ = g.notify(&TR.n("notify.forcing_items", cnt(n), &[]));
                 }
             }
             Event::Selected { page: PAGE_CLOTHING, row: 2 } => {
                 self.set_clothing(g, ForcedClothing::Items(jason_preset_items()));
-                let _ = g.notify("Forcing Jason preset outfit");
+                let _ = g.notify(&TR.t("notify.forcing_jason"));
             }
             Event::Selected { page: PAGE_CLOTHING, row: 3 } => {
                 self.set_clothing(g, ForcedClothing::Items(female_preset_items()));
-                let _ = g.notify("Forcing female preset outfit");
+                let _ = g.notify(&TR.t("notify.forcing_female"));
             }
             Event::Selected { page: PAGE_CLOTHING, row: 4 } => {
                 // Nothing forced yet: start from what the player wears.
@@ -5325,7 +5322,7 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_CLOTHING, row: 5 } => {
                 self.set_clothing(g, ForcedClothing::None);
-                let _ = g.notify("Forced clothing cleared");
+                let _ = g.notify(&TR.t("notify.clothing_cleared"));
             }
             Event::Selected { page: PAGE_CLOTHING, row: CLOTHING_SAVE } => self.save(g),
             Event::Selected { page: PAGE_CLOTHING_ITEMS, row } => {
@@ -5347,7 +5344,7 @@ impl MenuHandler for ReplaceMenu {
                     if let Some(p) = menu.page_mut() {
                         *p = self.clothing_items_page();
                     }
-                    let _ = g.notify(&format!("Removed item {:08X}", it.hash));
+                    let _ = g.notify(&TR.f("notify.item_removed", &[("item", &format!("{:08X}", it.hash))]));
                 }
             }
 

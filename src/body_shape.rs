@@ -124,9 +124,9 @@ pub fn label(axis: Axis, step: u8) -> alloc::string::String {
     use alloc::format;
     let len = axis.pieces().len();
     if step == 0 {
-        alloc::string::String::from("Unchanged")
+        crate::TR.t("body.unchanged")
     } else {
-        format!("Style {step} of {len}")
+        crate::TR.f("body.style", &[("step", &format!("{step}")), ("count", &format!("{len}"))])
     }
 }
 

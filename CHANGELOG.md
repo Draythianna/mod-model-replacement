@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.17
+
+- **Menus and messages in 21 languages**: this mod now follows the language picked in the VIper launcher (or `language` under `[viper]`): English, Spanish, Brazilian Portuguese, French, German, Italian, Russian, Polish, Turkish, Ukrainian, Dutch, Czech, Swedish, Danish, Norwegian, Finnish, Romanian, Hungarian, Greek, Indonesian and Vietnamese. The menu font now draws Latin-Extended, Greek and Cyrillic text (VIper fc226270).
+
 ## v0.3.16
 
 - The launcher settings page now updates with the mod. Since the move to this repository the
