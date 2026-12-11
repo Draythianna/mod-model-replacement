@@ -43,6 +43,7 @@ use viper::schedule::Flow;
 use saved::SavedSwap;
 use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
 
+mod body_shape;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
@@ -54,7 +55,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.10";
+pub const MOD_VERSION: &str = "0.3.11";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
@@ -260,6 +261,60 @@ impl FacialTarget {
     }
 }
 
+/// Who gets the body shape (muscle and weight) from the "Body shape" page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyTarget {
+    Off,
+    Player,
+    /// The character picked with Pick nearby character.
+    Picked,
+    /// Every ped near the player.
+    NearbyPeds,
+}
+
+impl BodyTarget {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "player" | "me" => Self::Player,
+            "picked" | "pick" | "character" => Self::Picked,
+            "all" | "all_peds" | "everyone" | "nearby" | "*" => Self::NearbyPeds,
+            _ => Self::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Player => "Player",
+            Self::Picked => "Picked character",
+            Self::NearbyPeds => "Peds near me",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Player,
+            Self::Player => Self::Picked,
+            Self::Picked => Self::NearbyPeds,
+            Self::NearbyPeds => Self::Off,
+        }
+    }
+}
+
+/// How far from the player "Peds near me" shapes characters, in metres.
+const BODY_RADIUS: f32 = 40.0;
+/// Seconds between asking the game again for the models the rules change to.
+const MODEL_POLL: f32 = 0.5;
+/// Seconds between checks for the player's own ped (hidden while they play as another model),
+/// how long after a swap to look for it, and how close it stands.
+const PARK_POLL: f32 = 0.25;
+const PARK_SCAN: f32 = 3.0;
+const PARK_RADIUS: f32 = 4.0;
+/// Seconds between looks for a character that still needs its body shape.
+const BODY_POLL: f32 = 1.0;
+/// Characters remembered as already shaped (the oldest are forgotten first).
+const BODY_REMEMBER: usize = 256;
+
 impl VehicleTest {
     /// Puts back the mesh, shaders and textures, but only while the model is still resident:
     /// a streamed-out model's memory may already be reused, and its texture slots are gone.
@@ -422,6 +477,23 @@ struct FrontendState {
     facial_target: FacialTarget,
     facial_time: f32,
     last_facial_log_key: (u8, u8, usize),
+    body_target: BodyTarget,
+    body: body_shape::Shape,
+    /// The next tick takes every body-shape piece off the target instead.
+    body_reset: bool,
+    /// Characters already given a shape: `(who, shape, reset)`.
+    body_done: Vec<(ScriptHandle, body_shape::Shape, bool)>,
+    /// A body shape is being applied (the game dresses a character over several frames).
+    body_busy: Rc<core::cell::Cell<bool>>,
+    body_timer: f32,
+    /// The player's own ped, drawn invisible while the player plays as another model, and for how
+    /// much longer to look for it after a swap (seconds).
+    parked: Vec<ScriptHandle>,
+    park_scan: f32,
+    park_was: bool,
+    park_timer: f32,
+    /// Seconds until the replacement models of the rules are asked for again.
+    model_poll: f32,
     /// FNV-1a hash of the last `mods/viper_model_replacement.toml` seen on disk (for live Apply).
     last_toml_hash: u64,
     toml_poll_timer: f32,
@@ -489,6 +561,77 @@ impl FrontendState {
             }
             if self.no_ragdoll {
                 let _ = me.set_can_ragdoll(false);
+            }
+        }
+    }
+
+    /// While the player plays as another model, the game leaves their own ped standing beside
+    /// them as an ordinary character, where it can end up overlapping the new one. Draws it
+    /// invisible for the length of the swap, and normally again once the player is back.
+    fn tick_parked(&mut self, g: &Game<'_>, dt: f32) {
+        self.park_timer -= dt;
+        if self.park_timer > 0.0 {
+            return;
+        }
+        self.park_timer = PARK_POLL;
+        let changed = g.player_model_changed();
+        if changed && !self.park_was {
+            self.park_scan = PARK_SCAN;
+        }
+        self.park_was = changed;
+        if !changed {
+            if !self.parked.is_empty() {
+                for h in core::mem::take(&mut self.parked) {
+                    if let Ok(e) = g.entity_from_handle(h) {
+                        let _ = e.reset_alpha();
+                    }
+                }
+            }
+            return;
+        }
+        if self.park_scan <= 0.0 {
+            return;
+        }
+        self.park_scan -= PARK_POLL;
+        let Ok(me) = g.player() else { return };
+        let Ok(my_handle) = me.entity().handle() else { return };
+        for p in g.peds().iter() {
+            let e = p.entity();
+            let Ok(h) = e.handle() else { continue };
+            if h == my_handle || self.parked.contains(&h) {
+                continue;
+            }
+            // Only the two playable characters can be the player's own ped, standing right beside.
+            let is_lead = e.model().map(|m| m.hash() == JASON.hash() || m.hash() == LUCIA.hash());
+            if !matches!(is_lead, Ok(true)) {
+                continue;
+            }
+            if !matches!(e.distance_to(&me.entity()), Ok(d) if d <= PARK_RADIUS) {
+                continue;
+            }
+            if e.set_alpha(0).is_ok() {
+                self.parked.push(h);
+                viper::dlog!("model-replacement: hid the player's own ped while playing as another model");
+            }
+        }
+    }
+
+    /// Keeps asking the game for the models the rules change to, while the mod is on. A rule
+    /// loaded at startup asks for its model once; the change to it then waits for the model to be
+    /// in and never gets a second look, where Apply (which asks again) works at once. Asking
+    /// again also holds the request, and logs when the model is in.
+    fn tick_rule_models(&mut self, g: &Game<'_>, dt: f32) {
+        self.model_poll -= dt;
+        if self.model_poll > 0.0 {
+            return;
+        }
+        self.model_poll = MODEL_POLL;
+        if !self.replacer.is_enabled() {
+            return;
+        }
+        for rule in self.replacer.rules() {
+            if let Replacement::InGame { model, .. } = &rule.replacement {
+                let _ = g.request_model(*model);
             }
         }
     }
@@ -1373,6 +1516,72 @@ impl FrontendState {
         }
     }
 
+    fn body_summary(&self) -> String {
+        if self.body_target == BodyTarget::Off {
+            return String::from("Off");
+        }
+        let b = self.body;
+        if b.is_none() {
+            return format!("{} (unchanged)", self.body_target.label());
+        }
+        format!("{} (muscle {}, weight {})", self.body_target.label(), b.muscle, b.weight)
+    }
+
+    /// The characters the body shape is for right now.
+    fn body_candidates(&self, g: &Game<'_>) -> Vec<ScriptHandle> {
+        match self.body_target {
+            BodyTarget::Off => Vec::new(),
+            BodyTarget::Player => g.player().ok().and_then(|me| me.entity().handle().ok()).into_iter().collect(),
+            BodyTarget::Picked => match self.primary_target() {
+                Target::Entity(h) => vec![h],
+                _ => Vec::new(),
+            },
+            BodyTarget::NearbyPeds => {
+                let Ok(me) = g.player() else { return Vec::new() };
+                let mut list: Vec<(f32, ScriptHandle)> = g
+                    .peds()
+                    .iter()
+                    .filter(|p| p.is_alive())
+                    .filter_map(|p| {
+                        let d = p.entity().distance_to(&me.entity()).ok()?;
+                        (d <= BODY_RADIUS).then_some((d, p.entity().handle().ok()?))
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.0.total_cmp(&b.0));
+                list.into_iter().map(|(_, h)| h).collect()
+            }
+        }
+    }
+
+    /// Gives one character at a time the body shape (or takes it off, after "Reset body").
+    fn tick_body(&mut self, g: &Game<'_>, dt: f32) {
+        self.body_timer -= dt;
+        if self.body_timer > 0.0 || self.body_busy.get() || self.body_target == BodyTarget::Off {
+            return;
+        }
+        self.body_timer = BODY_POLL;
+        if self.body.is_none() && !self.body_reset {
+            return;
+        }
+        let (shape, reset) = (self.body, self.body_reset);
+        let todo = self
+            .body_candidates(g)
+            .into_iter()
+            .find(|h| !self.body_done.iter().any(|d| d.0 == *h && d.1 == shape && d.2 == reset));
+        let Some(who) = todo else {
+            // Everyone has it: a reset is finished.
+            self.body_reset = false;
+            return;
+        };
+        self.body_done.retain(|d| d.0 != who);
+        if self.body_done.len() >= BODY_REMEMBER {
+            self.body_done.remove(0);
+        }
+        self.body_done.push((who, shape, reset));
+        let Some(ped) = g.ped_from_handle(who) else { return };
+        apply_body_shape(g, &ped, shape, reset, self.body_busy.clone());
+    }
+
     fn facial_summary(&self) -> String {
         if self.facial_target == FacialTarget::Off || !self.facial.enabled {
             return String::from("Off");
@@ -1381,6 +1590,15 @@ impl FrontendState {
         let pct = (self.facial.pose.intensity * 100.0) as i32;
         format!("{} ({} · {}%)", self.facial_target.label(), preset, pct)
     }
+}
+
+/// The body shape set in the config: `body_target` ("off", "player", "picked" or "all"),
+/// `body_muscle` and `body_weight` (a step, 0 for unchanged).
+fn parse_body_from_mod(m: &mut Mod) -> (BodyTarget, body_shape::Shape) {
+    let target = m.setting("body_target").map(BodyTarget::parse).unwrap_or(BodyTarget::Off);
+    let step = |v: Option<&str>| v.and_then(|t| t.trim().parse::<u8>().ok()).unwrap_or(0);
+    let shape = body_shape::Shape { muscle: step(m.setting("body_muscle")), weight: step(m.setting("body_weight")) };
+    (target, shape.clamped())
 }
 
 fn parse_facial_from_mod(m: &mut Mod) -> (FacialTarget, FacialController) {
@@ -1451,6 +1669,7 @@ pub fn register(m: &mut Mod) {
     let config_rules = parse_config_rules(m, &glb_opts);
     let prefer_native_mesh = m.setting_bool("native_mesh").unwrap_or(true);
     let (facial_target, facial) = parse_facial_from_mod(m);
+    let (body_target, body) = parse_body_from_mod(m);
 
     let shared = Rc::new(RefCell::new(FrontendState {
         auto_enable,
@@ -1473,6 +1692,17 @@ pub fn register(m: &mut Mod) {
         facial_target,
         facial_time: 0.0,
         last_facial_log_key: (0, 0, 0),
+        body_target,
+        body,
+        body_reset: false,
+        body_done: Vec::new(),
+        body_busy: Rc::new(core::cell::Cell::new(false)),
+        body_timer: 0.0,
+        parked: Vec::new(),
+        park_scan: 0.0,
+        park_was: false,
+        park_timer: 0.0,
+        model_poll: 0.0,
         // 0: the first poll applies mods/viper_model_replacement.toml (inside the private bundle,
         // `m.setting` reads the shared viper.toml instead).
         last_toml_hash: 0,
@@ -1539,6 +1769,8 @@ pub fn register(m: &mut Mod) {
             }
             s.tick_vehicle(g);
             s.tick_player_keep(g);
+            s.tick_parked(g, dt);
+            s.tick_rule_models(g, dt);
             s.tick_entity_swap(g);
             s.npcs.tick(g);
             if s.native_dump {
@@ -1591,6 +1823,7 @@ pub fn register(m: &mut Mod) {
                 fallback_d3d12::clear();
             }
             s.tick_facial(g, dt);
+            s.tick_body(g, dt);
             s.tick_debug_camera(g);
             Ok(Flow::Continue)
         });
@@ -1910,6 +2143,7 @@ impl FrontendState {
             .from
             .as_deref()
             .and_then(deserialize_target)
+            .map(both_leads)
             .unwrap_or_else(|| self.primary_target());
         let to_raw = saved.to.as_deref().unwrap_or("mandy");
         if let Some(paths) = parse_glb_target(to_raw) {
@@ -2013,6 +2247,54 @@ impl FrontendState {
         }
         self.entity_dress = Some((new_h, g.now_ms() + ENTITY_DRESS_MS));
         viper::log!("model-replacement: picked character changed in place -> {}", model_label(to));
+    }
+}
+
+/// Gives one character the body `shape` (or, with `reset`, takes the body-shape pieces off): it
+/// keeps what it wears and swaps only the muscle and weight pieces. The game dresses the
+/// character over the next frames; `busy` is true until that is done.
+fn apply_body_shape(g: &Game<'_>, ped: &Ped<'_>, shape: body_shape::Shape, reset: bool, busy: Rc<core::cell::Cell<bool>>) {
+    let Ok(now) = Outfit::of(g, ped) else { return };
+    let current = now.items(g);
+    now.release(g);
+    // Which pieces this character accepts (they only fit some rigs): try each on an empty outfit.
+    let Ok(scratch) = Outfit::new(g) else { return };
+    let planned = body_shape::plan(&current, shape, reset, |hash| {
+        for variant in body_shape::VARIANTS {
+            let item = Item { hash, variant };
+            if scratch.add(g, item).is_ok() {
+                let _ = scratch.remove(g, hash);
+                return Some(item);
+            }
+        }
+        None
+    });
+    scratch.release(g);
+    let Some(items) = planned else {
+        viper::log!("model-replacement: body shape: nothing to change (or no piece fits this character)");
+        return;
+    };
+    let Ok(outfit) = Outfit::new(g) else { return };
+    let added = items.iter().filter(|&&i| outfit.add(g, i).is_ok()).count();
+    if added == 0 {
+        outfit.release(g);
+        return;
+    }
+    busy.set(true);
+    let flag = busy.clone();
+    let res = outfit.apply(g, ped, move |g, r| {
+        outfit.release(g);
+        flag.set(false);
+        match r {
+            Ok(()) => viper::log!("model-replacement: body shape applied ({added} pieces)"),
+            Err(e) => viper::log!("model-replacement: body shape failed: {e}"),
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        outfit.release(g);
+        busy.set(false);
+        viper::log!("model-replacement: body shape failed: {e}");
     }
 }
 
@@ -2206,6 +2488,15 @@ fn serialize_target(t: &Target) -> Option<String> {
         Target::AllPeds { exclude } => Some(format!("all:{}", list(exclude))),
         Target::AllVehicles { exclude } => Some(format!("vehicles:{}", list(exclude))),
         Target::Entity(_) => None,
+    }
+}
+
+/// A saved rule for Jason or for Lucia is loaded for both: the game starts a save as one or the
+/// other, and the rule should take hold whichever the player is.
+fn both_leads(t: Target) -> Target {
+    match t {
+        Target::Model(m) if m == JASON || m == LUCIA => Target::Models(vec![JASON, LUCIA]),
+        other => other,
     }
 }
 
@@ -3315,6 +3606,18 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     if get_bool("native_dump") == Some(true) {
         s.native_dump = true;
     }
+    if let Some(bt) = get("body_target") {
+        s.body_target = BodyTarget::parse(bt);
+    }
+    let body_step = |k: &str| get(k).and_then(|v| v.trim().parse::<u8>().ok());
+    if body_step("body_muscle").is_some() || body_step("body_weight").is_some() {
+        s.body = body_shape::Shape {
+            muscle: body_step("body_muscle").unwrap_or(s.body.muscle),
+            weight: body_step("body_weight").unwrap_or(s.body.weight),
+        }
+        .clamped();
+        s.body_done.clear();
+    }
     if let Some(ft) = get("facial_target") {
         s.facial_target = FacialTarget::parse(ft);
         s.facial.enabled = s.facial_target != FacialTarget::Off;
@@ -3480,6 +3783,7 @@ const PAGE_GLB_OPTS: u32 = 10;
 const PAGE_FACIAL: u32 = 11;
 const PAGE_AM_PRESETS: u32 = 12;
 const PAGE_NEARBY: u32 = 13;
+const PAGE_BODY: u32 = 14;
 
 /// How far "Pick nearby character" looks, in metres.
 const NEARBY_RADIUS: f32 = 30.0;
@@ -3491,13 +3795,14 @@ const MAIN_TO_GLB: usize = 3;
 const MAIN_CLOTHING: usize = 4;
 const MAIN_GLB_OPTS: usize = 5;
 const MAIN_FACIAL: usize = 6;
-const MAIN_APPLY: usize = 7;
-const MAIN_RESTORE: usize = 8;
-const MAIN_COPY_NEAREST: usize = 9;
-const MAIN_AM_PRESET: usize = 10;
-const MAIN_SAVE: usize = 11;
-const MAIN_REMEMBER: usize = 12;
-const MAIN_CLEAR_SAVED: usize = 13;
+const MAIN_BODY: usize = 7;
+const MAIN_APPLY: usize = 8;
+const MAIN_RESTORE: usize = 9;
+const MAIN_COPY_NEAREST: usize = 10;
+const MAIN_AM_PRESET: usize = 11;
+const MAIN_SAVE: usize = 12;
+const MAIN_REMEMBER: usize = 13;
+const MAIN_CLEAR_SAVED: usize = 14;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -3938,6 +4243,9 @@ impl ReplaceMenu {
             Row::submenu("Facial expressions")
                 .detail(s.facial_summary())
                 .description("Control native RAGE9 facial bones (presets, jaw, smile, brows, blink)."),
+            Row::submenu("Body shape")
+                .detail(s.body_summary())
+                .description("Muscle and weight for the player, a picked character or the peds near you (also replaced characters)."),
             Row::action("Apply now").description("Re-apply redirects and forced clothing."),
             Row::action("Restore all")
                 .description("Undo all redirects, restore alpha, and clear 3D meshes."),
@@ -4148,6 +4456,28 @@ impl ReplaceMenu {
         )
     }
 
+    fn body_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let b = s.body;
+        Page::new(
+            PAGE_BODY,
+            "Body shape",
+            vec![
+                Row::action("Target")
+                    .detail(s.body_target.label())
+                    .description("Cycle who gets the body shape (Off / Player / Picked character / Peds near me). Pick a character from the main menu first for \"Picked character\"."),
+                Row::action("Muscle")
+                    .detail(body_shape::label(body_shape::Axis::Muscle, b.muscle))
+                    .description("Cycle the muscle styles. The order is the game's, not yet sorted by strength. A style that doesn't fit a character's rig is skipped for the nearest one."),
+                Row::action("Weight")
+                    .detail(body_shape::label(body_shape::Axis::Weight, b.weight))
+                    .description("Cycle the weight styles (same rules as Muscle)."),
+                Row::action("Reset body")
+                    .description("Take the muscle and weight styles off the target (back to the character's own body)."),
+            ],
+        )
+    }
+
     fn facial_page(&self) -> Page {
         let s = self.shared.borrow();
         let p = s.facial.pose;
@@ -4307,6 +4637,9 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_FACIAL } => {
                 menu.push(self.facial_page());
+            }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_BODY } => {
+                menu.push(self.body_page());
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_APPLY } => {
                 {
@@ -4636,6 +4969,34 @@ impl MenuHandler for ReplaceMenu {
                 }
             }
 
+            // Body shape submenu
+            Event::Selected { page: PAGE_BODY, row } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    match row {
+                        0 => s.body_target = s.body_target.next(),
+                        1 => s.body = s.body.next(body_shape::Axis::Muscle),
+                        2 => s.body = s.body.next(body_shape::Axis::Weight),
+                        3 => {
+                            s.body = body_shape::Shape::NONE;
+                            s.body_reset = true;
+                            if s.body_target == BodyTarget::Off {
+                                s.body_target = BodyTarget::Player;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if row != 3 {
+                        s.body_reset = false;
+                    }
+                    // A change reaches everyone again (and gets another look right away).
+                    s.body_timer = 0.0;
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_page();
+                }
+            }
+
             // Facial expressions submenu
             Event::Selected { page: PAGE_FACIAL, row } => {
                 {
@@ -4813,6 +5174,15 @@ mod tests {
         assert_eq!(list.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["Beach", "Clothes"]);
         assert_eq!(list[0].model, 0x9546_0BFD_B390_7738);
         assert_eq!(list[1].items.len(), 1);
+    }
+
+    #[test]
+    fn saved_lead_rules_load_for_both_leads() {
+        assert_eq!(both_leads(Target::Model(JASON)), Target::Models(vec![JASON, LUCIA]));
+        assert_eq!(both_leads(Target::Model(LUCIA)), Target::Models(vec![JASON, LUCIA]));
+        assert_eq!(both_leads(Target::Model(MANDY)), Target::Model(MANDY));
+        let all = Target::AllPeds { exclude: vec![JASON] };
+        assert_eq!(both_leads(all.clone()), all);
     }
 
     #[test]

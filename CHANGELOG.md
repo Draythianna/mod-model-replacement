@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.3.11
+
+- **New: Body shape** (F8 menu, under Facial expressions): muscle and weight for the player, a
+  picked character, or every ped near you, including characters this mod replaced. The game has
+  no smooth body sliders we can drive yet, so each setting is a step through the game's own
+  body-shape pieces (11 muscle, 21 weight). A character whose rig can't wear the step you pick
+  gets the nearest step it can, and clothes are kept. **Reset body** takes the pieces off again.
+  In `mods/viper_model_replacement.toml`: `body_target` (`off`, `player`, `picked`, `all`),
+  `body_muscle` and `body_weight` (a step; 0 = unchanged).
+- **Fixed: a rule loaded at startup now swaps you without pressing Apply.** The replacement model
+  was asked for once and never looked at again; it is now asked for every half second while the
+  mod is on, so the swap happens as soon as the model is in.
+- **Fixed: your own character no longer stands next to (or inside) the one you play as.** When
+  the player becomes another model, the game leaves their original ped beside them. It is now
+  drawn invisible for as long as the swap lasts and drawn normally again when you go back.
+- **Changed: a saved rule for Jason or for Lucia loads for both**, because the game starts a save
+  as one or the other. Rules for any other target load as saved.
+- Known limits: the body steps are in the game's table order, not sorted by strength, and the
+  pieces' variant is a best guess (tell us which step looks like what and the order gets fixed).
+  A saved rule (Save settings) still replaces the `rules` in the config file at startup; turn
+  **Remember rules between sessions** off, or use **Clear saved rules**, to use the file's rules.
+
 ## v0.3.10
 
 - **Controller menus work alongside every other mod**: **L3 + R3** opens the newest mod's "VIper Mods" picker even when older mods are installed, and while any mod menu is open the game gets no controller or menu-key input at all (B no longer punches, D-pad up no longer opens the phone) until you let go of the buttons. Native DualSense under every runtime, LARP included (VIper 707533a1).
