@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.13
+
+- **Fixed: a replaced character keeps doing exactly what the original was doing.** The mod now
+  reads the original's tasks (what a script told it to do, and its own default behaviour) and
+  gives the new character a copy of the same ones: a club dancer's replacement dances the same
+  dance, in step, on the same spot; someone at an activity spot (dancing, smoking, sitting,
+  leaning) plays the same animation there; a passer-by keeps walking. This works for every model,
+  including Jason, Lucia and Appearance Menu presets based on them. Before, a dancer was missed
+  (the club's dancers are placed by the club's script, not at an activity spot), and the
+  replacement stood still or walked away.
+- **Fixed: Restore all now undoes every character changed in place.** The new character is
+  removed and the original comes back where it was, visible and doing what it did. Before, an
+  original the game wouldn't remove (a club's dancer) stayed hidden and the replacement stayed.
+- **Fixed: no duplicates after you leave and come back.** An original the game keeps stays
+  hidden while it is replaced; if its script moves it or gives it another dance, the new
+  character follows. When the game removes the original (you went away), the new character goes
+  too, and one whose original was already gone is removed once you are 200 m away. Hidden
+  originals are no longer listed in Pick nearby character.
+
 ## v0.3.12
 
 - **Fixed: picking a replace target or a replacement no longer swaps anyone by itself.** In the

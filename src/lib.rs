@@ -41,8 +41,9 @@ use viper::replace::{
 use viper::scene3d::{self, AnimRig};
 use viper::schedule::Flow;
 use saved::SavedSwap;
-use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, TaskKind, Vec3};
+use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
 
+mod activity;
 mod body_shape;
 mod draw_spy;
 #[allow(dead_code)]
@@ -525,12 +526,36 @@ struct FrontendState {
     swap_failed: Option<(ScriptHandle, Model)>,
     /// Frames until the next in-place check.
     swap_timer: u32,
-    /// A character changed in place that was sent back to its activity spot, and when (game ms)
-    /// to check it found one (it wanders off otherwise, as before).
-    activity_check: Option<(ScriptHandle, u64)>,
-    /// Originals of characters changed in place that the game wouldn't remove yet (hidden, their
-    /// activity spot let go), tried again until this game time.
-    leftovers: Vec<(ScriptHandle, u64)>,
+    /// Every character changed in place (the original, its replacement), until Restore all.
+    swaps: Vec<InPlaceSwap>,
+    /// Game time (ms) of the next look at [`Self::swaps`].
+    swaps_next: u64,
+}
+
+/// One character changed in place ([`FrontendState::tick_entity_swap`]).
+struct InPlaceSwap {
+    /// The character that was there.
+    original: ScriptHandle,
+    /// The game wouldn't remove the original: it is still in the world, hidden, and shown again
+    /// by Restore all.
+    kept: bool,
+    /// A kept original a script holds (a club's dancer): left as it is, hidden, and the new
+    /// character copies whatever the script gives it next and goes where it goes.
+    mirror: bool,
+    /// A kept original that isn't script-held: tried to remove until this game time.
+    remove_until: u64,
+    /// The character standing in.
+    replacement: ScriptHandle,
+    /// What the original was doing (task chains of slots 3-5).
+    was: activity::Activity,
+    /// The `(slot, task type)`s the new character was given.
+    given: Vec<(usize, u32)>,
+    /// The original's root tasks when last copied (a mirror copies again when they change).
+    roots: [usize; 6],
+    /// When to check the copy took (game ms).
+    check_at: Option<u64>,
+    /// The original stood still (speed under [`STILL_SPEED`]).
+    still: bool,
 }
 
 impl FrontendState {
@@ -1728,8 +1753,8 @@ pub fn register(m: &mut Mod) {
         entity_dressed: None,
         swap_failed: None,
         swap_timer: 0,
-        activity_check: None,
-        leftovers: Vec::new(),
+        swaps: Vec::new(),
+        swaps_next: 0,
     }));
 
     let st = shared.clone();
@@ -1780,8 +1805,7 @@ pub fn register(m: &mut Mod) {
             s.tick_parked(g, dt);
             s.tick_rule_models(g, dt);
             s.tick_entity_swap(g);
-            s.tick_activity_check(g);
-            s.tick_leftovers(g);
+            s.tick_swaps(g);
             s.npcs.tick(g);
             if s.native_dump {
                 s.native_dump = false;
@@ -1844,6 +1868,7 @@ pub fn register(m: &mut Mod) {
     m.on_unload(move |g| {
         draw_spy::uninstall();
         let mut s = st.borrow_mut();
+        s.restore_entity_swaps(g);
         s.npcs.restore(g);
         ped_tex::uninstall();
         drawable_guard::uninstall();
@@ -1890,6 +1915,7 @@ pub fn register(m: &mut Mod) {
     m.unbound_action("restore_all", move |g| {
         let mut s = st.borrow_mut();
         s.restore_native_swap(g);
+        s.restore_entity_swaps(g);
         fallback_d3d12::clear();
         s.replacer.set_enabled(g, false);
         g.notify("Model Replacement restored")
@@ -2237,9 +2263,13 @@ impl FrontendState {
             return fail(self, "they're in a vehicle; pick them again once they're on foot");
         }
         let (Ok(pos), Ok(heading)) = (old.position(), old.heading()) else { return };
-        // Someone placed at an activity spot (dancing, smoking, sitting, working) or standing
-        // still: the new character takes the same spot up again instead of walking off.
-        let at_spot = ped_population(&old) == Some(POP_SCENARIO);
+        // The task tree is changed between the world update's jobs only.
+        if viper_rt::engine::gun::world_busy() {
+            return;
+        }
+        // What the original is doing (a script's dance clip, an activity spot, a wait, a walk):
+        // the new character gets a copy of the same tasks.
+        let was = activity::Activity::of(&old);
         let still = old.entity().speed().is_ok_and(|v| v < STILL_SPEED);
         let new = match g.spawn_ped(to, pos, heading) {
             Ok(p) => p,
@@ -2250,63 +2280,234 @@ impl FrontendState {
             let _ = new.entity().delete();
             return fail(self, "the new character has no handle");
         };
+        let roots = activity::roots(&old);
+        // Copied before the original goes: its tasks go with it.
+        let copied = activity::copy(&old, &new);
+        // Changing a character this mod put there already (another model picked): the record
+        // keeps the first original.
+        let prior = self.swaps.iter().position(|w| w.replacement == h);
         let old_h = old.entity().handle().ok();
+        let mut kept = false;
+        let mut mirror = false;
         if let Err(e) = old.entity().delete() {
-            // The game keeps a character it still needs (a mission's, or one at its activity spot
-            // next to you): hide it and send it walking, so it lets go of the spot for the new
-            // character, and remove it once the game lets us.
-            viper::log!("model-replacement: original character hidden until it can be removed ({e})");
+            // The game keeps a character it still needs (a script's, e.g. a club's dancer, or
+            // one at an activity spot next to you): hide it. A script-held one is left to its
+            // script (the new character follows it); any other walks off so it lets go of its
+            // spot, and is removed once the game lets us.
+            kept = true;
+            mirror = was.has_script_task();
+            viper::log!(
+                "model-replacement: original character hidden until it can be removed ({e}){}",
+                if mirror { "; a script holds it: left in place, the new character copies it" } else { "" }
+            );
             let _ = old.set_alpha(0);
-            let _ = old.wander();
-            if let Some(oh) = old_h {
-                self.leftovers.push((oh, g.now_ms() + LEFTOVER_MS));
+            if !mirror {
+                let _ = old.wander();
             }
         }
-        let resumed = (at_spot || still) && use_nearest_activity(g, &new, pos);
-        if resumed {
-            self.activity_check = Some((new_h, g.now_ms() + ACTIVITY_CHECK_MS));
-        } else {
-            let _ = new.wander();
+        let done = match &copied {
+            Ok(given) => format!("copied {given:?}"),
+            Err(e) => {
+                // No copy (an unknown game build, a full task pool): the old way. Never walk a
+                // character off what it was doing.
+                let resumed = (was.is_activity() || still) && use_nearest_activity(g, &new, pos);
+                if !resumed {
+                    if was.is_activity() || still {
+                        let _ = new.stand_still(None);
+                    } else {
+                        let _ = new.wander();
+                    }
+                }
+                format!("not copied ({e}), back to the spot {resumed}")
+            }
+        };
+        let check_at = Some(g.now_ms() + ACTIVITY_CHECK_MS);
+        let given = copied.clone().unwrap_or_default();
+        match prior {
+            Some(i) => {
+                let w = &mut self.swaps[i];
+                w.replacement = new_h;
+                w.check_at = check_at;
+                w.given = given;
+                if !w.kept {
+                    w.was = was.clone();
+                    w.still = still;
+                }
+            }
+            None => {
+                if let Some(oh) = old_h {
+                    self.swaps.push(InPlaceSwap {
+                        original: oh,
+                        kept,
+                        mirror,
+                        remove_until: g.now_ms() + LEFTOVER_MS,
+                        replacement: new_h,
+                        was: was.clone(),
+                        given,
+                        roots,
+                        check_at,
+                        still,
+                    });
+                }
+            }
         }
         if let Some(rule) = self.replacer.rules_mut().first_mut() {
             rule.target = Target::Entity(new_h);
         }
         self.entity_dress = Some((new_h, g.now_ms() + ENTITY_DRESS_MS));
         viper::log!(
-            "model-replacement: picked character changed in place -> {} (activity spot {at_spot}, still {still}, back to the spot {resumed})",
-            model_label(to)
+            "model-replacement: picked character changed in place -> {} (doing {}, still {still}, activity {}, kept {kept}): {done}",
+            model_label(to),
+            was.describe(),
+            was.is_activity()
         );
     }
 
-    /// Removes the hidden originals once the game lets go of them.
-    fn tick_leftovers(&mut self, g: &Game<'_>) {
-        if self.leftovers.is_empty() {
+    /// Keeps every change in place as it should be: a kept original hidden (and a script-held
+    /// one copied: its next task and place), the copy checked, and a replacement whose original
+    /// the game removed (you left) removed with it.
+    fn tick_swaps(&mut self, g: &Game<'_>) {
+        if self.swaps.is_empty() {
             return;
         }
         let now = g.now_ms();
-        self.leftovers.retain(|&(h, until)| {
-            let Some(p) = g.ped_from_handle(h) else { return false };
-            if p.entity().delete().is_ok() {
-                viper::log!("model-replacement: hidden original character removed");
+        if now < self.swaps_next {
+            return;
+        }
+        self.swaps_next = now + SWAPS_TICK_MS;
+        if viper_rt::engine::gun::world_busy() {
+            return;
+        }
+        let me = g.player().ok().and_then(|p| p.position().ok());
+        self.swaps.retain_mut(|w| {
+            let Some(repl) = g.ped_from_handle(w.replacement) else {
+                // The new character is gone (killed and cleaned up): show the original again.
+                if w.kept {
+                    if let Some(o) = g.ped_from_handle(w.original) {
+                        let _ = o.reset_alpha();
+                    }
+                }
+                viper::log!("model-replacement: changed character gone; record dropped");
                 return false;
+            };
+            if w.kept {
+                match g.ped_from_handle(w.original) {
+                    None => {
+                        // The game removed the original (you went away, its script ended): the
+                        // one standing in for it goes too, so no one is left over.
+                        viper::log!("model-replacement: the game removed the original; its replacement removed too");
+                        let _ = repl.entity().delete();
+                        return false;
+                    }
+                    Some(o) => {
+                        if o.entity().alpha().ok() != Some(0) {
+                            let _ = o.set_alpha(0);
+                        }
+                        if w.mirror {
+                            let r = activity::roots(&o);
+                            if r[3..] != w.roots[3..] {
+                                // Its script gave it something else (another dance, another
+                                // spot): the same for the new character, at its place.
+                                if let (Ok(op), Ok(rp)) = (o.position(), repl.position()) {
+                                    if op.distance(rp) > MIRROR_MOVE_M {
+                                        let _ = repl.entity().set_position(op);
+                                        if let Ok(hd) = o.heading() {
+                                            let _ = repl.entity().set_heading(hd);
+                                        }
+                                    }
+                                }
+                                match activity::copy(&o, &repl) {
+                                    Ok(given) => {
+                                        w.roots = r;
+                                        w.was = activity::Activity::of(&o);
+                                        w.given = given.clone();
+                                        viper::log!("model-replacement: the original's script changed its task: copied again {given:?}");
+                                    }
+                                    Err("busy") => {}
+                                    Err(e) => {
+                                        w.roots = r;
+                                        viper::log!("model-replacement: the original's script changed its task: not copied ({e})");
+                                    }
+                                }
+                            }
+                        } else if now < w.remove_until && o.entity().delete().is_ok() {
+                            viper::log!("model-replacement: hidden original character removed");
+                            w.kept = false;
+                        }
+                    }
+                }
+            } else if let (Some(at), Ok(rp)) = (me, repl.position()) {
+                // The original is gone for good: once you are far away, where the game would have
+                // removed it, its stand-in goes too (no one left over when you come back).
+                if at.distance(rp) > STANDIN_FAR_M {
+                    viper::log!("model-replacement: you left; the changed character removed");
+                    let _ = repl.entity().delete();
+                    return false;
+                }
             }
-            now < until
+            if let Some(at) = w.check_at {
+                if now >= at {
+                    w.check_at = None;
+                    let has = activity::Activity::of(&repl);
+                    let ok = !w.given.is_empty() && w.given.iter().all(|gv| has.root_types().contains(gv));
+                    viper::log!(
+                        "model-replacement: changed character doing {} (original: {}, given {:?}), same: {ok}, clip shared: {}",
+                        has.describe(),
+                        w.was.describe(),
+                        w.given,
+                        w.kept && w.mirror && g.ped_from_handle(w.original).is_some_and(|o| {
+                            let c = activity::clip_ref(&o);
+                            c != 0 && c == activity::clip_ref(&repl)
+                        })
+                    );
+                    if !ok && (w.was.is_activity() || w.still) && !has.is_activity() {
+                        // Never walk off: stay where the original was.
+                        let _ = repl.stand_still(None);
+                    }
+                }
+            }
+            true
         });
     }
 
-    /// A character sent back to its activity spot that found none there wanders off instead.
-    fn tick_activity_check(&mut self, g: &Game<'_>) {
-        let Some((h, at)) = self.activity_check else { return };
-        if g.now_ms() < at {
-            return;
+    /// Restore all: every character changed in place is put back. The new character is removed;
+    /// an original the game kept is shown again, back where the new one stood and doing what it
+    /// does (one removed for good is left to the game, which fills the place again).
+    fn restore_entity_swaps(&mut self, g: &Game<'_>) -> usize {
+        let mut n = 0;
+        for w in self.swaps.drain(..) {
+            let repl = g.ped_from_handle(w.replacement);
+            if w.kept {
+                if let Some(o) = g.ped_from_handle(w.original) {
+                    let _ = o.reset_alpha();
+                    if let (false, Some(r)) = (w.mirror, repl.as_ref()) {
+                        if let (Ok(rp), Ok(rh)) = (r.position(), r.heading()) {
+                            let _ = o.entity().set_position(rp);
+                            let _ = o.entity().set_heading(rh);
+                        }
+                        // Off the walk-off it was given, back to what it was doing.
+                        activity::clear_script_task(&o);
+                        let _ = activity::copy(r, &o);
+                    }
+                }
+            }
+            if let Some(r) = repl {
+                let _ = r.entity().delete();
+            }
+            n += 1;
         }
-        self.activity_check = None;
-        let Some(p) = g.ped_from_handle(h) else { return };
-        let status = p.task_of(TaskKind(USE_NEAREST_SCENARIO_TASK)).map(|t| t.status(g));
-        viper::log!("model-replacement: changed character's activity task: {status:?}");
-        if !matches!(status, Ok(s) if s.is_active()) {
-            let _ = p.wander();
+        self.entity_dress = None;
+        self.entity_dressed = None;
+        self.swap_failed = None;
+        if n > 0 {
+            viper::log!("model-replacement: restore: {n} character(s) changed in place put back");
         }
+        n
+    }
+
+    /// A kept original this mod hid (not listed as a character to pick).
+    fn is_hidden_original(&self, h: ScriptHandle) -> bool {
+        self.swaps.iter().any(|w| w.kept && w.original == h)
     }
 }
 
@@ -2316,13 +2517,18 @@ const LEFTOVER_MS: u64 = 120_000;
 const STILL_SPEED: f32 = 0.3;
 /// How far (m) from where the character stood its activity spot may be.
 const ACTIVITY_RADIUS: f32 = 2.0;
-/// How long after the change to check that the character took up an activity.
-const ACTIVITY_CHECK_MS: u64 = 4_000;
+/// How long after the change to check that the character took up the copied tasks.
+const ACTIVITY_CHECK_MS: u64 = 3_000;
+/// How often the changes in place are looked after (ms).
+const SWAPS_TICK_MS: u64 = 250;
+/// How far (m) from you a changed character whose original is gone is removed.
+const STANDIN_FAR_M: f32 = 200.0;
+/// How far (m) a script-held original may move before the new character is put at its place.
+const MIRROR_MOVE_M: f32 = 1.5;
 /// The game's "use the nearest scenario point to a coordinate" command (walks there, no warp):
 /// `(Handle ped, Vec3 at, f32 radius, i32 ms (0: stay), bool, bool, bool)`. Its handler builds
 /// task type 115 (use a point near a coordinate) and gives it as script task 191.
 const USE_NEAREST_SCENARIO: u64 = 0x818F_D74C_6025_E4C2;
-const USE_NEAREST_SCENARIO_TASK: u32 = 191;
 
 /// Sends `ped` to the activity spot (scenario point) nearest `at`, as the game's own scripts do.
 /// False if the game has no such command.
@@ -3113,6 +3319,61 @@ fn read_config_toml() -> Option<Vec<u8>> {
     })
 }
 
+/// Test-only commands (`selftest = "..."` in the config file; built with `--features selftest`):
+/// `swap <ped addr hex> <model token>` changes that character in place, `restore` is Restore all,
+/// `dump <ped addr hex>` logs what it is doing.
+#[cfg(feature = "selftest")]
+fn selftest(s: &mut FrontendState, g: &Game<'_>, cmd: &str) {
+    let mut it = cmd.split_whitespace();
+    let verb = it.next().unwrap_or("");
+    let ped_at = |a: &str| -> Option<Ped<'_>> {
+        let addr = usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?;
+        g.peds().into_iter().find(|p| p.entity().address() == addr)
+    };
+    match verb {
+        "swap" => {
+            let (Some(p), Some(m)) = (it.next().and_then(ped_at), it.next().and_then(parse_model_token)) else {
+                viper::log!("selftest: swap <addr> <model>: bad arguments");
+                return;
+            };
+            let Ok(h) = p.entity().handle() else { return };
+            s.replacer.set_rules(g, vec![Rule::in_game(Target::Entity(h), m, ForcedClothing::ModelDefault(m))]);
+            s.replacer.set_enabled(g, true);
+            s.swap_failed = None;
+            viper::log!("selftest: swap {:#x} -> {}", p.entity().address(), model_label(m));
+        }
+        "copysub" => {
+            // copysub <from addr> <to addr> <type>: the default slot's task from that type down.
+            let (Some(a), Some(b), Some(t)) = (it.next().and_then(ped_at), it.next().and_then(ped_at), it.next().and_then(|t| t.parse().ok())) else {
+                return;
+            };
+            viper::log!("selftest: copysub -> {:?}", activity::copy_as(&a, &b, Some(t)));
+        }
+        "restore" => {
+            s.restore_native_swap(g);
+            let n = s.restore_entity_swaps(g);
+            fallback_d3d12::clear();
+            s.replacer.set_enabled(g, false);
+            viper::log!("selftest: restore ({n})");
+        }
+        "dump" => {
+            if let Some(p) = it.next().and_then(ped_at) {
+                let a = activity::Activity::of(&p);
+                viper::log!(
+                    "selftest: {:#x} doing {} (active slot {}), clip {:#x}, alpha {:?}, pos {:?}",
+                    p.entity().address(),
+                    a.describe(),
+                    a.active,
+                    activity::clip_ref(&p),
+                    p.entity().alpha().ok(),
+                    p.position().ok()
+                );
+            }
+        }
+        _ => viper::log!("selftest: unknown command {cmd}"),
+    }
+}
+
 /// `<game>\mods\`.
 fn mods_folder() -> Option<String> {
     let mut base = viper::files::game_folder();
@@ -3781,6 +4042,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     } else {
         "Model Swapper: disabled"
     });
+    #[cfg(feature = "selftest")]
+    if let Some(c) = get("selftest") {
+        selftest(s, g, c);
+    }
 }
 
 fn is_skeleton_rig(s: &str) -> bool {
@@ -4263,7 +4528,7 @@ impl ReplaceMenu {
             let (Some(model), Ok(handle), Ok(pos)) = (models[i], p.entity().handle(), p.position()) else {
                 continue;
             };
-            if Some(handle) == my_handle {
+            if Some(handle) == my_handle || self.shared.borrow().is_hidden_original(handle) {
                 continue;
             }
             let name = ped_model_label(model);
@@ -4280,7 +4545,7 @@ impl ReplaceMenu {
             if p.health().is_ok_and(|hp| hp <= 0) {
                 tags.push(String::from("dead"));
             }
-            if ped_population(p) == Some(POP_SCENARIO) {
+            if ped_population(p) == Some(POP_SCENARIO) || activity::Activity::of(p).is_activity() {
                 tags.push(String::from("activity spot"));
             }
             if p.entity().is_ambient().ok() == Some(false) {
@@ -4441,7 +4706,7 @@ impl ReplaceMenu {
                 Row::action("Apply now").description("Re-apply redirects and forced clothing.")
             },
             Row::action("Restore all")
-                .description("Undo all redirects, restore alpha, and clear 3D meshes."),
+                .description("Undo all redirects, restore alpha, and clear 3D meshes. Characters changed in place: the new one is removed and the original comes back."),
             Row::action("Copy nearest NPC (model + clothes)")
                 .description("Stand next to any NPC to become them (model and exact outfit); saved for startup."),
             Row::submenu("Use Appearance Menu preset")
@@ -4838,6 +5103,7 @@ impl MenuHandler for ReplaceMenu {
             Event::Selected { page: PAGE_MAIN, row: MAIN_RESTORE } => {
                 let mut s = self.shared.borrow_mut();
                 s.restore_native_swap(g);
+                s.restore_entity_swaps(g);
                 fallback_d3d12::clear();
                 s.replacer.set_enabled(g, false);
                 drop(s);
