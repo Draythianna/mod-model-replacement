@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.14
+
+- **New controller chord: View + D-pad down** (hold it, 600 ms) opens the mod menus, instead of L3 + R3, which also is the game's focus mode. Change it with `pad_menu_chord` under `[viper]` in this mod's settings (for example `"L3+R3"` for the old one), and `pad_menu_hold_ms` for the hold time. Every mod uses the same chord. Arrow keys and controller buttons count once in menus. New: `game_language` under `[viper]` runs the game in any of its 13 languages, Japanese included (VIper 3b3fe10f).
+
 ## v0.3.13
 
 - **Fixed: a replaced character keeps doing exactly what the original was doing.** The mod now

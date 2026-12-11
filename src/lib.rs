@@ -56,7 +56,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.11";
+pub const MOD_VERSION: &str = "0.3.14";
 
 // Linked on its own, this crate is a mod; inside the private bundle the bundle registers it.
 #[cfg(all(not(feature = "model_replacement"), not(test)))]
