@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.12
+
+- **Fixed: picking a replace target or a replacement no longer swaps anyone by itself.** In the
+  F8 menu, choosing who to replace (Replace target, Pick nearby character, Browse...) or what to
+  replace them with (With in-game model, Appearance Menu preset, .glb mesh) only picks it: the
+  main page shows it as "(not applied)" and the next row reads **Apply (pending)**. Select
+  **Apply** and the swap happens once. A side you didn't pick keeps the current rule's; with no
+  rule yet, Apply asks you to pick both.
+- **Changed: a replaced character no longer walks away from what they were doing.** A character
+  changed in place who stood at an activity spot (dancing, sitting, working, chatting) or stood
+  still is sent back to that spot with the game's own "use the nearest activity spot" task
+  instead of wandering off, and the original (hidden when the game won't remove it at once)
+  walks off so the spot is free. Characters who were walking keep walking.
+- Known limit: the game lets only some characters use a given spot. When the new look is one it
+  allows there, the character takes the activity up again; for Jason and Lucia (and presets based
+  on them) most spots refuse, so they stay where the original stood instead of dancing.
+
 ## v0.3.11
 
 - **New: Body shape** (F8 menu, under Facial expressions): muscle and weight for the player, a

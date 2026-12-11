@@ -41,7 +41,7 @@ use viper::replace::{
 use viper::scene3d::{self, AnimRig};
 use viper::schedule::Flow;
 use saved::SavedSwap;
-use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
+use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, TaskKind, Vec3};
 
 mod body_shape;
 mod draw_spy;
@@ -525,6 +525,12 @@ struct FrontendState {
     swap_failed: Option<(ScriptHandle, Model)>,
     /// Frames until the next in-place check.
     swap_timer: u32,
+    /// A character changed in place that was sent back to its activity spot, and when (game ms)
+    /// to check it found one (it wanders off otherwise, as before).
+    activity_check: Option<(ScriptHandle, u64)>,
+    /// Originals of characters changed in place that the game wouldn't remove yet (hidden, their
+    /// activity spot let go), tried again until this game time.
+    leftovers: Vec<(ScriptHandle, u64)>,
 }
 
 impl FrontendState {
@@ -1722,6 +1728,8 @@ pub fn register(m: &mut Mod) {
         entity_dressed: None,
         swap_failed: None,
         swap_timer: 0,
+        activity_check: None,
+        leftovers: Vec::new(),
     }));
 
     let st = shared.clone();
@@ -1772,6 +1780,8 @@ pub fn register(m: &mut Mod) {
             s.tick_parked(g, dt);
             s.tick_rule_models(g, dt);
             s.tick_entity_swap(g);
+            s.tick_activity_check(g);
+            s.tick_leftovers(g);
             s.npcs.tick(g);
             if s.native_dump {
                 s.native_dump = false;
@@ -2227,6 +2237,10 @@ impl FrontendState {
             return fail(self, "they're in a vehicle; pick them again once they're on foot");
         }
         let (Ok(pos), Ok(heading)) = (old.position(), old.heading()) else { return };
+        // Someone placed at an activity spot (dancing, smoking, sitting, working) or standing
+        // still: the new character takes the same spot up again instead of walking off.
+        let at_spot = ped_population(&old) == Some(POP_SCENARIO);
+        let still = old.entity().speed().is_ok_and(|v| v < STILL_SPEED);
         let new = match g.spawn_ped(to, pos, heading) {
             Ok(p) => p,
             Err(Error::ModelStreaming) => return,
@@ -2236,18 +2250,89 @@ impl FrontendState {
             let _ = new.entity().delete();
             return fail(self, "the new character has no handle");
         };
+        let old_h = old.entity().handle().ok();
         if let Err(e) = old.entity().delete() {
-            // A mission's character stays: hide it instead.
-            viper::log!("model-replacement: original character kept hidden ({e})");
+            // The game keeps a character it still needs (a mission's, or one at its activity spot
+            // next to you): hide it and send it walking, so it lets go of the spot for the new
+            // character, and remove it once the game lets us.
+            viper::log!("model-replacement: original character hidden until it can be removed ({e})");
             let _ = old.set_alpha(0);
+            let _ = old.wander();
+            if let Some(oh) = old_h {
+                self.leftovers.push((oh, g.now_ms() + LEFTOVER_MS));
+            }
         }
-        let _ = new.wander();
+        let resumed = (at_spot || still) && use_nearest_activity(g, &new, pos);
+        if resumed {
+            self.activity_check = Some((new_h, g.now_ms() + ACTIVITY_CHECK_MS));
+        } else {
+            let _ = new.wander();
+        }
         if let Some(rule) = self.replacer.rules_mut().first_mut() {
             rule.target = Target::Entity(new_h);
         }
         self.entity_dress = Some((new_h, g.now_ms() + ENTITY_DRESS_MS));
-        viper::log!("model-replacement: picked character changed in place -> {}", model_label(to));
+        viper::log!(
+            "model-replacement: picked character changed in place -> {} (activity spot {at_spot}, still {still}, back to the spot {resumed})",
+            model_label(to)
+        );
     }
+
+    /// Removes the hidden originals once the game lets go of them.
+    fn tick_leftovers(&mut self, g: &Game<'_>) {
+        if self.leftovers.is_empty() {
+            return;
+        }
+        let now = g.now_ms();
+        self.leftovers.retain(|&(h, until)| {
+            let Some(p) = g.ped_from_handle(h) else { return false };
+            if p.entity().delete().is_ok() {
+                viper::log!("model-replacement: hidden original character removed");
+                return false;
+            }
+            now < until
+        });
+    }
+
+    /// A character sent back to its activity spot that found none there wanders off instead.
+    fn tick_activity_check(&mut self, g: &Game<'_>) {
+        let Some((h, at)) = self.activity_check else { return };
+        if g.now_ms() < at {
+            return;
+        }
+        self.activity_check = None;
+        let Some(p) = g.ped_from_handle(h) else { return };
+        let status = p.task_of(TaskKind(USE_NEAREST_SCENARIO_TASK)).map(|t| t.status(g));
+        viper::log!("model-replacement: changed character's activity task: {status:?}");
+        if !matches!(status, Ok(s) if s.is_active()) {
+            let _ = p.wander();
+        }
+    }
+}
+
+/// How long to keep trying to remove a hidden original (ms).
+const LEFTOVER_MS: u64 = 120_000;
+/// Speed (m/s) under which a character counts as standing still.
+const STILL_SPEED: f32 = 0.3;
+/// How far (m) from where the character stood its activity spot may be.
+const ACTIVITY_RADIUS: f32 = 2.0;
+/// How long after the change to check that the character took up an activity.
+const ACTIVITY_CHECK_MS: u64 = 4_000;
+/// The game's "use the nearest scenario point to a coordinate" command (walks there, no warp):
+/// `(Handle ped, Vec3 at, f32 radius, i32 ms (0: stay), bool, bool, bool)`. Its handler builds
+/// task type 115 (use a point near a coordinate) and gives it as script task 191.
+const USE_NEAREST_SCENARIO: u64 = 0x818F_D74C_6025_E4C2;
+const USE_NEAREST_SCENARIO_TASK: u32 = 191;
+
+/// Sends `ped` to the activity spot (scenario point) nearest `at`, as the game's own scripts do.
+/// False if the game has no such command.
+fn use_nearest_activity(g: &Game<'_>, ped: &Ped<'_>, at: Vec3) -> bool {
+    let Ok(h) = ped.entity().handle() else { return false };
+    let mut a = viper_rt::command::Args::new();
+    a.handle(h).vec3(at).f32(ACTIVITY_RADIUS).i32(0).bool(false).bool(false).bool(false);
+    // SAFETY: the argument layout its handler reads (slots 0-8, see USE_NEAREST_SCENARIO); it
+    // only gives the ped a task.
+    unsafe { g.call_by_hash(USE_NEAREST_SCENARIO, &a, 0) }.is_some()
 }
 
 /// Gives one character the body `shape` (or, with `reset`, takes the body-shape pieces off): it
@@ -2679,10 +2764,10 @@ fn parse_am_preset_list(text: &str) -> Vec<AmPreset> {
 /// character (kept for a clothes-only preset) wearing its pieces. Turns replacement on; it is NOT
 /// saved (0.3.3 to 0.3.6 saved it, which put the preset on everyone at each start): Save settings
 /// keeps it. Returns the model and whether the target is one picked character.
-fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset) -> Result<(Model, bool)> {
+fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset, target: Target) -> Result<(Model, bool)> {
     let mut s = st.borrow_mut();
     s.swap_failed = None;
-    let target = match s.primary_target() {
+    let target = match target {
         // A character can't replace vehicles: fall back to the default ped target.
         t if t.targets_vehicles() && !t.targets_peds() => Target::AllPeds { exclude: vec![JASON] },
         t => t,
@@ -3825,6 +3910,28 @@ struct ReplaceMenu {
     highlight: Option<Highlight>,
     /// Frames since the highlight moved (drives the see-through pulse).
     pulse: u32,
+    /// The replace target picked in the menu and not applied yet (Apply applies it).
+    staged_target: Option<(Target, String)>,
+    /// The replacement picked in the menu and not applied yet.
+    staged_to: Option<StagedTo>,
+}
+
+/// A replacement picked in the menu, applied only by Apply (picking one side never swaps anyone).
+#[derive(Clone)]
+enum StagedTo {
+    InGame(Model),
+    Preset(AmPreset),
+    Glb(String),
+}
+
+impl StagedTo {
+    fn label(&self) -> String {
+        match self {
+            StagedTo::InGame(m) => format!("In-Game: {}", model_label(*m)),
+            StagedTo::Preset(p) => format!("Preset: {}", p.path),
+            StagedTo::Glb(f) => format!("GLB: {f}"),
+        }
+    }
 }
 
 /// A character found around the player by "Pick nearby character".
@@ -4060,7 +4167,80 @@ impl ReplaceMenu {
             nearby: Vec::new(),
             highlight: None,
             pulse: 0,
+            staged_target: None,
+            staged_to: None,
         }
+    }
+
+    /// Leaves the sub-pages for the main page, which shows what was picked and Apply.
+    fn back_to_main(&self, menu: &mut Menu) {
+        for _ in 0..8 {
+            match menu.page() {
+                Some(p) if p.id != PAGE_MAIN => {
+                    menu.input(viper::menu::Input::Back);
+                }
+                _ => break,
+            }
+        }
+        self.refresh_main(menu);
+    }
+
+    /// Picks the replace target without applying it.
+    fn stage_target(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, label: &str) {
+        viper::log!("model-replacement: target picked, not applied yet: {label}");
+        self.staged_target = Some((target, String::from(label)));
+        self.back_to_main(menu);
+        let _ = g.notify(&format!("Target: {label}. Pick a replacement if needed, then Apply"));
+    }
+
+    /// Picks the replacement without applying it.
+    fn stage_to(&mut self, g: &Game<'_>, menu: &mut Menu, to: StagedTo) {
+        let label = to.label();
+        viper::log!("model-replacement: replacement picked, not applied yet: {label}");
+        self.staged_to = Some(to);
+        self.back_to_main(menu);
+        let _ = g.notify(&format!("{label}. Pick a target if needed, then Apply"));
+    }
+
+    /// Apply: the picked target and replacement become the rule, once. A side not picked keeps
+    /// the current rule's. Nothing happens (but a hint) when one side is missing altogether.
+    fn apply_staged(&mut self, g: &Game<'_>, menu: &mut Menu) -> Result<()> {
+        let (target, to) = (self.staged_target.take(), self.staged_to.take());
+        if target.is_none() && to.is_none() {
+            {
+                let mut s = self.shared.borrow_mut();
+                s.replacer.bump_clothing();
+                s.replacer.set_enabled(g, true);
+            }
+            self.refresh_main(menu);
+            return g.notify("Model Replacement applied");
+        }
+        let has_rule = !self.shared.borrow().replacer.rules().is_empty();
+        if !has_rule && (target.is_none() || to.is_none()) {
+            self.staged_target = target;
+            self.staged_to = to;
+            return g.notify("Pick both a replace target and a replacement, then Apply");
+        }
+        viper::log!(
+            "model-replacement: Apply: target {:?}, replacement {:?}",
+            target.as_ref().map(|t| t.1.as_str()),
+            to.as_ref().map(StagedTo::label)
+        );
+        let target = target.map_or_else(|| self.shared.borrow().primary_target(), |(t, _)| t);
+        self.shared.borrow_mut().swap_failed = None;
+        let res = match to {
+            Some(StagedTo::InGame(m)) => self.set_in_game_to(g, menu, target, m),
+            Some(StagedTo::Preset(p)) => {
+                let (m, picked) = use_am_preset(g, &self.shared, &p, target)?;
+                self.refresh_main(menu);
+                let note = if picked { " (this character only)" } else { " (Save settings keeps it)" };
+                g.notify(&format!("Preset '{}' on {}{note}", p.path, model_label(m)))
+            }
+            Some(StagedTo::Glb(f)) => self.set_glb_to(g, menu, target, &f).or_else(|e| g.notify(&format!("Failed to load {f}: {e}"))),
+            None => self.set_target(g, menu, target),
+        };
+        self.refresh_main(menu);
+        res
     }
 
     /// Lists the characters within [`NEARBY_RADIUS`] of the player, closest first, each with what
@@ -4202,7 +4382,14 @@ impl ReplaceMenu {
 
     fn main_rows(&self) -> Vec<Row> {
         let s = self.shared.borrow();
-        let (from_lbl, to_lbl, detail_lbl) = s.primary_summary();
+        let (mut from_lbl, mut to_lbl, detail_lbl) = s.primary_summary();
+        if let Some((_, label)) = &self.staged_target {
+            from_lbl = format!("{label} (not applied)");
+        }
+        if let Some(t) = &self.staged_to {
+            to_lbl = format!("{} (not applied)", t.label());
+        }
+        let pending = self.staged_target.is_some() || self.staged_to.is_some();
         let cloth_lbl = clothing_summary(&s.primary_clothing());
         let glb_detail = format!(
             "{:.2}x | z={:+.2} | {}",
@@ -4223,17 +4410,17 @@ impl ReplaceMenu {
                 .description("Enable or disable active model replacement rules."),
             Row::submenu("Replace target")
                 .detail(from_lbl)
-                .description("Pick which ped(s), vehicle(s), or model to replace."),
+                .description("Pick which ped(s), vehicle(s), or model to replace. Nothing changes until you select Apply."),
             Row::submenu("With in-game model")
                 .detail(to_lbl.clone())
-                .description("Replace with another in-game ped or vehicle model (Mandy-style)."),
+                .description("Replace with another in-game ped or vehicle model (Mandy-style). Nothing changes until you select Apply."),
             Row::submenu("With external .glb mesh")
                 .detail(if s.primary_glb_label.is_empty() {
                     String::from("Browse mods/models/")
                 } else {
                     s.primary_glb_label.clone()
                 })
-                .description("Replace with a custom .glb 3D mesh from <game>/mods/models/."),
+                .description("Replace with a custom .glb 3D mesh from <game>/mods/models/. Nothing changes until you select Apply."),
             Row::submenu("Forced clothing (in-game)")
                 .detail(cloth_lbl)
                 .description("Force an outfit or clothing items onto replaced in-game peds."),
@@ -4246,13 +4433,19 @@ impl ReplaceMenu {
             Row::submenu("Body shape")
                 .detail(s.body_summary())
                 .description("Muscle and weight for the player, a picked character or the peds near you (also replaced characters)."),
-            Row::action("Apply now").description("Re-apply redirects and forced clothing."),
+            if pending {
+                Row::action("Apply")
+                    .detail("pending")
+                    .description("Applies the replace target and replacement you picked (a side you didn't pick stays as it is).")
+            } else {
+                Row::action("Apply now").description("Re-apply redirects and forced clothing.")
+            },
             Row::action("Restore all")
                 .description("Undo all redirects, restore alpha, and clear 3D meshes."),
             Row::action("Copy nearest NPC (model + clothes)")
                 .description("Stand next to any NPC to become them (model and exact outfit); saved for startup."),
             Row::submenu("Use Appearance Menu preset")
-                .description("Puts a look saved with the Appearance Menu mod (its character and clothes) on the target: a picked character, or everyone the target covers. Not saved unless you use Save settings."),
+                .description("Picks a look saved with the Appearance Menu mod (its character and clothes) as the replacement; select Apply to put it on the target. Not saved unless you use Save settings."),
             Row::action("Save settings (auto-load)")
                 .description("Saves the replacement and forced clothing (including edited items) to load on startup. A picked character can't be saved."),
             Row::toggle("Remember rules between sessions", s.remember)
@@ -4534,12 +4727,11 @@ impl ReplaceMenu {
         g.notify(&format!("Target: {label}"))
     }
 
-    fn set_in_game_to(&mut self, g: &Game<'_>, menu: &mut Menu, model: Model) -> Result<()> {
+    fn set_in_game_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, model: Model) -> Result<()> {
         {
             let mut s = self.shared.borrow_mut();
             s.primary_glb_label.clear();
             // A picked character (a single entity) is changed in place by `tick_entity_swap`.
-            let target = s.primary_target();
             s.swap_failed = None;
             let clothing = match s.primary_clothing() {
                 ForcedClothing::ModelDefault(_) => ForcedClothing::ModelDefault(model),
@@ -4553,11 +4745,10 @@ impl ReplaceMenu {
         g.notify(&format!("In-game model: {}", model_label(model)))
     }
 
-    fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, file: &str) -> Result<()> {
+    fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, file: &str) -> Result<()> {
         let mut s = self.shared.borrow_mut();
         s.restore_native_swap(g);
         let slot = s.register_external_mesh(file)?;
-        let target = s.primary_target();
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
         let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
         if s.glb_opts.skeleton && !for_vehicle && !s.using_fallback_renderer {
@@ -4642,13 +4833,7 @@ impl MenuHandler for ReplaceMenu {
                 menu.push(self.body_page());
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_APPLY } => {
-                {
-                    let mut s = self.shared.borrow_mut();
-                    s.replacer.bump_clothing();
-                    s.replacer.set_enabled(g, true);
-                }
-                self.refresh_main(menu);
-                let _ = g.notify("Model Replacement applied");
+                self.apply_staged(g, menu)?;
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_RESTORE } => {
                 let mut s = self.shared.borrow_mut();
@@ -4696,11 +4881,7 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_AM_PRESETS, row } => {
                 if let Some(p) = self.am_presets.get(row).cloned() {
-                    let (to, picked) = use_am_preset(g, &self.shared, &p)?;
-                    menu.input(viper::menu::Input::Back);
-                    self.refresh_main(menu);
-                    let note = if picked { " (this character only)" } else { " (Save settings keeps it)" };
-                    let _ = g.notify(&format!("Preset '{}' on {}{note}", p.path, model_label(to)));
+                    self.stage_to(g, menu, StagedTo::Preset(p));
                 }
             }
 
@@ -4743,17 +4924,22 @@ impl MenuHandler for ReplaceMenu {
             // Target picker
             Event::Selected { page: PAGE_TARGET, row } => {
                 let n = PRESETS.len();
-                if let Some(&(_, model)) = PRESETS.get(row) {
-                    self.set_target(g, menu, Target::Model(model))?;
+                let pick = if let Some(&(_, model)) = PRESETS.get(row) {
+                    Some(Target::Model(model))
                 } else if row == n {
-                    self.set_target(g, menu, Target::AllPeds { exclude: Vec::new() })?;
+                    Some(Target::AllPeds { exclude: Vec::new() })
                 } else if row == n + 1 {
-                    self.set_target(g, menu, Target::AllPeds { exclude: vec![JASON] })?;
+                    Some(Target::AllPeds { exclude: vec![JASON] })
                 } else if row == n + 2 {
-                    self.set_target(g, menu, Target::AllVehicles { exclude: Vec::new() })?;
+                    Some(Target::AllVehicles { exclude: Vec::new() })
                 } else if row == n + 3 {
-                    let cur = g.player()?.model()?;
-                    self.set_target(g, menu, Target::Model(cur))?;
+                    Some(Target::Model(g.player()?.model()?))
+                } else {
+                    None
+                };
+                if let Some(t) = pick {
+                    let label = target_label(&t);
+                    self.stage_target(g, menu, t, &label);
                 } else if row == n + 4 {
                     let p = self.all_peds_page(g, PAGE_ALL_PEDS_FROM, "All Ped Models (Target)");
                     menu.push(p);
@@ -4770,7 +4956,7 @@ impl MenuHandler for ReplaceMenu {
             Event::Selected { page: PAGE_TO_INGAME, row } => {
                 let n = PRESETS.len();
                 if let Some(&(_, model)) = PRESETS.get(row) {
-                    self.set_in_game_to(g, menu, model)?;
+                    self.stage_to(g, menu, StagedTo::InGame(model));
                 } else if row == n {
                     let p = self.all_peds_page(g, PAGE_ALL_PEDS_TO, "All Ped Models (Replace With)");
                     menu.push(p);
@@ -4791,46 +4977,36 @@ impl MenuHandler for ReplaceMenu {
                         *cur = p;
                     }
                 } else if let Some(file) = self.glb_files.get(row - 1).cloned() {
-                    if let Err(e) = self.set_glb_to(g, menu, &file) {
-                        let _ = g.notify(&format!("Failed to load {file}: {e}"));
-                    }
+                    self.stage_to(g, menu, StagedTo::Glb(file));
                 }
             }
 
             Event::Selected { page: PAGE_ALL_PEDS_FROM, row } => {
-                if let Some(&(_, model)) = self.shown_peds.get(row) {
-                    self.set_target(g, menu, Target::Model(model))?;
+                if let Some((label, model)) = self.shown_peds.get(row).cloned() {
+                    self.stage_target(g, menu, Target::Model(model), &label);
                 }
             }
             Event::Selected { page: PAGE_NEARBY, row } => {
                 if let Some(n) = self.nearby.get(row).cloned() {
                     self.clear_highlight(g);
-                    // Only this character: an in-game model replaces it where it stands, an
-                    // external mesh goes on it.
-                    self.shared.borrow_mut().swap_failed = None;
-                    self.set_target(g, menu, Target::Entity(n.handle))?;
-                    let to = self.shared.borrow().primary_in_game_model();
-                    let msg = match to {
-                        Some(m) => format!("{} becomes {} (pick another under With in-game model)", n.name, model_label(m)),
-                        None => format!("Target: {}", n.name),
-                    };
-                    let _ = g.notify(&msg);
-                    menu.input(viper::menu::Input::Back);
+                    // Only this character: on Apply an in-game model replaces it where it
+                    // stands, an external mesh goes on it.
+                    self.stage_target(g, menu, Target::Entity(n.handle), &n.name);
                 }
             }
             Event::Selected { page: PAGE_ALL_PEDS_TO, row } => {
                 if let Some(&(_, model)) = self.shown_peds.get(row) {
-                    self.set_in_game_to(g, menu, model)?;
+                    self.stage_to(g, menu, StagedTo::InGame(model));
                 }
             }
             Event::Selected { page: PAGE_ALL_VEHS_FROM, row } => {
-                if let Some(&(_, model)) = self.shown_vehs.get(row) {
-                    self.set_target(g, menu, Target::Model(model))?;
+                if let Some((label, model)) = self.shown_vehs.get(row).cloned() {
+                    self.stage_target(g, menu, Target::Model(model), &label);
                 }
             }
             Event::Selected { page: PAGE_ALL_VEHS_TO, row } => {
                 if let Some(&(_, model)) = self.shown_vehs.get(row) {
-                    self.set_in_game_to(g, menu, model)?;
+                    self.stage_to(g, menu, StagedTo::InGame(model));
                 }
             }
 
