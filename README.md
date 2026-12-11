@@ -8,6 +8,15 @@ Swap mod and reads its saved settings.
 A [VIper](https://github.com/viper-community/viper) mod. Install it from the mod store in the
 VIper launcher.
 
+## Brainrot models pack
+
+"Brainrot Army" and the brainrot entries in the 3D model picker load .glb files from
+`<game>\mods\models\`. They are not in the mod download: get `viper-brainrot-models.zip` from
+this repo's [releases](https://github.com/viper-mods/mod-model-replacement/releases) and unzip it
+into the game folder. VIper made these models from scratch in code (simple shapes, our own
+small skeleton, textures baked from their own vertex colours); no game files or third-party
+models are in the pack. They are under the same licence as the mod.
+
 ## Building
 
 ```sh

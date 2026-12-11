@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.15
+
+- **The Brainrot models now have a download.** "Brainrot Army" and the brainrot models in the
+  3D model picker need .glb files the mod itself doesn't include. They are now a free pack,
+  `viper-brainrot-models.zip`, on this repo's GitHub releases page
+  (github.com/viper-mods/mod-model-replacement/releases): unzip it into your game folder so the
+  files land in `mods\models\`. The settings page says so next to the toggle, and shows whether
+  the pack is installed or which files are missing.
+- The 3D model picker marks models that aren't on disk yet ("needs the Brainrot models pack"),
+  and no longer lists the Horse, Duck and Mallard Duck, which were never part of the mod.
+
 ## v0.3.14
 
 - **New controller chord: View + D-pad down** (hold it, 600 ms) opens the mod menus, instead of L3 + R3, which also is the game's focus mode. Change it with `pad_menu_chord` under `[viper]` in this mod's settings (for example `"L3+R3"` for the old one), and `pad_menu_hold_ms` for the hold time. Every mod uses the same chord. Arrow keys and controller buttons count once in menus. New: `game_language` under `[viper]` runs the game in any of its 13 languages, Japanese included (VIper 3b3fe10f).

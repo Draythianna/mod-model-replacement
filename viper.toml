@@ -44,6 +44,8 @@ from = "*-jason"
 #   - In-game model (character swap): "mandy", "jason", "lucia", "vickie", or any 0x... 64-bit
 #     model hash.
 #   - External .glb mesh (from <game>/mods/models/):
+#     (the brainrot models below come in viper-brainrot-models.zip from
+#      github.com/viper-mods/mod-model-replacement/releases)
 #       "glb:tung_tung_sahur.glb"
 #     or a pool of .glb variants separated by "|":
 #       "glb:tung_tung_sahur.glb|ballerina_cappuccina.glb|cappuccino_assassino.glb"
