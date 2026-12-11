@@ -29,6 +29,11 @@ enabled = false
 # rules in this file. Also switchable in the F8 menu.
 remember = true
 
+# Body shape (muscle and weight), also in the F8 menu under "Body shape":
+#   body_target = "off"     # "off", "player", "picked" (the character picked in the menu) or "all"
+#   body_muscle = 0         # a step from 0 (unchanged) to 11
+#   body_weight = 0         # a step from 0 (unchanged) to 21
+
 # Target ("from"):
 #   "jason", "lucia", "mandy", "vickie", "*", "*-jason", "vehicles", or any 0x... 64-bit model hash.
 # Optional comma-separated exclusions when from = "*" or "vehicles":
