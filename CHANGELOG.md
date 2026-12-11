@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.18
+
+- **Lip sync on a replaced club dancer.** The club's script won't let the game remove a dancer, so the mod hides the original and puts the new character in her place. The game moves the lips of whoever is speaking, which was the hidden original, so the visible character's face stayed still while the line played. Now each line the hidden original says is handed to the new character: the same mouth movement (from where the line is) and the line's facial expression play on the new character's face, and stop when the line ends. This happens only between the game's world updates, and only on the game build it was checked against (otherwise it stays off).
+- **The main menu shows which Appearance Menu preset is in use.** The "Use Appearance Menu preset" row shows the preset's folder path (for example `female peds / woman worker / 054 / 06`) while the replacement is that preset. It still shows after a restart for a saved preset rule, and it disappears after Restore all or once you change the model or clothes.
+
 ## v0.3.17
 
 - **Menus and messages in 21 languages**: this mod now follows the language picked in the VIper launcher (or `language` under `[viper]`): English, Spanish, Brazilian Portuguese, French, German, Italian, Russian, Polish, Turkish, Ukrainian, Dutch, Czech, Swedish, Danish, Norwegian, Finnish, Romanian, Hungarian, Greek, Indonesian and Vietnamese. The menu font now draws Latin-Extended, Greek and Cyrillic text (VIper fc226270).

@@ -38,7 +38,7 @@ source = "git+https://github.com/viper-community/viper?rev=fc22627062576d0d5efd2
 
 [[package]]
 name = "viper-model-replacement"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "miniz_oxide",
  "viper",

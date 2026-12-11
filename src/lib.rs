@@ -50,6 +50,7 @@ mod draw_spy;
 mod drawable_guard;
 mod fallback_d3d12;
 mod fallback_raster;
+mod lipsync;
 mod ped_names;
 mod ped_tex;
 mod saved;
@@ -560,6 +561,12 @@ struct FrontendState {
     swaps: Vec<InPlaceSwap>,
     /// Game time (ms) of the next look at [`Self::swaps`].
     swaps_next: u64,
+    /// The Appearance Menu preset the primary rule was made from: its path, model and pieces
+    /// (shown as the current preset while the rule still is exactly that).
+    preset_used: Option<(String, Model, Vec<Item>)>,
+    /// Test builds: log who speaks near the player until this game time.
+    #[cfg(feature = "selftest")]
+    talk_scan: (u64, Vec<(usize, usize)>),
 }
 
 /// One character changed in place ([`FrontendState::tick_entity_swap`]).
@@ -1758,6 +1765,9 @@ pub fn register(m: &mut Mod) {
         facial,
         facial_target,
         facial_time: 0.0,
+        preset_used: None,
+        #[cfg(feature = "selftest")]
+        talk_scan: (0, Vec::new()),
         last_facial_log_key: (0, 0, 0),
         body_target,
         body,
@@ -1842,6 +1852,7 @@ pub fn register(m: &mut Mod) {
             s.tick_rule_models(g, dt);
             s.tick_entity_swap(g);
             s.tick_swaps(g);
+            s.tick_lipsync(g);
             s.npcs.tick(g);
             if s.native_dump {
                 s.native_dump = false;
@@ -2157,6 +2168,41 @@ fn register_character_swap_actions(m: &mut Mod, shared: &Rc<RefCell<FrontendStat
 // =================================================================================================
 
 impl FrontendState {
+    /// The Appearance Menu preset the primary rule is, if it still is exactly one: the path.
+    fn current_preset(&self) -> Option<&str> {
+        if !self.replacer.is_enabled() {
+            return None;
+        }
+        let (path, model, items) = self.preset_used.as_ref()?;
+        let Some(Replacement::InGame { model: m, clothing }) = self.replacer.rules().first().map(|r| &r.replacement) else {
+            return None;
+        };
+        let same = match clothing {
+            ForcedClothing::Items(x) => same_pieces(x, items),
+            ForcedClothing::ModelDefault(d) => items.is_empty() && d == model,
+            _ => false,
+        };
+        (m == model && same).then_some(path.as_str())
+    }
+
+    /// A saved rule made from a preset (after a restart): finds which preset it is.
+    fn find_preset_used(&mut self, g: &Game<'_>) {
+        if self.current_preset().is_some() {
+            return;
+        }
+        let Some(Replacement::InGame { model, clothing: ForcedClothing::Items(x) }) =
+            self.replacer.rules().first().map(|r| r.replacement.clone())
+        else {
+            return;
+        };
+        let found = list_am_presets(g)
+            .into_iter()
+            .find(|p| (p.model == model.hash() || p.model == 0) && same_pieces(&p.items, &x));
+        if let Some(p) = found {
+            self.preset_used = Some((p.path, model, p.items));
+        }
+    }
+
     /// The in-game model the primary rule replaces with (`None` for a `.glb` / `.vrm` mesh).
     fn primary_in_game_model(&self) -> Option<Model> {
         match self.replacer.rules().first().map(|r| &r.replacement) {
@@ -2500,6 +2546,55 @@ impl FrontendState {
             }
             true
         });
+    }
+
+    /// A hidden original's lines move its stand-in's face ([`lipsync`]); every frame, between
+    /// world updates.
+    fn tick_lipsync(&mut self, g: &Game<'_>) {
+        #[cfg(feature = "selftest")]
+        if g.now_ms() < self.talk_scan.0 && !viper_rt::engine::gun::world_busy() {
+            let me = g.player().ok().and_then(|p| p.position().ok());
+            for p in g.peds() {
+                let a = p.entity().address();
+                let near = match (me, p.position().ok()) {
+                    (Some(m), Some(q)) => m.distance(q) < 25.0,
+                    _ => false,
+                };
+                if !near {
+                    continue;
+                }
+                if let Some((snd, mark, fl)) = lipsync::speech_of(a) {
+                    let seen = self.talk_scan.1.iter().any(|&(x, y)| x == a && y == snd);
+                    if snd != 0 && !seen {
+                        self.talk_scan.1.push((a, snd));
+                        viper::log!("selftest: speaks {:#x} sound {:#x} mark {:#x} flags {:#x} alpha {:?}", a, snd, mark, fl, p.entity().alpha().ok());
+                    }
+                }
+            }
+        }
+        if self.swaps.iter().all(|w| !w.kept) || viper_rt::engine::gun::world_busy() {
+            return;
+        }
+        for w in self.swaps.iter().filter(|w| w.kept) {
+            let (Some(o), Some(r)) = (g.ped_from_handle(w.original), g.ped_from_handle(w.replacement)) else {
+                continue;
+            };
+            #[cfg(feature = "selftest")]
+            {
+                let p = lipsync::probe(o.entity().address(), r.entity().address());
+                static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+                let key = p.map_or(1, |(a, b, c, d, e, f, h)| a ^ d.rotate_left(17) ^ (b as usize) << 56 ^ (c as usize) << 48 ^ (e as usize) << 40 ^ f.rotate_left(5) ^ h.rotate_left(29));
+                if LAST.swap(key, core::sync::atomic::Ordering::Relaxed) != key {
+                    viper::log!("selftest: lipsync {:#x}/{:#x}: {:x?}", o.entity().address(), r.entity().address(), p);
+                }
+            }
+            if lipsync::follow(o.entity().address(), r.entity().address()) == lipsync::Follow::Started {
+                viper::log!(
+                    "model-replacement: the hidden original speaks: its line moves the stand-in's face (talking: {})",
+                    lipsync::talking(r.entity().address())
+                );
+            }
+        }
     }
 
     /// Restore all: every character changed in place is put back. The new character is removed;
@@ -2954,6 +3049,18 @@ fn parse_am_preset(line: &str) -> Option<(u64, Vec<Item>)> {
     (model != 0 || !items.is_empty()).then_some((model, items))
 }
 
+/// The same pieces in any order.
+fn same_pieces(a: &[Item], b: &[Item]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut x: Vec<(u32, u32)> = a.iter().map(|i| (i.hash, i.variant)).collect();
+    let mut y: Vec<(u32, u32)> = b.iter().map(|i| (i.hash, i.variant)).collect();
+    x.sort_unstable();
+    y.sort_unstable();
+    x == y
+}
+
 /// Every preset file in the Appearance Menu's presets folder (sorted by path).
 fn list_am_presets(g: &Game<'_>) -> Vec<AmPreset> {
     fn walk(g: &Game<'_>, rel: &str, depth: usize, out: &mut Vec<AmPreset>) {
@@ -3027,6 +3134,7 @@ fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset, ta
     // A picked character is changed in place (it's gone after a restart, nothing to save).
     let picked = matches!(target, Target::Entity(_));
     s.set_primary(g, Rule::in_game(target, to, clothing));
+    s.preset_used = Some((p.path.clone(), to, p.items.clone()));
     viper::log!(
         "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
         p.path,
@@ -3384,6 +3492,22 @@ fn selftest(s: &mut FrontendState, g: &Game<'_>, cmd: &str) {
                 return;
             };
             viper::log!("selftest: copysub -> {:?}", activity::copy_as(&a, &b, Some(t)));
+        }
+        "lipsync" => {
+            let off = it.next() == Some("off");
+            lipsync::TEST_OFF.store(off, core::sync::atomic::Ordering::Relaxed);
+            viper::log!("selftest: lipsync hand-over {}", if off { "off" } else { "on" });
+            if let Some(rest) = it.next() {
+                if rest == "swap" {
+                    let rest: Vec<&str> = it.collect();
+                    selftest(s, g, &format!("swap {}", rest.join(" ")));
+                }
+            }
+        }
+        "talkscan" => {
+            let secs: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(120);
+            s.talk_scan = (g.now_ms() + secs * 1000, Vec::new());
+            viper::log!("selftest: talkscan {secs} s");
         }
         "restore" => {
             s.restore_native_swap(g);
@@ -4709,6 +4833,8 @@ impl ReplaceMenu {
 
     fn main_rows(&self) -> Vec<Row> {
         let s = self.shared.borrow();
+        #[cfg(feature = "selftest")]
+        viper::log!("selftest: main page, preset row detail {:?}", s.current_preset().map(|p| p.replace('/', " / ")));
         let (mut from_lbl, mut to_lbl, detail_lbl) = s.primary_summary();
         if let Some((_, label)) = &self.staged_target {
             from_lbl = TR.f("label.not_applied", &[("label", label)]);
@@ -4755,7 +4881,9 @@ impl ReplaceMenu {
             },
             Row::action(TR.t("main.restore")).description(TR.t("main.restore_desc")),
             Row::action(TR.t("main.copy_nearest")).description(TR.t("main.copy_nearest_desc")),
-            Row::submenu(TR.t("main.am_preset")).description(TR.t("main.am_preset_desc")),
+            Row::submenu(TR.t("main.am_preset"))
+                .detail(s.current_preset().map(|p| p.replace('/', " / ")).unwrap_or_default())
+                .description(TR.t("main.am_preset_desc")),
             Row::action(TR.t("main.save")).description(TR.t("main.save_desc")),
             Row::toggle(TR.t("main.remember"), s.remember).description(TR.t("main.remember_desc")),
             Row::action(TR.t("main.clear_saved")).description(TR.t("main.clear_saved_desc")),
@@ -5048,7 +5176,8 @@ impl ReplaceMenu {
 }
 
 impl MenuHandler for ReplaceMenu {
-    fn open(&mut self, _: &Game<'_>) -> Result<Page> {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        self.shared.borrow_mut().find_preset_used(g);
         Ok(Page::new(PAGE_MAIN, TR.t("main.title"), self.main_rows()))
     }
 
