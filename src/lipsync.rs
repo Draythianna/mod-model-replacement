@@ -226,3 +226,128 @@ pub fn speech_of(ped: usize) -> Option<(usize, u8, u8)> {
 /// Test builds: the hand-over off (a control run).
 #[cfg(feature = "selftest")]
 pub static TEST_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// -------------------------------------------------------------------------------------------------
+// The face between lines: the facial idle clip.
+//
+// Between lines a ped's face plays a facial idle clip in slot 0 of its face component (component
+// 28, slots of 0xE0 bytes at `+0x400`, the playing clip at `+0x20` of a slot). A club's stage
+// dancer plays a dancer's mood clip there; a stand-in plays its own model's idle (a neutral face).
+// The stand-in is given the clip the hidden original plays, with the game's own idle setter, each
+// time the original's changes (and again if the stand-in's own idle took over).
+
+/// `FacialSpeech_GetFaceComp28(ped) -> component 28` (0 when none).
+const GET_COMP28: Sig = Sig { rva: 0x051D_C340, bytes: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xE1, 0xF0, 0x74, 0x10, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00] };
+/// `PedFacial_SetIdleClip(comp28, clip, options)`: plays `clip` as the face's idle (slot 0 when
+/// `options` is null); it holds its own reference to the clip.
+const SET_IDLE_CLIP: Sig = Sig {
+    rva: 0x0399_0A80,
+    bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2, 0x0F, 0x84],
+};
+/// Component 28: slot 0's playing clip.
+const IDLE_SLOT_CLIP: usize = 0x400 + 0x20;
+/// How long the stand-in's own idle may play before the original's is given again (ms).
+const IDLE_RETRY_MS: u64 = 3_000;
+
+/// 0 = not checked yet, 1 = the build matches, 2 = it doesn't.
+static IDLE_CHECKED: AtomicU8 = AtomicU8::new(0);
+
+fn idle_supported() -> bool {
+    if !supported() {
+        return false;
+    }
+    match IDLE_CHECKED.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = [&GET_COMP28, &SET_IDLE_CLIP].iter().all(|s| {
+                // SAFETY: a few bytes of the game image at RVAs inside it.
+                let have = unsafe { core::slice::from_raw_parts(game_addr(s.rva) as *const u8, s.bytes.len()) };
+                have == s.bytes
+            });
+            IDLE_CHECKED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            if !ok {
+                viper::log!("model-replacement: idle face hand-over for stand-ins is off (unknown game build)");
+            }
+            ok
+        }
+    }
+}
+
+/// The ped's face component (0 if none).
+///
+/// # Safety
+/// `ped` must be a live `CPed`; [`idle_supported`] must be true.
+unsafe fn comp28(ped: usize) -> usize {
+    let f: extern "C" fn(usize) -> usize = core::mem::transmute(game_addr(GET_COMP28.rva));
+    let c = f(ped);
+    if plausible(c) {
+        c
+    } else {
+        0
+    }
+}
+
+/// The idle clip a face plays (0 if none).
+///
+/// # Safety
+/// `c28` must be a live component 28.
+unsafe fn idle_clip(c28: usize) -> usize {
+    let clip = rd::<usize>(c28 + IDLE_SLOT_CLIP);
+    if plausible(clip) && plausible(rd::<usize>(clip)) {
+        clip
+    } else {
+        0
+    }
+}
+
+/// The idle face hand-over's state for one stand-in: the clip it was given, and when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleGiven {
+    pub clip: usize,
+    pub at: u64,
+}
+
+/// Plays the facial idle clip `original`'s face plays on `stand_in`'s face, when the original's
+/// changed since `given`, or the stand-in's own idle has played over it for [`IDLE_RETRY_MS`].
+/// Returns the new state (`given` when nothing was done). Call between world updates, as [`follow`].
+pub fn follow_idle(original: usize, stand_in: usize, given: IdleGiven, now: u64) -> IdleGiven {
+    #[cfg(feature = "selftest")]
+    if TEST_OFF.load(Ordering::Relaxed) {
+        return given;
+    }
+    if !idle_supported() || !plausible(original) || !plausible(stand_in) {
+        return given;
+    }
+    // SAFETY: live peds from handles this frame, the build checked; the clip is read from the
+    // original's live face this frame, and the setter takes its own reference to it.
+    unsafe {
+        let (oc, sc) = (comp28(original), comp28(stand_in));
+        if oc == 0 || sc == 0 {
+            return given;
+        }
+        let want = idle_clip(oc);
+        if want == 0 || idle_clip(sc) == want {
+            return given;
+        }
+        if want == given.clip && now < given.at + IDLE_RETRY_MS {
+            return given;
+        }
+        let set: extern "C" fn(usize, usize, usize) = core::mem::transmute(game_addr(SET_IDLE_CLIP.rva));
+        set(sc, want, 0);
+        IdleGiven { clip: want, at: now }
+    }
+}
+
+/// Test builds: the idle clip a ped's face plays.
+#[cfg(feature = "selftest")]
+pub fn idle_state(ped: usize) -> Option<usize> {
+    if !idle_supported() || !plausible(ped) {
+        return None;
+    }
+    // SAFETY: as in `follow_idle`.
+    unsafe {
+        let c = comp28(ped);
+        (c != 0).then(|| idle_clip(c))
+    }
+}

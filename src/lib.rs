@@ -57,7 +57,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.17";
+pub const MOD_VERSION: &str = "0.3.19";
 
 /// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
 pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
@@ -593,6 +593,8 @@ struct InPlaceSwap {
     check_at: Option<u64>,
     /// The original stood still (speed under [`STILL_SPEED`]).
     still: bool,
+    /// The original's facial idle clip the stand-in was given ([`lipsync::follow_idle`]).
+    idle_given: lipsync::IdleGiven,
 }
 
 impl FrontendState {
@@ -2203,6 +2205,26 @@ impl FrontendState {
         }
     }
 
+    /// What a newly picked in-game character wears. An Appearance Menu preset's pieces belong to
+    /// that preset (its character and look): another character picked after it (even after Restore
+    /// all) wears its own clothes, not the preset's. Only clothes picked on their own (the clothing
+    /// page) stay on across a character change.
+    fn clothing_for_new_model(&mut self, model: Model) -> ForcedClothing {
+        let now = self.primary_clothing();
+        let from_preset = self
+            .preset_used
+            .as_ref()
+            .is_some_and(|(_, _, items)| matches!(&now, ForcedClothing::Items(x) if same_pieces(x, items)));
+        if from_preset {
+            self.preset_used = None;
+        }
+        match now {
+            ForcedClothing::ModelDefault(_) => ForcedClothing::ModelDefault(model),
+            _ if from_preset => ForcedClothing::ModelDefault(model),
+            other => other,
+        }
+    }
+
     /// The in-game model the primary rule replaces with (`None` for a `.glb` / `.vrm` mesh).
     fn primary_in_game_model(&self) -> Option<Model> {
         match self.replacer.rules().first().map(|r| &r.replacement) {
@@ -2407,6 +2429,7 @@ impl FrontendState {
                 w.replacement = new_h;
                 w.check_at = check_at;
                 w.given = given;
+                w.idle_given = lipsync::IdleGiven::default();
                 if !w.kept {
                     w.was = was.clone();
                     w.still = still;
@@ -2425,6 +2448,7 @@ impl FrontendState {
                         roots,
                         check_at,
                         still,
+                        idle_given: lipsync::IdleGiven::default(),
                     });
                 }
             }
@@ -2575,10 +2599,28 @@ impl FrontendState {
         if self.swaps.iter().all(|w| !w.kept) || viper_rt::engine::gun::world_busy() {
             return;
         }
-        for w in self.swaps.iter().filter(|w| w.kept) {
+        let now = g.now_ms();
+        for w in self.swaps.iter_mut().filter(|w| w.kept) {
             let (Some(o), Some(r)) = (g.ped_from_handle(w.original), g.ped_from_handle(w.replacement)) else {
                 continue;
             };
+            let idle = lipsync::follow_idle(o.entity().address(), r.entity().address(), w.idle_given, now);
+            if idle.clip != w.idle_given.clip {
+                if w.idle_given.clip == 0 {
+                    viper::log!("model-replacement: the hidden original's face between lines plays on the stand-in");
+                }
+                viper::dlog!("model-replacement: stand-in idle face clip {:#x}", idle.clip);
+            }
+            w.idle_given = idle;
+            #[cfg(feature = "selftest")]
+            {
+                let st = (lipsync::idle_state(o.entity().address()), lipsync::idle_state(r.entity().address()));
+                static LAST_IDLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+                let key = st.0.unwrap_or(1) ^ st.1.unwrap_or(1).rotate_left(29);
+                if LAST_IDLE.swap(key, core::sync::atomic::Ordering::Relaxed) != key {
+                    viper::log!("selftest: idle face {:#x}/{:#x}: {:x?}", o.entity().address(), r.entity().address(), st);
+                }
+            }
             #[cfg(feature = "selftest")]
             {
                 let p = lipsync::probe(o.entity().address(), r.entity().address());
@@ -2620,6 +2662,15 @@ impl FrontendState {
             }
             if let Some(r) = repl {
                 let _ = r.entity().delete();
+            }
+            // The rule's target was the new character (gone now): it is the original again, so
+            // Apply after Restore all changes that character, not no one.
+            if w.kept {
+                if let Some(rule) = self.replacer.rules_mut().first_mut() {
+                    if rule.target == Target::Entity(w.replacement) {
+                        rule.target = Target::Entity(w.original);
+                    }
+                }
             }
             n += 1;
         }
@@ -3114,34 +3165,40 @@ fn parse_am_preset_list(text: &str) -> Vec<AmPreset> {
 /// saved (0.3.3 to 0.3.6 saved it, which put the preset on everyone at each start): Save settings
 /// keeps it. Returns the model and whether the target is one picked character.
 fn use_am_preset(g: &Game<'_>, st: &Rc<RefCell<FrontendState>>, p: &AmPreset, target: Target) -> Result<(Model, bool)> {
-    let mut s = st.borrow_mut();
-    s.swap_failed = None;
-    let target = match target {
-        // A character can't replace vehicles: fall back to the default ped target.
-        t if t.targets_vehicles() && !t.targets_peds() => Target::AllPeds { exclude: vec![JASON] },
-        t => t,
-    };
-    let to = if p.model != 0 {
-        Model::from_hash(p.model)
-    } else {
-        s.primary_in_game_model().unwrap_or(MANDY)
-    };
-    let clothing = if p.items.is_empty() {
-        ForcedClothing::ModelDefault(to)
-    } else {
-        ForcedClothing::Items(p.items.clone())
-    };
-    // A picked character is changed in place (it's gone after a restart, nothing to save).
-    let picked = matches!(target, Target::Entity(_));
-    s.set_primary(g, Rule::in_game(target, to, clothing));
-    s.preset_used = Some((p.path.clone(), to, p.items.clone()));
-    viper::log!(
-        "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
-        p.path,
-        to.hash(),
-        p.items.len()
-    );
-    Ok((to, picked))
+    Ok(st.borrow_mut().use_preset(g, p, target))
+}
+
+impl FrontendState {
+    /// [`use_am_preset`] on the state.
+    fn use_preset(&mut self, g: &Game<'_>, p: &AmPreset, target: Target) -> (Model, bool) {
+        self.swap_failed = None;
+        let target = match target {
+            // A character can't replace vehicles: fall back to the default ped target.
+            t if t.targets_vehicles() && !t.targets_peds() => Target::AllPeds { exclude: vec![JASON] },
+            t => t,
+        };
+        let to = if p.model != 0 {
+            Model::from_hash(p.model)
+        } else {
+            self.primary_in_game_model().unwrap_or(MANDY)
+        };
+        let clothing = if p.items.is_empty() {
+            ForcedClothing::ModelDefault(to)
+        } else {
+            ForcedClothing::Items(p.items.clone())
+        };
+        // A picked character is changed in place (it's gone after a restart, nothing to save).
+        let picked = matches!(target, Target::Entity(_));
+        self.set_primary(g, Rule::in_game(target, to, clothing));
+        self.preset_used = Some((p.path.clone(), to, p.items.clone()));
+        viper::log!(
+            "model-replacement: appearance preset '{}' -> {:016X}, {} pieces",
+            p.path,
+            to.hash(),
+            p.items.len()
+        );
+        (to, picked)
+    }
 }
 
 fn libm_sin(mut x: f32) -> f32 {
@@ -3485,6 +3542,56 @@ fn selftest(s: &mut FrontendState, g: &Game<'_>, cmd: &str) {
             s.replacer.set_enabled(g, true);
             s.swap_failed = None;
             viper::log!("selftest: swap {:#x} -> {}", p.entity().address(), model_label(m));
+        }
+        "preset" => {
+            // preset <addr> <preset path>: that Appearance Menu preset on that character (Apply).
+            let (Some(p), Some(path)) = (it.next().and_then(ped_at), it.next()) else { return };
+            let Ok(h) = p.entity().handle() else { return };
+            match list_am_presets(g).into_iter().find(|x| x.path == path) {
+                Some(pr) => {
+                    let (m, _) = s.use_preset(g, &pr, Target::Entity(h));
+                    viper::log!("selftest: preset {} on {:#x} -> {}", pr.path, p.entity().address(), model_label(m));
+                }
+                None => viper::log!("selftest: preset {path}: no such preset"),
+            }
+        }
+        "to" => {
+            // to <model> [addr]: a character picked as the replacement (and that character as the
+            // target, picked again) and Apply; without addr the target is kept.
+            let Some(m) = it.next().and_then(parse_model_token) else { return };
+            let picked = it.next().and_then(ped_at).and_then(|p| p.entity().handle().ok());
+            s.swap_failed = None;
+            let clothing = s.clothing_for_new_model(m);
+            viper::log!("selftest: to {} wears {:?}", model_label(m), clothing);
+            let target = picked.map_or_else(|| s.primary_target(), Target::Entity);
+            s.replacer.set_rules(g, vec![Rule::in_game(target, m, clothing)]);
+            s.replacer.set_enabled(g, true);
+        }
+        "swaps" => {
+            // swaps: each character changed in place, and what its replacement wears.
+            viper::log!(
+                "selftest: enabled {}, rule {:?}, failed {:?}, {} swap(s)",
+                s.replacer.is_enabled(),
+                s.replacer.rules().first().map(|r| (&r.target, s.primary_in_game_model())),
+                s.swap_failed,
+                s.swaps.len()
+            );
+            for w in &s.swaps {
+                let Some(r) = g.ped_from_handle(w.replacement) else { continue };
+                let items = Outfit::of(g, &r).map(|o| {
+                    let i = o.items(g);
+                    o.release(g);
+                    i
+                });
+                let items: Vec<(u32, u32)> = items.unwrap_or_default().iter().map(|i| (i.hash, i.variant)).collect();
+                viper::log!(
+                    "selftest: swap {:#x} model {:?}: {} pieces {:x?}",
+                    r.entity().address(),
+                    r.model().ok().map(|m| model_label(m)),
+                    items.len(),
+                    items
+                );
+            }
         }
         "copysub" => {
             // copysub <from addr> <to addr> <type>: the default slot's task from that type down.
@@ -4190,7 +4297,14 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     s.facial.clear_cache();
 
     s.glb_opts = opts;
-    s.rebuild_rules(g, new_config_rules, enabled);
+    // Test builds: a selftest command works on the rules it made before (a reload doesn't reset them).
+    #[cfg(feature = "selftest")]
+    let keep_rules = get("selftest").is_some();
+    #[cfg(not(feature = "selftest"))]
+    let keep_rules = false;
+    if !keep_rules {
+        s.rebuild_rules(g, new_config_rules, enabled);
+    }
     viper::log!(
         "model-replacement: live reloaded from the config file (enabled={enabled}, rules={}, native_mesh={}, facial={})",
         s.replacer.rules().len(),
@@ -5123,10 +5237,7 @@ impl ReplaceMenu {
             s.primary_glb_label.clear();
             // A picked character (a single entity) is changed in place by `tick_entity_swap`.
             s.swap_failed = None;
-            let clothing = match s.primary_clothing() {
-                ForcedClothing::ModelDefault(_) => ForcedClothing::ModelDefault(model),
-                other => other,
-            };
+            let clothing = s.clothing_for_new_model(model);
             s.replacer
                 .set_rules(g, vec![Rule::in_game(target, model, clothing)]);
             s.replacer.set_enabled(g, true);

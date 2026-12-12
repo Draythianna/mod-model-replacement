@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.19
+
+- **An Appearance Menu preset no longer follows you to the next character.** After you put a preset on a character (for example a dancer, with a preset made on Lucia) and then picked another character as the replacement (Mandy, a police officer...), the new character was dressed in the preset's clothes about a second after it appeared, even after Restore all. A preset's clothes now belong to that preset: a character picked after it wears its own clothes. Clothes picked on their own in the clothing page still stay on when you change the character.
+- **Apply after Restore all works on the same character again.** Restore all brings the original back, and the replacement it had is gone; picking only a new replacement and choosing Apply now changes that original again (it did nothing before, because the target was still the removed replacement).
+- **A replaced club dancer keeps the dancer's face between lines.** A dancer's face plays the dancer's idle expressions (smiles, looks, moods) when she isn't talking; the new character's face played its own neutral idle instead. Now the new character plays the same idle clips as the hidden original, and follows her each time they change. Like the lip sync, this happens only between the game's world updates and only on the game build it was checked against.
+
 ## v0.3.18
 
 - **Lip sync on a replaced club dancer.** The club's script won't let the game remove a dancer, so the mod hides the original and puts the new character in her place. The game moves the lips of whoever is speaking, which was the hidden original, so the visible character's face stayed still while the line played. Now each line the hidden original says is handed to the new character: the same mouth movement (from where the line is) and the line's facial expression play on the new character's face, and stop when the line ends. This happens only between the game's world updates, and only on the game build it was checked against (otherwise it stays off).
