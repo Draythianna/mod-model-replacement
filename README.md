@@ -52,3 +52,12 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 LGPL-2.1-or-later. See `LICENSE`.
+
+## Credits
+
+- **Anna (𝕯𝖗𝖆𝖞𝖙𝖍𝖎)** (`@draythianna.com`, [Discord](https://discord.com/users/1076323113899409500), [GitHub](https://github.com/Draythianna)) — main maintainer & PR contributor
+- **KucaMeow** (`@kucameow`, [Discord](https://discord.com/users/353551976073789441), [GitHub](https://github.com/KucaMeow)) — maintainer & custom-model research
+- **namssuh** (`@namssuh`, [Discord](https://discord.com/users/646083118054375424)) — ped model hash names
+- **⛥C͛r͛A͛c͛K͛y͛⛥** (`@xdopeenderx`, [Discord](https://discord.com/users/295647858370150400)) — VRChat / VRM avatar request & testing
+- **ISO** (`@rellikk777`, [Discord](https://discord.com/users/1064243253009993869)) — Model Changer request
+- **PixelViper** — Character Swap (merged into Model Replacement)
