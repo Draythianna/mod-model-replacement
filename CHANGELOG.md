@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.22
+
+- **Fixed: Blender FBX-to-GLB and multi-skin VRChat avatars exploded to giant screen-filling geometry.**
+  - Avatars exported from FBX via Blender often store the mesh in centimetres (`0.01` scale and a 90° rotation on the Armature node). The loader now bakes the glTF 2.0 rest-pose skinning (`node_world * inverseBindMatrix`) into metres, and the skeleton fitter solves for uniform scale and rejects nonsensical or >15 m bounds instead of writing oversized vertices into the character's buffers.
+  - Avatars with multiple skins (separate body, wings, tail, clothing, or accessory skins) now unify all skins into one joint table and remap every skinned mesh's `JOINTS_0` through its own skin, while unskinned accessories parented to a bone follow that bone.
+  - Meshlet buffer packing now checks the 16-bit vertex and primitive offset limits instead of wrapping on dense meshes, automatically scaling down a host part's budget if needed.
+  - Multi-part native mesh installs now clamp multi-geometry host outfit pieces to one geometry and repoint mid/low LOD slots so leftover host geometry no longer leaks through (VIper b871b44a).
+- **Embedded `.glb` textures in native mesh mode.** When no sidecar `<model>.tex` file is present, the mod now decodes the primary embedded PNG/JPEG base-color texture directly from the `.glb` so the character keeps its UVs and texture instead of falling back to a flat vertex-colour palette.
+
 ## v0.3.21
 
 - **Fixed: big VRChat-style avatars stood in a T-pose and looked like a flat picture on the

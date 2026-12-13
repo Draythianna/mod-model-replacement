@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "viper"
 version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=c59ed98413e380f09dbf0941ea72c60c63afd9c7#c59ed98413e380f09dbf0941ea72c60c63afd9c7"
+source = "git+https://github.com/viper-community/viper?rev=b871b44ae27c0c0a2e2ed24bb65849f8659314b4#b871b44ae27c0c0a2e2ed24bb65849f8659314b4"
 dependencies = [
  "viper-rt",
 ]
@@ -34,11 +34,11 @@ dependencies = [
 [[package]]
 name = "viper-layout"
 version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=c59ed98413e380f09dbf0941ea72c60c63afd9c7#c59ed98413e380f09dbf0941ea72c60c63afd9c7"
+source = "git+https://github.com/viper-community/viper?rev=b871b44ae27c0c0a2e2ed24bb65849f8659314b4#b871b44ae27c0c0a2e2ed24bb65849f8659314b4"
 
 [[package]]
 name = "viper-model-replacement"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "miniz_oxide",
  "viper",
@@ -49,7 +49,7 @@ dependencies = [
 [[package]]
 name = "viper-rt"
 version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=c59ed98413e380f09dbf0941ea72c60c63afd9c7#c59ed98413e380f09dbf0941ea72c60c63afd9c7"
+source = "git+https://github.com/viper-community/viper?rev=b871b44ae27c0c0a2e2ed24bb65849f8659314b4#b871b44ae27c0c0a2e2ed24bb65849f8659314b4"
 dependencies = [
  "libm",
  "viper-layout",

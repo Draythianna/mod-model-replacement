@@ -58,7 +58,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.21";
+pub const MOD_VERSION: &str = "0.3.22";
 
 /// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
 pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
@@ -1572,7 +1572,7 @@ impl FrontendState {
         };
         let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
         let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
-        let baked = tex_bytes.as_ref().and_then(|b| {
+        let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
             if b.len() < 8 {
                 return None;
             }
@@ -1580,9 +1580,43 @@ impl FrontendState {
             let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
             (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
         });
-        if baked.is_some() {
+        let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        if sidecar_baked.is_some() {
             viper::dlog!("model-replacement: using baked texture {tex_path}");
+        } else if !asset.materials.is_empty() {
+            // No `<stem>.tex` sidecar: decode the embedded `.glb` base-color texture from the
+            // material that covers the most triangles so the model keeps its UVs and texture
+            // instead of falling back to a flat vertex-colour palette.
+            let mut mat_tris = alloc::vec![0usize; asset.materials.len()];
+            for &mi in &asset.triangle_materials {
+                if let Some(slot) = mat_tris.get_mut(mi as usize) {
+                    *slot += 1;
+                }
+            }
+            let mut order: Vec<usize> = (0..asset.materials.len())
+                .filter(|&mi| asset.materials[mi].base_color_image.is_some())
+                .collect();
+            order.sort_by(|&a, &b| mat_tris[b].cmp(&mat_tris[a]).then_with(|| a.cmp(&b)));
+            for mi in order {
+                if let Some(ref img) = asset.materials[mi].base_color_image {
+                    if let Some(dec) = tex_decode::decode_image_rgba8(&img.bytes) {
+                        let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
+                        for px in &dec.pixels {
+                            rgba.extend_from_slice(px);
+                        }
+                        viper::log!(
+                            "model-replacement: decoded embedded texture {}x{} (material #{mi}, {} tris) for native_mesh",
+                            dec.width,
+                            dec.height,
+                            mat_tris[mi]
+                        );
+                        embedded_rgba = Some((dec.width, dec.height, rgba));
+                        break;
+                    }
+                }
+            }
         }
+        let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
         let installed = if viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
             viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
         } else {
