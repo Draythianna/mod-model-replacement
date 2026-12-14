@@ -860,7 +860,7 @@ const dynamicThumbs = {};
 const dynamicGlbFiles = [];
 
 function prettyGlbName(fname) {
-  return fname.replace(/\.glb$/i, "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return fname.replace(/\.(glb|vrm)$/i, "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 function getAllGlbCatalog() {
@@ -868,7 +868,7 @@ function getAllGlbCatalog() {
   const out = [];
   for (const f of dynamicGlbFiles) {
     const low = f.toLowerCase();
-    if (!low.endsWith(".glb") || seen.has(low)) continue;
+    if ((!low.endsWith(".glb") && !low.endsWith(".vrm")) || seen.has(low)) continue;
     seen.add(low);
     const known = GLB_CATALOG.find((g) => g.id.toLowerCase() === low);
     out.push({ id: f, label: known ? known.label : prettyGlbName(f) });
@@ -1077,7 +1077,7 @@ async function discoverDiskGlbs() {
       diskFiles = new Set(files.map((f) => String(f).toLowerCase()));
       updateArmyPack();
       dynamicGlbFiles.length = 0;
-      files.filter((f) => /\.glb$/i.test(f)).forEach((f) => dynamicGlbFiles.push(f));
+      files.filter((f) => /\.(glb|vrm)$/i.test(f)).forEach((f) => dynamicGlbFiles.push(f));
       for (const f of dynamicGlbFiles) {
         if (!GLB_THUMBS[f]) hydrateDynamicGlb(f);
       }
@@ -1171,7 +1171,7 @@ function parseRuleString(spec) {
   if (arrowIdx < 0) return null;
   const target = modelsPart.slice(0, arrowIdx).trim();
   const toRaw = modelsPart.slice(arrowIdx + 2).trim();
-  const isGlb = /^glb:/i.test(toRaw) || /\.glb$/i.test(toRaw);
+  const isGlb = /^glb:/i.test(toRaw) || /\.(glb|vrm)$/i.test(toRaw);
   if (isGlb) {
     const items = toRaw.replace(/^glb:/i, "").split("|").map((s) => s.trim()).filter(Boolean);
     return { target, mode: "glb", items: items.length ? items : ["ballerina_cappuccina.glb"], outfit: "" };
@@ -1686,7 +1686,7 @@ function applyState(parsed) {
 
   const from = mod.from !== undefined ? String(mod.from).trim() : "*-jason";
   const rawTo = mod.to !== undefined ? String(mod.to).trim() : "mandy";
-  const isGlb = /^glb:/i.test(rawTo) || /\.glb$/i.test(rawTo);
+  const isGlb = /^glb:/i.test(rawTo) || /\.(glb|vrm)$/i.test(rawTo);
   if (isGlb) {
     const items = rawTo.replace(/^glb:/i, "").split("|").map((s) => s.trim()).filter(Boolean);
     rules = [{ target: from, mode: "glb", items: items.length ? items : ["ballerina_cappuccina.glb"], outfit: "" }];

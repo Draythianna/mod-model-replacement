@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.23
+
+- **Fixed: VRChat `.vrm` and complex `.glb` avatars rejected as "invalid .glb / .vrm mesh".**
+  - Added full **VRM 0.x (`extensions.VRM.humanoid`) and VRM 1.0 (`extensions.VRMC_vrm.humanoid`)** humanoid bone table support so `.vrm` avatars with custom, non-English, or furry/dragon bone names map cleanly to GTA VI's skeleton (while extra tail, wing, ear, claw, fluff, and digitigrade bones inherit from their nearest recognised parent).
+  - Added glTF 2.0 **sparse accessor** and omitted-`bufferView` (zero-initialized) accessor support, **8-influence skinning (`JOINTS_1`/`WEIGHTS_1`)**, embedded base64 buffer URIs, empty placeholder primitive skipping, graceful fallback when optional `NORMAL`/`TANGENT`/`TEXCOORD_0`/`COLOR_0` attributes are missing or malformed, and UTF-16 surrogate pair decoding in JSON metadata.
+  - Added support for **>65,535-vertex** meshes across `BoneRig` (`u32` segment indices) and `native_mesh` (automatic per-part budget retry if any host piece exceeds 65,535 vertices), and excluded floor-level `SKEL_ROOT` / facial bones from skeleton alignment so VRChat dragon/digitigrade rigs fit cleanly.
+  - Replaced generic `"invalid .glb / .vrm mesh"` failures with specific, actionable messages (such as Draco/meshopt compression detection, non-GLB `.fbx`/`.gltf` detection, truncated file, missing BIN chunk, or empty mesh), and allowed fallback to the built-in glTF/VRM loader & `native_mesh` when host `scene3d` rejects a `.vrm`/`.glb` (VIper a7e1e1e9).
+- **Launcher settings UI now lists `.vrm` files alongside `.glb` files** in `mods/models/`.
+
 ## v0.3.22
 
 - **Fixed: Blender FBX-to-GLB and multi-skin VRChat avatars exploded to giant screen-filling geometry.**

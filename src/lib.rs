@@ -58,7 +58,24 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.22";
+pub const MOD_VERSION: &str = "0.3.23";
+
+/// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
+/// generic "invalid mesh" error.
+fn glb_error_reason(e: viper::glb::GlbError) -> &'static str {
+    use viper::glb::GlbError;
+    match e {
+        GlbError::TooShort => "file is truncated or incomplete (.glb/.vrm)",
+        GlbError::BadMagic => "not a binary .glb/.vrm file (re-export as .glb, not .fbx/.gltf)",
+        GlbError::UnsupportedVersion => "unsupported GLB version (needs glTF 2.0)",
+        GlbError::MissingJsonChunk => "GLB is missing its JSON header chunk",
+        GlbError::InvalidJson => "GLB JSON metadata is corrupt or invalid UTF-8",
+        GlbError::MissingBinChunk => "GLB is missing its binary geometry buffer (re-export embedded .glb)",
+        GlbError::UnsupportedCompression => "GLB uses Draco or meshopt compression (re-export uncompressed)",
+        GlbError::InvalidAccessor => "GLB has an unreadable mesh attribute or bufferView",
+        GlbError::EmptyMesh => "GLB contains no triangle geometry",
+    }
+}
 
 /// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
 pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
@@ -1333,6 +1350,13 @@ impl FrontendState {
                 Err(viper::Error::Unsupported(_)) => {
                     // Host emulator does not expose viper_scene3d_register_glb — fall through.
                 }
+                Err(viper::Error::InvalidArgument(why)) => {
+                    // Host scene3d rejected the payload (e.g. VRM extensions, sparse accessors,
+                    // >65k verts): fall through to our glTF 2.0/VRM parser & native_mesh path.
+                    viper::log!(
+                        "model-replacement: host scene3d rejected '{path}' ({why}); falling back to built-in glTF/VRM loader"
+                    );
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1358,8 +1382,11 @@ impl FrontendState {
 
         let slot = self.fallback_next_slot;
         let (verts, tris, textures) = fallback_d3d12::register_glb_bytes(slot, &bytes).map_err(|e| {
-            viper::log!("model-replacement: failed to parse '{path}' for D3D12 fallback: {e}");
-            viper::Error::InvalidArgument("invalid .glb / .vrm mesh")
+            viper::log!(
+                "model-replacement: failed to parse '{path}' ({} bytes) for D3D12 fallback: {e}",
+                bytes.len()
+            );
+            viper::Error::InvalidArgument(glb_error_reason(e))
         })?;
 
         self.fallback_next_slot += 1;
@@ -1471,6 +1498,7 @@ impl FrontendState {
         }
         self.native_swap_key = None;
         self.native_swap_failed_ped = None;
+        self.overlay_notified = None;
     }
 
     /// Records (and logs and shows once per file) that `path` is drawn by the overlay renderer.
@@ -1553,11 +1581,21 @@ impl FrontendState {
         let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
             Ok(a) => a,
             Err(e) => {
-                self.note_overlay(g, &glb_path, &alloc::format!("the file can't be read as a mesh ({e})"));
+                self.note_overlay(g, &glb_path, glb_error_reason(e));
                 self.native_swap_failed_ped = Some(ped_ptr);
                 return false;
             }
         };
+        let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
+        viper::log!(
+            "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
+            bytes.len(),
+            asset.positions.len(),
+            asset.indices.len() / 3,
+            asset.joint_names.len(),
+            vrm_mapped,
+            asset.materials.len(),
+        );
         if !asset.has_skin_weights() {
             asset.auto_skin_humanoid();
         }
@@ -5363,13 +5401,31 @@ impl ReplaceMenu {
     fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, file: &str) -> Result<()> {
         let mut s = self.shared.borrow_mut();
         s.restore_native_swap(g);
-        let slot = s.register_external_mesh(file)?;
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
-        let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
-        if !for_vehicle {
-            let opts = s.glb_opts.clone();
-            spec = s.attach_bone_rig(file, &opts, spec);
-        }
+        let slot_res = s.register_external_mesh(file);
+        let rule_opt = match slot_res {
+            Ok(slot) => {
+                let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
+                if !for_vehicle {
+                    let opts = s.glb_opts.clone();
+                    spec = s.attach_bone_rig(file, &opts, spec);
+                }
+                Some(Rule::external_mesh(target.clone(), spec))
+            }
+            Err(viper::Error::Unsupported(_)) if s.prefer_native_mesh && !for_vehicle => {
+                // Overlay renderer isn't available on this runtime, but native_mesh doesn't need it:
+                // verify the file parses cleanly and let tick_native_mesh install it on the ped.
+                let full = replace::resolve_glb_path(file);
+                let bytes = model_file::read(&full, "native_mesh precheck").map_err(|e| match e {
+                    viper_rt::sys::ReadError::NotFound => viper::Error::NotFound,
+                    viper_rt::sys::ReadError::TooBig { .. } => viper::Error::Refused("the .glb file is too big"),
+                })?;
+                viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp)
+                    .map_err(|e| viper::Error::InvalidArgument(glb_error_reason(e)))?;
+                None
+            }
+            Err(e) => return Err(e),
+        };
         s.primary_glb_label = String::from(file);
         let glb_opts = s.glb_opts.clone();
         s.config_rules = vec![ConfigRule::ExternalGlb {
@@ -5377,7 +5433,7 @@ impl ReplaceMenu {
             paths: vec![String::from(file)],
             opts: glb_opts,
         }];
-        s.replacer.set_rules(g, vec![Rule::external_mesh(target, spec)]);
+        s.replacer.set_rules(g, rule_opt.into_iter().collect());
         s.replacer.set_enabled(g, true);
         drop(s);
         self.refresh_main(menu);
@@ -6003,5 +6059,15 @@ mod tests {
         assert_eq!(s.clothing_kind.as_deref(), Some("items"));
         assert!(parse_legacy_store("swap.saved\tfalse\n").is_none());
         assert!(parse_legacy_store("").is_none());
+    }
+
+    #[test]
+    fn glb_error_reasons_are_specific_and_actionable() {
+        use viper::glb::GlbError;
+        assert!(glb_error_reason(GlbError::UnsupportedCompression).contains("Draco"));
+        assert!(glb_error_reason(GlbError::BadMagic).contains(".fbx"));
+        assert!(glb_error_reason(GlbError::TooShort).contains("truncated"));
+        assert!(glb_error_reason(GlbError::MissingBinChunk).contains("binary"));
+        assert!(glb_error_reason(GlbError::EmptyMesh).contains("triangle"));
     }
 }
