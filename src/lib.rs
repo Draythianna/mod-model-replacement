@@ -54,11 +54,12 @@ mod lipsync;
 mod model_file;
 mod ped_names;
 mod ped_tex;
+mod protagonist_swap;
 mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.24";
+pub const MOD_VERSION: &str = "0.4.0";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -579,6 +580,11 @@ struct FrontendState {
     /// The swap saved with "Save settings" (or Character Swap's), put back after the first
     /// config poll so it wins over the config file like it does at startup.
     saved: Option<SavedSwap>,
+    /// Native own-skeleton protagonist swap (real native ped, skeleton, voice, loadout & cutscene
+    /// safety — mutually exclusive with player-targeting mesh/redirect swaps).
+    protagonist: protagonist_swap::ProtagonistSwap,
+    /// Saved protagonist swap loaded from `g.store()` when `remember = true`.
+    saved_protagonist: Option<(Model, protagonist_swap::VoiceMode)>,
     first_toml_poll: bool,
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
     /// rule saved with Save settings at startup.
@@ -674,6 +680,9 @@ impl FrontendState {
     /// them as an ordinary character, where it can end up overlapping the new one. Draws it
     /// invisible for the length of the swap, and normally again once the player is back.
     fn tick_parked(&mut self, g: &Game<'_>, dt: f32) {
+        if self.protagonist.is_active() {
+            return;
+        }
         self.park_timer -= dt;
         if self.park_timer > 0.0 {
             return;
@@ -1891,6 +1900,15 @@ pub fn register(m: &mut Mod) {
     let prefer_native_mesh = m.setting_bool("native_mesh").unwrap_or(true);
     let (facial_target, facial) = parse_facial_from_mod(m);
     let (body_target, body) = parse_body_from_mod(m);
+    let mut protagonist = protagonist_swap::ProtagonistSwap::default();
+    let cfg_protagonist_model = m
+        .setting(protagonist_swap::CFG_SWAP_KEY)
+        .and_then(|v| parse_protagonist_token(&v));
+    let cfg_protagonist_voice = m
+        .setting(protagonist_swap::CFG_VOICE_KEY)
+        .map(|v| protagonist_swap::VoiceMode::parse(&v))
+        .unwrap_or_default();
+    protagonist.configure_startup(cfg_protagonist_model, cfg_protagonist_voice);
 
     let shared = Rc::new(RefCell::new(FrontendState {
         auto_enable,
@@ -1943,6 +1961,8 @@ pub fn register(m: &mut Mod) {
         fallback_loaded: Vec::new(),
         fallback_instances: Vec::new(),
         saved: None,
+        protagonist,
+        saved_protagonist: None,
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
         entity_dress: None,
@@ -1972,10 +1992,24 @@ pub fn register(m: &mut Mod) {
                 s.auto_enable = saved.enabled;
                 s.saved = Some(saved);
             }
+            if s.remember {
+                if let Some((pm, pv)) = read_saved_protagonist(g) {
+                    s.protagonist.configure_startup(Some(pm), pv);
+                    s.saved_protagonist = Some((pm, pv));
+                    viper::log!(
+                        "model-replacement: loaded saved protagonist swap -> {} (voice={})",
+                        ped_model_label(pm),
+                        pv.as_str()
+                    );
+                }
+            }
             let rules = s.build_runtime_rules();
             s.replacer.set_rules(g, rules);
             if s.auto_enable {
                 s.replacer.set_enabled(g, true);
+            }
+            if s.protagonist.is_enabled() {
+                s.deactivate_conflicting_player_rules(g);
             }
         }
         let tick = st.clone();
@@ -1997,6 +2031,7 @@ pub fn register(m: &mut Mod) {
                 }
             }
             s.tick_vehicle(g);
+            s.protagonist.tick(g);
             s.tick_player_keep(g);
             s.tick_parked(g, dt);
             s.tick_rule_models(g, dt);
@@ -2026,6 +2061,10 @@ pub fn register(m: &mut Mod) {
                                 if let Some(saved) = s.saved.clone() {
                                     let rule = s.saved_config_rule(&saved);
                                     s.rebuild_rules(g, vec![rule], saved.enabled);
+                                }
+                                if let Some((pm, pv)) = s.saved_protagonist {
+                                    s.protagonist.set_voice_mode(g, pv);
+                                    let _ = s.activate_protagonist_swap(g, pm);
                                 }
                             }
                         }
@@ -2069,6 +2108,7 @@ pub fn register(m: &mut Mod) {
         draw_spy::uninstall();
         let mut s = st.borrow_mut();
         s.restore_entity_swaps(g);
+        s.protagonist.shutdown(g);
         s.npcs.restore(g);
         ped_tex::uninstall();
         drawable_guard::uninstall();
@@ -2110,11 +2150,30 @@ pub fn register(m: &mut Mod) {
     let st = shared.clone();
     m.unbound_action("restore_all", move |g| {
         let mut s = st.borrow_mut();
+        s.protagonist.revert(g);
         s.restore_native_swap(g);
         s.restore_entity_swaps(g);
         fallback_d3d12::clear();
         s.replacer.set_enabled(g, false);
         g.notify(&TR.t("notify.restored"))
+    });
+
+    let st = shared.clone();
+    m.unbound_action("protagonist_revert", move |g| {
+        let mut s = st.borrow_mut();
+        s.protagonist.revert(g);
+        g.notify(&TR.t("notify.protagonist_reverted"))
+    });
+
+    let st = shared.clone();
+    m.unbound_action("protagonist_voice", move |g| {
+        let mode = {
+            let mut s = st.borrow_mut();
+            let next = s.protagonist.voice_mode().toggle();
+            s.protagonist.set_voice_mode(g, next);
+            next
+        };
+        g.notify(&TR.f("notify.protagonist_voice", &[("voice", &mode.label())]))
     });
 
     let st = shared.clone();
@@ -2384,8 +2443,76 @@ impl FrontendState {
         }
     }
 
+    /// Returns `true` if `target` can match the player (Jason, Lucia, or the active swapped model).
+    fn target_touches_player(&self, target: &Target) -> bool {
+        let mut models = vec![JASON, LUCIA];
+        if let Some(m) = self.protagonist.active_model().or_else(|| self.protagonist.desired()) {
+            models.push(m);
+        }
+        models.into_iter().any(|m| target.matches_model(m, viper::EntityKind::Ped, None))
+    }
+
+    /// Ensures own-skeleton protagonist swap never collides with a player `.glb`/`.vrm` native mesh
+    /// or a player-targeting archetype redirect (while keeping NPC/vehicle rules running cleanly).
+    fn deactivate_conflicting_player_rules(&mut self, g: &Game<'_>) {
+        self.restore_native_swap(g);
+        fallback_d3d12::clear();
+        if !self.replacer.is_enabled() {
+            return;
+        }
+        let had_conflict = self
+            .replacer
+            .rules()
+            .iter()
+            .any(|r| self.target_touches_player(&r.target));
+        if !had_conflict {
+            return;
+        }
+        let mut kept: Vec<Rule> = Vec::new();
+        for mut r in self.replacer.rules().to_vec() {
+            match &mut r.target {
+                Target::AllPeds { exclude } => {
+                    if !exclude.contains(&JASON) {
+                        exclude.push(JASON);
+                    }
+                    if !exclude.contains(&LUCIA) {
+                        exclude.push(LUCIA);
+                    }
+                    if let Some(m) = self.protagonist.desired() {
+                        if !exclude.contains(&m) {
+                            exclude.push(m);
+                        }
+                    }
+                    kept.push(r);
+                }
+                t if self.target_touches_player(t) => {}
+                _ => kept.push(r),
+            }
+        }
+        let keep_on = !kept.is_empty();
+        self.replacer.set_rules(g, kept);
+        self.replacer.set_enabled(g, keep_on);
+        viper::log!(
+            "model-replacement: cleared conflicting player rule(s) for Protagonist Swap (remaining_rules={})",
+            self.replacer.rules().len()
+        );
+    }
+
+    /// Activates Native Own-Skeleton Protagonist Swap for `model` and resolves player-rule conflicts.
+    fn activate_protagonist_swap(
+        &mut self,
+        g: &Game<'_>,
+        model: Model,
+    ) -> protagonist_swap::SwapRequestOutcome {
+        self.deactivate_conflicting_player_rules(g);
+        self.protagonist.request(g, model)
+    }
+
     /// Makes `rule` the only rule and turns replacement on.
     fn set_primary(&mut self, g: &Game<'_>, rule: Rule) {
+        if self.target_touches_player(&rule.target) && self.protagonist.is_enabled() {
+            let _ = self.protagonist.revert(g);
+        }
         if rule.replacement.is_in_game() {
             self.restore_native_swap(g);
             fallback_d3d12::clear();
@@ -2836,7 +2963,8 @@ impl FrontendState {
 
     /// A kept original this mod hid (not listed as a character to pick).
     fn is_hidden_original(&self, h: ScriptHandle) -> bool {
-        self.swaps.iter().any(|w| w.kept && w.original == h)
+        self.protagonist.original_handle() == Some(h)
+            || self.swaps.iter().any(|w| w.kept && w.original == h)
     }
 }
 
@@ -3036,16 +3164,62 @@ fn parse_legacy_store(text: &str) -> Option<SavedSwap> {
     })
 }
 
+/// Reads the saved Protagonist Swap (model + voice mode) from the mod store, if present.
+fn read_saved_protagonist(g: &Game<'_>) -> Option<(Model, protagonist_swap::VoiceMode)> {
+    let store = g.store();
+    if store.get_bool("swap.saved") != Some(true) {
+        return None;
+    }
+    let raw = store.get(protagonist_swap::STORE_SWAP_KEY)?;
+    let model = parse_protagonist_token(&raw)?;
+    let voice = store
+        .get(protagonist_swap::STORE_VOICE_KEY)
+        .map(|v| protagonist_swap::VoiceMode::parse(&v))
+        .unwrap_or_default();
+    Some((model, voice))
+}
+
+/// Saves the active Protagonist Swap (model + voice mode) to load on startup.
+fn save_protagonist_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
+    let store = g.store();
+    if let Some(m) = s.protagonist.desired() {
+        store.set(protagonist_swap::STORE_SWAP_KEY, format!("0x{:016X}", m.hash()))?;
+        store.set(protagonist_swap::STORE_VOICE_KEY, s.protagonist.voice_mode().as_str())?;
+        store.set(saved::SOURCE_KEY, "save")?;
+        store.set("swap.saved", true)?;
+        store.save()
+    } else {
+        Err(Error::InvalidArgument("no active protagonist swap to save"))
+    }
+}
+
 /// Saves the primary rule (target, replacement and forced clothing) to load on startup. `source`
 /// says who saved it ("save", "copy_nearest"); only those two ever save.
 fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()> {
+    let store = g.store();
+    if let Some(m) = s.protagonist.desired() {
+        store.set(protagonist_swap::STORE_SWAP_KEY, format!("0x{:016X}", m.hash()))?;
+        store.set(protagonist_swap::STORE_VOICE_KEY, s.protagonist.voice_mode().as_str())?;
+    } else {
+        store.remove(protagonist_swap::STORE_SWAP_KEY);
+        store.remove(protagonist_swap::STORE_VOICE_KEY);
+    }
     let Some(rule) = s.replacer.rules().first() else {
+        if s.protagonist.desired().is_some() {
+            store.set(saved::SOURCE_KEY, source)?;
+            store.set("swap.saved", true)?;
+            return store.save();
+        }
         return Err(Error::InvalidArgument("no replacement rule to save"));
     };
     let Some(from) = serialize_target(&rule.target) else {
+        if s.protagonist.desired().is_some() {
+            store.set(saved::SOURCE_KEY, source)?;
+            store.set("swap.saved", true)?;
+            return store.save();
+        }
         return Err(Error::InvalidArgument("a single entity can't be saved as a target"));
     };
-    let store = g.store();
     match &rule.replacement {
         Replacement::InGame { model, clothing } => {
             store.set("swap.to", format!("0x{:016X}", model.hash()))?;
@@ -3091,6 +3265,8 @@ fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     for k in SAVED_KEYS {
         store.remove(k);
     }
+    store.remove(protagonist_swap::STORE_SWAP_KEY);
+    store.remove(protagonist_swap::STORE_VOICE_KEY);
     store.set("swap.saved", false)?;
     store.save()
 }
@@ -3601,7 +3777,20 @@ fn parse_target_token(s: &str) -> Option<Target> {
     parse_model_token(s).map(Target::Model)
 }
 
+fn parse_protagonist_token(s: &str) -> Option<Model> {
+    let t = s.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("none")
+        || t.eq_ignore_ascii_case("vanilla")
+    {
+        return None;
+    }
+    parse_model_token(t)
+}
+
 fn parse_model_token(s: &str) -> Option<Model> {
+    let s = s.trim();
     if s.eq_ignore_ascii_case("jason") {
         return Some(JASON);
     }
@@ -3611,10 +3800,22 @@ fn parse_model_token(s: &str) -> Option<Model> {
     if s.eq_ignore_ascii_case("mandy") {
         return Some(MANDY);
     }
-    if s.eq_ignore_ascii_case("vickie") || s.eq_ignore_ascii_case("vicky") {
+    if s.eq_ignore_ascii_case("vickie") || s.eq_ignore_ascii_case("vicky") || s.eq_ignore_ascii_case("vicki") {
         return Some(VICKIE);
     }
-    parse_hex_or_dec_u64(s).map(Model::from_hash)
+    if let Some(h) = parse_hex_or_dec_u64(s) {
+        return Some(Model::from_hash(h));
+    }
+    if !s.is_empty() {
+        for &(hash, game_name, _, label) in ped_names::NAMED {
+            if (!game_name.is_empty() && game_name.eq_ignore_ascii_case(s))
+                || label.eq_ignore_ascii_case(s)
+            {
+                return Some(Model::from_hash(hash));
+            }
+        }
+    }
+    None
 }
 
 fn parse_items_list(s: &str) -> Vec<Item> {
@@ -4447,6 +4648,23 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     s.facial.pose = s.facial.pose.clamped();
     s.facial.clear_cache();
 
+    if let Some(pv) = get(protagonist_swap::CFG_VOICE_KEY) {
+        s.protagonist.set_voice_mode(g, protagonist_swap::VoiceMode::parse(pv));
+    }
+    if let Some(ps) = get(protagonist_swap::CFG_SWAP_KEY) {
+        let want = parse_protagonist_token(ps);
+        if want != s.protagonist.desired() {
+            match want {
+                Some(m) => {
+                    let _ = s.activate_protagonist_swap(g, m);
+                }
+                None => {
+                    let _ = s.protagonist.revert(g);
+                }
+            }
+        }
+    }
+
     s.glb_opts = opts;
     // Test builds: a selftest command works on the rules it made before (a reload doesn't reset them).
     #[cfg(feature = "selftest")]
@@ -4455,6 +4673,9 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     let keep_rules = false;
     if !keep_rules {
         s.rebuild_rules(g, new_config_rules, enabled);
+        if s.protagonist.is_enabled() {
+            s.deactivate_conflicting_player_rules(g);
+        }
     }
     viper::log!(
         "model-replacement: live reloaded from the config file (enabled={enabled}, rules={}, native_mesh={}, facial={})",
@@ -4564,25 +4785,29 @@ const PAGE_FACIAL: u32 = 11;
 const PAGE_AM_PRESETS: u32 = 12;
 const PAGE_NEARBY: u32 = 13;
 const PAGE_BODY: u32 = 14;
+const PAGE_PROTAGONIST: u32 = 15;
+const PAGE_PROTAGONIST_STORY: u32 = 16;
+const PAGE_PROTAGONIST_ALL_PEDS: u32 = 17;
 
 /// How far "Pick nearby character" looks, in metres.
 const NEARBY_RADIUS: f32 = 30.0;
 
 const MAIN_ENABLED: usize = 0;
-const MAIN_TARGET: usize = 1;
-const MAIN_TO_INGAME: usize = 2;
-const MAIN_TO_GLB: usize = 3;
-const MAIN_CLOTHING: usize = 4;
-const MAIN_GLB_OPTS: usize = 5;
-const MAIN_FACIAL: usize = 6;
-const MAIN_BODY: usize = 7;
-const MAIN_APPLY: usize = 8;
-const MAIN_RESTORE: usize = 9;
-const MAIN_COPY_NEAREST: usize = 10;
-const MAIN_AM_PRESET: usize = 11;
-const MAIN_SAVE: usize = 12;
-const MAIN_REMEMBER: usize = 13;
-const MAIN_CLEAR_SAVED: usize = 14;
+const MAIN_PROTAGONIST: usize = 1;
+const MAIN_TARGET: usize = 2;
+const MAIN_TO_INGAME: usize = 3;
+const MAIN_TO_GLB: usize = 4;
+const MAIN_CLOTHING: usize = 5;
+const MAIN_GLB_OPTS: usize = 6;
+const MAIN_FACIAL: usize = 7;
+const MAIN_BODY: usize = 8;
+const MAIN_APPLY: usize = 9;
+const MAIN_RESTORE: usize = 10;
+const MAIN_COPY_NEAREST: usize = 11;
+const MAIN_AM_PRESET: usize = 12;
+const MAIN_SAVE: usize = 13;
+const MAIN_REMEMBER: usize = 14;
+const MAIN_CLEAR_SAVED: usize = 15;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -4592,6 +4817,10 @@ struct ReplaceMenu {
     /// Every ped model with its label ([`ped_model_label`]).
     all_peds: Vec<(String, Model)>,
     all_vehs: Vec<(String, Model)>,
+    /// Story characters (featured story leads first, then all 350+ story characters).
+    story_peds: Vec<(String, Model)>,
+    /// Filtered story characters on [`PAGE_PROTAGONIST_STORY`].
+    shown_story: Vec<(String, Model)>,
     /// The ped / vehicle models listed on the browse pages (narrowed by their search field).
     shown_peds: Vec<(String, Model)>,
     shown_vehs: Vec<(String, Model)>,
@@ -4859,6 +5088,8 @@ impl ReplaceMenu {
             shared,
             all_peds: Vec::new(),
             all_vehs: Vec::new(),
+            story_peds: Vec::new(),
+            shown_story: Vec::new(),
             shown_peds: Vec::new(),
             shown_vehs: Vec::new(),
             glb_files: Vec::new(),
@@ -5122,10 +5353,14 @@ impl ReplaceMenu {
         } else {
             detail_lbl
         };
+        let protagonist_lbl = s.protagonist.summary_label();
         vec![
             Row::toggle(TR.t("main.enabled"), s.replacer.is_enabled())
                 .detail(active_tag)
                 .description(TR.t("main.enabled_desc")),
+            Row::submenu(TR.t("main.protagonist"))
+                .detail(protagonist_lbl)
+                .description(TR.t("main.protagonist_desc")),
             Row::submenu(TR.t("main.target")).detail(from_lbl).description(TR.t("main.target_desc")),
             Row::submenu(TR.t("main.in_game")).detail(to_lbl.clone()).description(TR.t("main.in_game_desc")),
             Row::submenu(TR.t("main.glb"))
@@ -5227,6 +5462,73 @@ impl ReplaceMenu {
         }
         self.shown_peds = self.all_peds.clone();
         Page::new(page_id, title, ped_rows(&self.shown_peds)).with_search()
+    }
+
+    fn protagonist_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let active_lbl = s.protagonist.summary_label();
+        let voice_lbl = s.protagonist.voice_mode().label();
+        Page::new(
+            PAGE_PROTAGONIST,
+            TR.t("protagonist.title"),
+            vec![
+                Row::submenu(TR.t("protagonist.story_characters"))
+                    .detail(active_lbl)
+                    .description(TR.t("protagonist.story_characters_desc")),
+                Row::submenu(TR.t("protagonist.all_peds"))
+                    .description(TR.t("protagonist.all_peds_desc")),
+                Row::action(TR.t("protagonist.voice"))
+                    .detail(voice_lbl)
+                    .description(TR.t("protagonist.voice_desc")),
+                Row::action(TR.t("protagonist.revert"))
+                    .description(TR.t("protagonist.revert_desc")),
+                Row::action(TR.t("protagonist.save"))
+                    .description(TR.t("protagonist.save_desc")),
+            ],
+        )
+    }
+
+    fn protagonist_story_page(&mut self, g: &Game<'_>) -> Page {
+        if self.story_peds.is_empty() {
+            let live = g.ped_models();
+            self.story_peds = protagonist_swap::story_roster(&live);
+        }
+        self.shown_story = self.story_peds.clone();
+        Page::new(
+            PAGE_PROTAGONIST_STORY,
+            TR.t("protagonist.story_title"),
+            ped_rows(&self.shown_story),
+        )
+        .with_search()
+    }
+
+    fn pick_protagonist(&mut self, g: &Game<'_>, menu: &mut Menu, model: Model) {
+        let label = ped_model_label(model);
+        let outcome = {
+            let mut s = self.shared.borrow_mut();
+            s.activate_protagonist_swap(g, model)
+        };
+        if let Some(p) = menu.page_mut() {
+            if p.id == PAGE_PROTAGONIST_STORY || p.id == PAGE_PROTAGONIST_ALL_PEDS {
+                menu.input(viper::menu::Input::Back);
+            }
+        }
+        if let Some(p) = menu.page_mut() {
+            if p.id == PAGE_PROTAGONIST {
+                *p = self.protagonist_page();
+            }
+        }
+        self.refresh_main(menu);
+        let msg = match outcome {
+            protagonist_swap::SwapRequestOutcome::DeferredInVehicle => {
+                TR.t("notify.protagonist_exit_vehicle")
+            }
+            protagonist_swap::SwapRequestOutcome::Reverted => TR.t("notify.protagonist_reverted"),
+            protagonist_swap::SwapRequestOutcome::Requested => {
+                TR.f("notify.protagonist_swapped", &[("model", &label)])
+            }
+        };
+        let _ = g.notify(&msg);
     }
 
     fn all_vehs_page(&mut self, g: &Game<'_>, page_id: u32, title: String) -> Page {
@@ -5386,6 +5688,9 @@ impl ReplaceMenu {
     fn set_in_game_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, model: Model) -> Result<()> {
         {
             let mut s = self.shared.borrow_mut();
+            if s.target_touches_player(&target) && s.protagonist.is_enabled() {
+                let _ = s.protagonist.revert(g);
+            }
             s.primary_glb_label.clear();
             // A picked character (a single entity) is changed in place by `tick_entity_swap`.
             s.swap_failed = None;
@@ -5400,6 +5705,9 @@ impl ReplaceMenu {
 
     fn set_glb_to(&mut self, g: &Game<'_>, menu: &mut Menu, target: Target, file: &str) -> Result<()> {
         let mut s = self.shared.borrow_mut();
+        if s.target_touches_player(&target) && s.protagonist.is_enabled() {
+            let _ = s.protagonist.revert(g);
+        }
         s.restore_native_swap(g);
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
         let slot_res = s.register_external_mesh(file);
@@ -5479,6 +5787,9 @@ impl MenuHandler for ReplaceMenu {
                 self.shared.borrow_mut().replacer.set_enabled(g, on);
                 self.refresh_main(menu);
             }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_PROTAGONIST } => {
+                menu.push(self.protagonist_page());
+            }
             Event::Selected { page: PAGE_MAIN, row: MAIN_TARGET } => {
                 menu.push(self.target_page());
             }
@@ -5506,6 +5817,7 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_RESTORE } => {
                 let mut s = self.shared.borrow_mut();
+                s.protagonist.revert(g);
                 s.restore_native_swap(g);
                 s.restore_entity_swaps(g);
                 fallback_d3d12::clear();
@@ -5534,8 +5846,80 @@ impl MenuHandler for ReplaceMenu {
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_CLEAR_SAVED } => {
                 clear_saved_state(g)?;
-                self.shared.borrow_mut().saved = None;
+                let mut s = self.shared.borrow_mut();
+                s.saved = None;
+                s.saved_protagonist = None;
+                drop(s);
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
+            }
+
+            // Protagonist Swap (Own Skeleton) submenu
+            Event::Selected { page: PAGE_PROTAGONIST, row } => match row {
+                0 => {
+                    let p = self.protagonist_story_page(g);
+                    menu.push(p);
+                }
+                1 => {
+                    let p = self.all_peds_page(
+                        g,
+                        PAGE_PROTAGONIST_ALL_PEDS,
+                        TR.t("protagonist.all_peds_title"),
+                    );
+                    menu.push(p);
+                }
+                2 => {
+                    let next = {
+                        let mut s = self.shared.borrow_mut();
+                        let next = s.protagonist.voice_mode().toggle();
+                        s.protagonist.set_voice_mode(g, next);
+                        next
+                    };
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.protagonist_page();
+                    }
+                    let _ = g.notify(&TR.f("notify.protagonist_voice", &[("voice", &next.label())]));
+                }
+                3 => {
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        let _ = s.protagonist.revert(g);
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.protagonist_page();
+                    }
+                    self.refresh_main(menu);
+                    let _ = g.notify(&TR.t("notify.protagonist_reverted"));
+                }
+                4 => {
+                    let res = save_protagonist_state(g, &self.shared.borrow());
+                    let msg = match res {
+                        Ok(()) => TR.t("notify.protagonist_saved"),
+                        Err(e) => TR.f("notify.save_failed", &[("error", &e.localized())]),
+                    };
+                    let _ = g.notify(&msg);
+                }
+                _ => {}
+            },
+            Event::Search { page: PAGE_PROTAGONIST_STORY, text } => {
+                self.shown_story = self
+                    .story_peds
+                    .iter()
+                    .filter(|(label, m)| ped_matches(*m, label, "", &text))
+                    .cloned()
+                    .collect();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(ped_rows(&self.shown_story));
+                }
+            }
+            Event::Selected { page: PAGE_PROTAGONIST_STORY, row } => {
+                if let Some(&(_, model)) = self.shown_story.get(row) {
+                    self.pick_protagonist(g, menu, model);
+                }
+            }
+            Event::Selected { page: PAGE_PROTAGONIST_ALL_PEDS, row } => {
+                if let Some(&(_, model)) = self.shown_peds.get(row) {
+                    self.pick_protagonist(g, menu, model);
+                }
             }
 
             // Appearance Menu presets
@@ -5556,7 +5940,10 @@ impl MenuHandler for ReplaceMenu {
             }
 
             // Browse pages: search by name or hash
-            Event::Search { page: PAGE_ALL_PEDS_FROM | PAGE_ALL_PEDS_TO, text } => {
+            Event::Search {
+                page: PAGE_ALL_PEDS_FROM | PAGE_ALL_PEDS_TO | PAGE_PROTAGONIST_ALL_PEDS,
+                text,
+            } => {
                 self.shown_peds = self
                     .all_peds
                     .iter()
@@ -6069,5 +6456,102 @@ mod tests {
         assert!(glb_error_reason(GlbError::TooShort).contains("truncated"));
         assert!(glb_error_reason(GlbError::MissingBinChunk).contains("binary"));
         assert!(glb_error_reason(GlbError::EmptyMesh).contains("triangle"));
+    }
+
+    #[test]
+    fn protagonist_tokens_resolve_story_cast_and_off() {
+        assert_eq!(parse_protagonist_token(""), None);
+        assert_eq!(parse_protagonist_token("off"), None);
+        assert_eq!(parse_protagonist_token("vanilla"), None);
+        assert_eq!(
+            parse_protagonist_token("cs_boobie_ike"),
+            Some(Model::from_hash(0x1AC3_3233_2A7E_7C3F))
+        );
+        assert_eq!(
+            parse_protagonist_token("cs_raul"),
+            Some(Model::from_hash(0x0520_920F_DF95_1443))
+        );
+        assert_eq!(
+            parse_protagonist_token("cs_brian_heder"),
+            Some(Model::from_hash(0xB691_2A80_ED6C_91A8))
+        );
+        assert_eq!(
+            parse_protagonist_token("cs_cal"),
+            Some(Model::from_hash(0x78B2_6FDE_4636_0CD8))
+        );
+        assert_eq!(
+            parse_protagonist_token("cs_drequan"),
+            Some(Model::from_hash(0x7BEC_E054_2858_499B))
+        );
+        assert_eq!(
+            parse_protagonist_token("Boobie Ike"),
+            Some(Model::from_hash(0x1AC3_3233_2A7E_7C3F))
+        );
+        assert_eq!(
+            parse_protagonist_token("0x1AC332332A7E7C3F"),
+            Some(Model::from_hash(0x1AC3_3233_2A7E_7C3F))
+        );
+    }
+
+    #[test]
+    fn all_21_locales_have_protagonist_swap_keys() {
+        const LOCALES: &[(&str, &str)] = &[
+            ("en", include_str!("../i18n/en.toml")),
+            ("es", include_str!("../i18n/es.toml")),
+            ("pt-BR", include_str!("../i18n/pt-BR.toml")),
+            ("fr", include_str!("../i18n/fr.toml")),
+            ("de", include_str!("../i18n/de.toml")),
+            ("it", include_str!("../i18n/it.toml")),
+            ("ru", include_str!("../i18n/ru.toml")),
+            ("pl", include_str!("../i18n/pl.toml")),
+            ("tr", include_str!("../i18n/tr.toml")),
+            ("uk", include_str!("../i18n/uk.toml")),
+            ("nl", include_str!("../i18n/nl.toml")),
+            ("cs", include_str!("../i18n/cs.toml")),
+            ("sv", include_str!("../i18n/sv.toml")),
+            ("da", include_str!("../i18n/da.toml")),
+            ("nb", include_str!("../i18n/nb.toml")),
+            ("fi", include_str!("../i18n/fi.toml")),
+            ("ro", include_str!("../i18n/ro.toml")),
+            ("hu", include_str!("../i18n/hu.toml")),
+            ("el", include_str!("../i18n/el.toml")),
+            ("id", include_str!("../i18n/id.toml")),
+            ("vi", include_str!("../i18n/vi.toml")),
+        ];
+        const REQUIRED: &[&str] = &[
+            "main.protagonist",
+            "main.protagonist_desc",
+            "protagonist.title",
+            "protagonist.off",
+            "protagonist.summary_active",
+            "protagonist.summary_pending",
+            "protagonist.story_characters",
+            "protagonist.story_characters_desc",
+            "protagonist.story_title",
+            "protagonist.all_peds",
+            "protagonist.all_peds_desc",
+            "protagonist.all_peds_title",
+            "protagonist.voice",
+            "protagonist.voice_desc",
+            "protagonist.voice_protagonist",
+            "protagonist.voice_target",
+            "protagonist.revert",
+            "protagonist.revert_desc",
+            "protagonist.save",
+            "protagonist.save_desc",
+            "notify.protagonist_swapped",
+            "notify.protagonist_reverted",
+            "notify.protagonist_exit_vehicle",
+            "notify.protagonist_voice",
+            "notify.protagonist_saved",
+            "notify.protagonist_failed",
+        ];
+        assert_eq!(LOCALES.len(), 21);
+        for &(lang, text) in LOCALES {
+            for &key in REQUIRED {
+                let needle = alloc::format!("{key} = \"");
+                assert!(text.contains(&needle), "locale {lang} missing key {key}");
+            }
+        }
     }
 }

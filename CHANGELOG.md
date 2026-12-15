@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.0
+
+- **New: Protagonist Swap (Own Skeleton)** — play as any of GTA VI's **350+ Story Characters** (or any of the ~2,700 ped models in the game) with their **real native `CPed` body, `crSkeleton`, height, proportions, and default outfit** instead of stretching meshes onto Jason's or Lucia's rig!
+  - **Full Protagonist Gameplay Preserved**: Transfers player control via GTA VI's native `CHANGE_PLAYER_PED` so combat, weapon wheel, cover, melee, driving, swimming, climbing, phone, HUD, map/radar, wanted level, stamina, and focus work seamlessly.
+  - **Bidirectional Weapons, Ammo, Armor & Vitals Transfer**: Snapshots and restores all carried weapons, carried ammo, magazine clips, currently held weapon, body armor, health, and max health on swap — and syncs newly collected weapons/ammo back to Jason/Lucia on revert or cutscene handoff.
+  - **Live Voice Selection (`Keep Protagonist Voice` vs `Target Character Voice`)**: Signature-verified integration with GTA VI's `audSpeechAudioEntity` voice slot lets you keep Jason's / Lucia's native voice bank or switch live to the target character's own voice without respawning.
+  - **Mission, Cutscene, Respawn & Switch Safety**: Automatically restores your original protected Jason / Lucia ped the moment a cutscene starts and cleanly re-applies your swapped character afterwards; recovers cleanly from death / hospital respawn, protagonist switches (`Jason <-> Lucia`), vehicle exits, and save/load.
+  - **Full Browsable Story Characters Roster**: Available both in the **F8 in-game menu** (`Protagonist Swap (Own Skeleton) -> Story Characters...` & `All Ped Models...`, both searchable) and in the **Launcher UI** (`viper_model_replacement.ui.html`) with featured story leads at the top, instant search across all 357 story characters, custom hash/name input, voice toggle, instant **Revert to Vanilla**, and session persistence (`Remember rules between sessions`).
+  - **Clean Precedence**: Mutually exclusive with player-targeting `.glb`/`.vrm` avatars and player archetype redirects (while keeping NPC/vehicle rules running cleanly) so meshes never conflict or explode.
+  - **21-Language Localization**: All new menus, toggles, and notifications translated across all 21 `i18n/` locales.
+
 ## v0.3.24
 
 - **Fixed: custom `.glb` / `.vrm` native meshes shattered under Vodka (and any GPU-shadowed runtime).**

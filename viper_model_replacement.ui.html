@@ -691,6 +691,98 @@
     border-top: 1px solid var(--border);
   }
   .custom-row .field { flex: 1; }
+  /* Protagonist Swap (Own Skeleton) card */
+  .protag-card {
+    background: var(--surface);
+    border: 1px solid rgba(34, 211, 238, 0.28);
+    border-radius: 13px;
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .protag-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .protag-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .protag-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  .protag-sub { font-size: 11.5px; color: var(--text-dim); }
+  .protag-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .protag-search-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .protag-search {
+    flex: 1;
+    min-width: 180px;
+    background: rgba(12, 15, 25, 0.85);
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }
+  .protag-search:focus { border-color: var(--cyan); }
+  .protag-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    gap: 7px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .protag-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(12, 15, 25, 0.72);
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+    transition: all 0.12s ease;
+  }
+  .protag-chip:hover { border-color: var(--cyan); background: rgba(34, 211, 238, 0.1); }
+  .protag-chip.active {
+    border-color: var(--pink);
+    background: linear-gradient(135deg, rgba(255, 62, 138, 0.2), rgba(255, 154, 68, 0.16));
+  }
+  .protag-chip-name {
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    width: 100%;
+  }
+  .protag-chip-id {
+    font-size: 10px;
+    color: var(--text-muted);
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    width: 100%;
+  }
+  .protag-count { font-size: 11px; color: var(--text-muted); }
 </style>
 </head>
 <body>
@@ -718,6 +810,36 @@
         <button type="button" class="icon-pill" id="disableBtn" title="Use the original models from the next game launch. To change models while you play, open the mod's menu in game (F8 by default).">Restore</button>
         <button type="button" class="btn-save" id="applyBtn" title="Save these replacements for the next game launch. The launcher closes while you play: to change models in game, open the mod's menu (F8 by default).">&#9889; Apply</button>
       </div>
+    </div>
+
+    <div class="protag-card" id="protagCard">
+      <div class="protag-head">
+        <div class="protag-title-wrap">
+          <span class="protag-title">Protagonist Swap (Own Skeleton)</span>
+          <span class="facial-badge muted" id="protagBadge">Vanilla Jason / Lucia</span>
+        </div>
+        <button type="button" class="icon-pill" id="protagRevertBtn" title="Switch back to vanilla Jason / Lucia">Revert to Vanilla</button>
+      </div>
+      <div class="protag-sub">Play as any GTA VI story character or ped with their real native body, skeleton, height, weapons, voice option, and cutscene protection.</div>
+      <div class="protag-controls">
+        <div class="seg-row">
+          <span class="seg-label">Voice</span>
+          <div class="seg-group" id="protagVoiceGroup">
+            <button type="button" class="seg-btn active" data-voice="protagonist">Keep Protagonist Voice</button>
+            <button type="button" class="seg-btn" data-voice="target">Target Character Voice</button>
+          </div>
+        </div>
+        <div class="seg-group" id="protagFilterGroup">
+          <button type="button" class="seg-btn active" data-filter="featured">Featured Cast</button>
+          <button type="button" class="seg-btn" data-filter="all">All Story (357)</button>
+        </div>
+      </div>
+      <div class="protag-search-row">
+        <input id="protagSearch" type="text" class="protag-search" placeholder="Search story characters by name, cs_* name, or 0x... hash..." />
+        <button type="button" class="icon-pill" id="protagCustomBtn">Use Hash / Name</button>
+        <span class="protag-count" id="protagCount"></span>
+      </div>
+      <div class="protag-grid" id="protagGrid"></div>
     </div>
 
     <div class="rules" id="rulesHost"></div>
@@ -816,6 +938,8 @@
         <div class="field"><label for="key_restore_all">Restore All</label><input id="key_restore_all" type="text" class="mono" placeholder="unbound" /></div>
         <div class="field"><label for="key_status">Status</label><input id="key_status" type="text" class="mono" placeholder="unbound" /></div>
         <div class="field"><label for="key_copy_nearest">Copy Nearest NPC</label><input id="key_copy_nearest" type="text" class="mono" placeholder="unbound" /></div>
+        <div class="field"><label for="key_protagonist_revert">Revert Protagonist</label><input id="key_protagonist_revert" type="text" class="mono" placeholder="unbound" /></div>
+        <div class="field"><label for="key_protagonist_voice">Toggle Protagonist Voice</label><input id="key_protagonist_voice" type="text" class="mono" placeholder="unbound" /></div>
       </div>
     </div>
   </div>
@@ -1627,10 +1751,103 @@ const ARMY = {
   veh_shader: 7,
   veh_hide_alt: true,
 };
+const STORY_ROSTER = [{"h":"0x1AC332332A7E7C3F","id":"cs_boobie_ike","l":"Boobie Ike","f":1},{"h":"0xB6912A80ED6C91A8","id":"cs_brian_heder","l":"Brian Heder","f":1},{"h":"0x78B26FDE46360CD8","id":"cs_cal","l":"Cal","f":1},{"h":"0x7BECE0542858499B","id":"cs_drequan","l":"Dre'Quan","f":1},{"h":"0x0520920FDF951443","id":"cs_raul","l":"Raul","f":1},{"h":"0x83B2F7D66155D398","id":"cs_nastydimez_baelux","l":"Nastydimez Baelux","f":1},{"h":"0x607D06DA3E308A2C","id":"cs_nastydimez_roxyrashad","l":"Nastydimez Roxyrashad","f":1},{"h":"0x95460BFDB3907738","id":"cs_mandy","l":"Mandy","f":1},{"h":"0x63073D1EE4A0783A","id":"cs_vicki","l":"Vicki","f":1},{"h":"0x02DF496E0482EB58","id":"cs_lori_heder","l":"Lori Heder","f":1},{"h":"0x0FEB4E18559AAB0E","id":"cs_big_mike","l":"Big Mike","f":1},{"h":"0x1210D94BBFEF7B56","id":"cs_diego_lamora","l":"Diego Lamora","f":1},{"h":"0x05E34E142A69AB81","id":"cs_mendez","l":"Mendez","f":1},{"h":"0x014AEF1483635512","id":"cs_luis","l":"Luis","f":1},{"h":"0x0FD35875F1E1407E","id":"cs_floyd_martin","l":"Floyd Martin","f":1},{"h":"0x7D5C1964D94F2D9D","id":"cs_abe_gonzales","l":"Abe Gonzales","f":0},{"h":"0xF9B2513AFA3DB54C","id":"cs_abel","l":"Abel","f":0},{"h":"0x82C9B1297F82B78F","id":"cs_alex","l":"Alex","f":0},{"h":"0xE51C07D47574E857","id":"cs_ali","l":"Ali","f":0},{"h":"0x04531AD4B3DB3B07","id":"cs_alicia","l":"Alicia","f":0},{"h":"0xD37303220D88BA9F","id":"0xD37303220D88BA9F","l":"Alvan West","f":0},{"h":"0xE7E014D482974E05","id":"cs_anchor_bartender","l":"Anchor Bartender","f":0},{"h":"0xE9648A99E2870F62","id":"cs_andrea","l":"Andrea","f":0},{"h":"0x8A7A70E96C6F56A8","id":"cs_andres_deleon","l":"Andres Deleon","f":0},{"h":"0x479C8A2EACCFEA5B","id":"cs_andrew_node","l":"Andrew Node","f":0},{"h":"0xF2E14BD4FCEBB54F","id":"cs_andy","l":"Andy","f":0},{"h":"0x0870A89DFBAA8DE1","id":"cs_annabelle","l":"Annabelle","f":0},{"h":"0x9221B6C002EC9C96","id":"0x9221B6C002EC9C96","l":"Arlo Williams","f":0},{"h":"0x777CBB613758B97D","id":"cs_arnica","l":"Arnica","f":0},{"h":"0xFF74081FCEC5D72F","id":"0xFF74081FCEC5D72F","l":"Arnold Rubio","f":0},{"h":"0x3E0FB17676E56192","id":"cs_artim","l":"Artim","f":0},{"h":"0x78B503738907CE36","id":"cs_aussie","l":"Aussie","f":0},{"h":"0x34E708A23009DDB6","id":"cs_bailey","l":"Bailey","f":0},{"h":"0xDA23469A7CD6714B","id":"cs_bailey_moore","l":"Bailey Moore","f":0},{"h":"0x7591E3692BC9A4F6","id":"cs_bar_dancer","l":"Bar Dancer","f":0},{"h":"0x4CBCEFED00B8E852","id":"cs_beau_carson","l":"Beau Carson","f":0},{"h":"0xA1049361F5E5884C","id":"cs_beefslap","l":"Beefslap","f":0},{"h":"0x9CBA6E69C5500518","id":"cs_beelzebub","l":"Beelzebub","f":0},{"h":"0x074E5B7C2BA09F0F","id":"cs_belinda_harrington","l":"Belinda Harrington","f":0},{"h":"0xEA6FAF33F6C82D0C","id":"cs_benedict_halifax","l":"Benedict Halifax","f":0},{"h":"0x9A81FC5197334865","id":"cs_benicio_banda","l":"Benicio Banda","f":0},{"h":"0x2B7C732FAAC1D224","id":"cs_bert","l":"Bert","f":0},{"h":"0xE80FCCC0D913FF5F","id":"cs_bianca_celestino","l":"Bianca Celestino","f":0},{"h":"0xD6883F2119D3CF93","id":"cs_billy","l":"Billy","f":0},{"h":"0xE6CBA91C740FAA34","id":"cs_bj","l":"BJ","f":0},{"h":"0x40BE76D2B3922BDB","id":"cs_bledar","l":"Bledar","f":0},{"h":"0x80A5A1F395CFDB51","id":"cs_bones","l":"Bones","f":0},{"h":"0xF7BA14742E80440A","id":"cs_boobie_driver","l":"Boobie Driver","f":0},{"h":"0x68BE9C1D2205D56E","id":"0x68BE9C1D2205D56E","l":"Bradley Watt","f":0},{"h":"0xDA412F9F920173BC","id":"cs_bret_vogel","l":"Bret Vogel","f":0},{"h":"0x9E6EA7CB5629A1D7","id":"cs_brian_bradley","l":"Brian Bradley","f":0},{"h":"0x6A5A1E6A82D9B48C","id":"cs_briana","l":"Briana","f":0},{"h":"0xAE7427EFBA89977F","id":"0xAE7427EFBA89977F","l":"Brinley","f":0},{"h":"0xE66626E84E96A617","id":"cs_brittney_billysgang","l":"Brittney Billysgang","f":0},{"h":"0x665AA07977360262","id":"cs_buck_wilder","l":"Buck Wilder","f":0},{"h":"0xA742D56542B22AEA","id":"cs_bud","l":"Bud","f":0},{"h":"0xB2883D6FED9568B5","id":"0xB2883D6FED9568B5","l":"Buddy Krever","f":0},{"h":"0x1F43AFCF42AF58B2","id":"cs_burim","l":"Burim","f":0},{"h":"0x93953B7A07999C07","id":"cs_bush","l":"Bush","f":0},{"h":"0x6D38AC5FA336CDDA","id":"cs_cal_sister","l":"Cal Sister","f":0},{"h":"0x9848B1FDD0FE7391","id":"cs_cameron","l":"Cameron","f":0},{"h":"0xEBC26226A6AC6C9E","id":"cs_camila_fuentes","l":"Camila Fuentes","f":0},{"h":"0xC1719ACF71254022","id":"cs_carter_abbott","l":"Carter Abbott","f":0},{"h":"0x326C6B5FFBC242A2","id":"cs_cass","l":"Cass","f":0},{"h":"0xAE4ACCBF83946854","id":"cs_castro","l":"Castro","f":0},{"h":"0x81D06B37B96821F6","id":"cs_catfish","l":"Catfish","f":0},{"h":"0x2FE64DEA52DC13EB","id":"cs_cecilia_richardson","l":"Cecilia Richardson","f":0},{"h":"0x5E8E3F07B8965F5A","id":"cs_cellerica_cassie","l":"Cellerica Cassie","f":0},{"h":"0x7F842B0070D1575E","id":"cs_cellerica_jenna","l":"Cellerica Jenna","f":0},{"h":"0x1A27D83833E23B98","id":"cs_cellerica_lauren","l":"Cellerica Lauren","f":0},{"h":"0x852E7064E03C2D7F","id":"cs_cellerica_megan","l":"Cellerica Megan","f":0},{"h":"0xD0BD2689FB60CC6E","id":"cs_cellerica_natalie","l":"Cellerica Natalie","f":0},{"h":"0x7D475B7131A025B2","id":"cs_cerise","l":"Cerise","f":0},{"h":"0xE5871D63E02803C6","id":"cs_cesar_navarro","l":"Cesar Navarro","f":0},{"h":"0x7E0DB2343C7D2777","id":"cs_charles_ferbrache","l":"Charles Ferbrache","f":0},{"h":"0x01FF96CDDAA6B347","id":"0x01FF96CDDAA6B347","l":"Chart Bachelor","f":0},{"h":"0x92279AD0CDCF18F0","id":"0x92279AD0CDCF18F0","l":"Chart Bestman","f":0},{"h":"0xC943394E40491572","id":"cs_chart_friend","l":"Chart Friend","f":0},{"h":"0x0273B6861BEE4F7B","id":"cs_chester","l":"Chester","f":0},{"h":"0x979140B54D3C357B","id":"cs_chester_fuller","l":"Chester Fuller","f":0},{"h":"0x8BD6AE01E53B0733","id":"0x8BD6AE01E53B0733","l":"Chris Cranford","f":0},{"h":"0xBE3DFBE5E49A3B8D","id":"cs_chuck","l":"Chuck","f":0},{"h":"0x5F14D4ACF62F4D01","id":"cs_cisco_billysgang","l":"Cisco Billysgang","f":0},{"h":"0x4754418711B410C1","id":"cs_club_vip_guest","l":"Club VIP Guest","f":0},{"h":"0xFDA25A7241A2F335","id":"cs_connie_gardner","l":"Connie Gardner","f":0},{"h":"0x2BEBCC7A03E6177A","id":"cs_construction_boss","l":"Construction Boss","f":0},{"h":"0x300908822906A50C","id":"cs_courtney","l":"Courtney","f":0},{"h":"0xE4E6C1229DE1FF1F","id":"cs_courtney_maypole","l":"Courtney Maypole","f":0},{"h":"0x0C11C6FBA9C2772E","id":"cs_cryptonut","l":"Cryptonut","f":0},{"h":"0x1FE69E3D06CFD711","id":"cs_cuban_shopkeeper","l":"Cuban Shopkeeper","f":0},{"h":"0xC2102A73EA3491B8","id":"cs_cullen","l":"Cullen","f":0},{"h":"0x7FC4F554EAF56172","id":"cs_danny","l":"Danny","f":0},{"h":"0xFF4643A0DDD8FA46","id":"cs_dante_fresh","l":"Dante Fresh","f":0},{"h":"0xF86525C8B70A3672","id":"cs_dardan","l":"Dardan","f":0},{"h":"0xDB5B5948A15DECEA","id":"cs_darianna","l":"Darianna","f":0},{"h":"0xDA51D9D76A9C8CB1","id":"cs_dave","l":"Dave","f":0},{"h":"0x16EF8D8FBB7F364E","id":"0x16EF8D8FBB7F364E","l":"Dealergoon Joe","f":0},{"h":"0x9F1EA99D70037EDB","id":"0x9F1EA99D70037EDB","l":"Dealergoon Milton","f":0},{"h":"0x1658EFE04FFBAD08","id":"cs_delights_bartender","l":"Delights Bartender","f":0},{"h":"0x96D92D9F2D39D637","id":"cs_delights_bouncer","l":"Delights Bouncer","f":0},{"h":"0x4A7DC1C221686FA7","id":"cs_delights_dj","l":"Delights DJ","f":0},{"h":"0x3544D53F5E91B166","id":"0x3544D53F5E91B166","l":"Deputy Giordano","f":0},{"h":"0x25639BB3D981E7D1","id":"cs_dick_pic","l":"Dick Pic","f":0},{"h":"0x16B4875F57C40913","id":"cs_dimensional_jumper","l":"Dimensional Jumper","f":0},{"h":"0xDFD6736EAE43BE37","id":"cs_dirtycop_01","l":"Dirty cop #2","f":0},{"h":"0x1BEA588ACACF75AD","id":"cs_dirtycop_02","l":"Dirty cop #3","f":0},{"h":"0x23A7832683914DDC","id":"cs_dj_pretzel","l":"DJ Pretzel","f":0},{"h":"0xA35FA194C4F0EB23","id":"cs_dj_sj_manager","l":"DJ Sj Manager","f":0},{"h":"0xBB8132D80F85861B","id":"cs_dj_tipdollaz","l":"DJ TipDollaz","f":0},{"h":"0x2B0C04BE04A78598","id":"cs_dodo_steve","l":"Dodo Steve","f":0},{"h":"0x1EA232F940B6CA08","id":"cs_donatello_assistant","l":"Donatello Assistant","f":0},{"h":"0x9FC8A0398122A316","id":"0x9FC8A0398122A316","l":"Donatello Lambrini","f":0},{"h":"0x83F67AB793458094","id":"cs_donnie","l":"Donnie","f":0},{"h":"0xC2BDC94330BA6E27","id":"cs_dook","l":"Dook","f":0},{"h":"0x3294430CA07D09DF","id":"cs_dorean","l":"Dorean","f":0},{"h":"0xAEC5DB22DADB208D","id":"cs_douche","l":"Douche","f":0},{"h":"0xE9DE170957DE53D4","id":"cs_doug","l":"Doug","f":0},{"h":"0x8D3C013202AE605D","id":"cs_dr_ray_dangelo","l":"Dr Ray Dangelo","f":0},{"h":"0x89A8C70FDD1586B4","id":"cs_dr_bill","l":"Dr. Bill","f":0},{"h":"0xED445A06288453DE","id":"cs_dr_merle","l":"Dr. Merle","f":0},{"h":"0x0F5D064738F8C03E","id":"cs_dumpster","l":"Dumpster","f":0},{"h":"0x9778D5251724F0BC","id":"cs_dunk","l":"Dunk","f":0},{"h":"0xD2BE373AECA72031","id":"cs_dwnply","l":"DWNPLY","f":0},{"h":"0x07F303F56853E280","id":"cs_dylan_mac","l":"Dylan Mac","f":0},{"h":"0xD3263019B60A28D1","id":"cs_ej_billysgang","l":"EJ Billysgang","f":0},{"h":"0x4FE4325A8E0EE0A4","id":"cs_elonzo","l":"Elonzo","f":0},{"h":"0x76EA8FAE9274D7CB","id":"cs_emelda","l":"Emelda","f":0},{"h":"0xD1BDD587D901B9C0","id":"cs_emilio_rayos","l":"Emilio Rayos","f":0},{"h":"0x56788E205EFA6C5B","id":"cs_enrique_romero","l":"Enrique Romero","f":0},{"h":"0x84484AADB4CD7370","id":"0x84484AADB4CD7370","l":"Erin Henshaw","f":0},{"h":"0x8D5DAF70F32CAC46","id":"cs_erjon","l":"Erjon","f":0},{"h":"0xA7832C67CBFB22DE","id":"cs_ernesto","l":"Ernesto","f":0},{"h":"0x0F449C920C32C876","id":"0x0F449C920C32C876","l":"Evelyn Andrews","f":0},{"h":"0x8D6042705E8ADD98","id":"cs_fabi","l":"Fabi","f":0},{"h":"0x8AF7967D74B6EC24","id":"cs_fabien_larouche","l":"Fabien Larouche","f":0},{"h":"0x3A0C8CAA6D5F5243","id":"0x3A0C8CAA6D5F5243","l":"Facetat","f":0},{"h":"0xC0E7588F4EBEC5F4","id":"0xC0E7588F4EBEC5F4","l":"Farmer Ronny","f":0},{"h":"0x43192BCCFBD93D93","id":"cs_farmer_wendy","l":"Farmer Wendy","f":0},{"h":"0xB530F1D8BEA1BB96","id":"cs_felipe","l":"Felipe","f":0},{"h":"0xBB49149E2D33CDE9","id":"0xBB49149E2D33CDE9","l":"Fire Marshal","f":0},{"h":"0xA1E0CA1796094E61","id":"0xA1E0CA1796094E61","l":"Firewitch","f":0},{"h":"0x74DC65CFC258BE43","id":"cs_florencio","l":"Florencio","f":0},{"h":"0xA09A5736ADFBF1CC","id":"cs_francisco_delgado","l":"Francisco Delgado","f":0},{"h":"0xE4C1BF3F1BC25AB6","id":"cs_frank","l":"Frank","f":0},{"h":"0x0A6895FE9887E668","id":"0x0A6895FE9887E668","l":"Frankie Delight","f":0},{"h":"0x3C19DC56336CA738","id":"cs_freddie","l":"Freddie","f":0},{"h":"0x078CC8019E6F59CC","id":"cs_gabriel","l":"Gabriel","f":0},{"h":"0xFA11175EA847539D","id":"cs_gil_reynolds","l":"Gil Reynolds","f":0},{"h":"0xFC9A08357559795F","id":"cs_giorgio_gallo","l":"Giorgio Gallo","f":0},{"h":"0xB9D1BE201391D350","id":"cs_guillerma","l":"Guillerma","f":0},{"h":"0x89A812A4B73AF802","id":"cs_gustavo_herrera","l":"Gustavo Herrera","f":0},{"h":"0x709EA845FC7B481C","id":"cs_hammerlady","l":"Hammer Lady","f":0},{"h":"0x9011E026190E714D","id":"cs_hank","l":"Hank","f":0},{"h":"0x084BA629739E70C7","id":"0x084BA629739E70C7","l":"Hannah Garcia","f":0},{"h":"0x5835503DE0F4F32E","id":"cs_harvey_adams","l":"Harvey Adams","f":0},{"h":"0x349B33985FEEC9F7","id":"0x349B33985FEEC9F7","l":"Heather Crowe","f":0},{"h":"0xC5D1FA60FF5A277F","id":"cs_herbert_watson","l":"Herbert Watson","f":0},{"h":"0x1360AE277E105942","id":"cs_hitman","l":"Hitman","f":0},{"h":"0x17660B207FCE35BA","id":"cs_hollow_earther","l":"Hollow Earther","f":0},{"h":"0x5EBD679A8F559A8B","id":"cs_homeowner","l":"Homeowner","f":0},{"h":"0xEE5DD294D2928521","id":"cs_hotel_bartender","l":"Hotel Bartender","f":0},{"h":"0x741252EF75311613","id":"cs_hotel_playboy","l":"Hotel Playboy","f":0},{"h":"0x4EDD1941144EC65B","id":"cs_hotel_squatter","l":"Hotel Squatter","f":0},{"h":"0xD8731427EBEAE732","id":"cs_hotel_widow","l":"Hotel Widow","f":0},{"h":"0xCA39E7145C2EC584","id":"0xCA39E7145C2EC584","l":"Hotelwoman","f":0},{"h":"0x786E1DE3563A0615","id":"cs_ian_billysgang","l":"Ian Billysgang","f":0},{"h":"0x13D342F8316A7992","id":"0x13D342F8316A7992","l":"Ines Denis","f":0},{"h":"0x3524C5FD812F19AC","id":"cs_influencer_python","l":"Influencer Python","f":0},{"h":"0x2B08683B167608FB","id":"cs_iris","l":"Iris","f":0},{"h":"0x5759723834DB9660","id":"cs_isabella","l":"Isabella","f":0},{"h":"0x40E0E49A387FCABB","id":"cs_jacki","l":"Jacki","f":0},{"h":"0x2E4F667A9D1B7DFA","id":"cs_jackson_strap","l":"Jackson Strap","f":0},{"h":"0xFFC7A298FA5E0088","id":"cs_jada_watts","l":"Jada Watts","f":0},{"h":"0xFCF77EDD716046EB","id":"cs_jalen_wang","l":"Jalen Wang","f":0},{"h":"0x13D35083C674335A","id":"cs_janet","l":"Janet","f":0},{"h":"0x925D0FE954ABF111","id":"cs_janice","l":"Janice","f":0},{"h":"0xC8AD120985B78ED9","id":"cs_jasir","l":"Jasir","f":0},{"h":"0x4B7141805EFB05E7","id":"cs_jaylah","l":"Jaylah","f":0},{"h":"0x8D8EAD865B4F77AD","id":"cs_jeff","l":"Jeff","f":0},{"h":"0x3540F0744E04D1E1","id":"cs_jeremy","l":"Jeremy","f":0},{"h":"0x72D28C71DBB149E0","id":"0x72D28C71DBB149E0","l":"Jermaine Dukes","f":0},{"h":"0x1B40CBE9B70A631B","id":"cs_jerry_turner","l":"Jerry Turner","f":0},{"h":"0x522007F2E2D2E61D","id":"cs_jess","l":"Jess","f":0},{"h":"0x3C8873A0ACCDAB46","id":"0x3C8873A0ACCDAB46","l":"Jimmy De Santa","f":0},{"h":"0x90C2E5675897EE6A","id":"0x90C2E5675897EE6A","l":"Joe Lannuzzi","f":0},{"h":"0xCEB6A4F38C4B2053","id":"cs_joey","l":"Joey","f":0},{"h":"0xB512E72938A8C9D5","id":"0xB512E72938A8C9D5","l":"Joey Rackett","f":0},{"h":"0x3476B4C63CCBBCFD","id":"cs_jordan","l":"Jordan","f":0},{"h":"0x6A562FC9F3674628","id":"0x6A562FC9F3674628","l":"Jose Bermudez","f":0},{"h":"0xF137511DFD7B98EB","id":"cs_judd_beavan","l":"Judd Beavan","f":0},{"h":"0x459C419416AF4DEE","id":"cs_julia_pena","l":"Julia Pena","f":0},{"h":"0x34171362B670A572","id":"cs_justin_tipman","l":"Justin Tipman","f":0},{"h":"0xD52B14AB471F5EB6","id":"cs_kai","l":"Kai","f":0},{"h":"0x7FCE5ACD0EA927B3","id":"cs_kamal","l":"Kamal","f":0},{"h":"0xF04E30C86AED4EDB","id":"cs_karim","l":"Karim","f":0},{"h":"0xC109B0FCFA934AE2","id":"cs_kat","l":"Kat","f":0},{"h":"0xFF2C0BAFF73F3582","id":"cs_kat_baby","l":"Kat Baby","f":0},{"h":"0x73DAF6954737F08F","id":"cs_kd","l":"KD","f":0},{"h":"0x96D3EA1D9B866484","id":"0x96D3EA1D9B866484","l":"Kenny Brewster","f":0},{"h":"0xB42A05C22F1BC892","id":"cs_kent_andrews","l":"Kent Andrews","f":0},{"h":"0x7836E06DB44B1C9A","id":"cs_kent_paul","l":"Kent Paul","f":0},{"h":"0xA27C3730945B0C1C","id":"cs_kenton_rees","l":"Kenton Rees","f":0},{"h":"0x16F8FB4CF8AED8A0","id":"cs_keys_barber","l":"Keys Barber","f":0},{"h":"0x950486B816120A73","id":"cs_keys_lady","l":"Keys Lady","f":0},{"h":"0x6C5FD6938DB610F8","id":"cs_kiki_turner","l":"Kiki Turner","f":0},{"h":"0x0E60896E7DE02D39","id":"cs_kordell_grant","l":"Kordell Grant","f":0},{"h":"0xF096E6B4AAD30EC3","id":"cs_kyle","l":"Kyle","f":0},{"h":"0x4C602B0FD4B9212B","id":"cs_kyle_monster","l":"Kyle Monster","f":0},{"h":"0x97EB860B08D7BFB4","id":"0x97EB860B08D7BFB4","l":"Lance the Dancer","f":0},{"h":"0x5D695AD7FA3BD255","id":"cs_lavaughn","l":"Lavaughn","f":0},{"h":"0xBA9458B2C1AD3E81","id":"cs_lc_racer_01","l":"Lc Racer #2","f":0},{"h":"0x6811406FFB4ED77E","id":"cs_lc_racer_02","l":"Lc Racer #3","f":0},{"h":"0x7E80B1CC6FDC679F","id":"cs_lc_racer_03","l":"Lc Racer #4","f":0},{"h":"0xE1568E303CD26FE5","id":"cs_lc_racer_04","l":"Lc Racer #5","f":0},{"h":"0x21CE21B0DD9129C8","id":"cs_lc_racer_05","l":"Lc Racer #6","f":0},{"h":"0x6C1989B9B5883E1B","id":"cs_lc_racer_06","l":"Lc Racer #7","f":0},{"h":"0xD075224EF5F90F74","id":"cs_lc_racer_contact","l":"Lc Racer Contact","f":0},{"h":"0x3982C0C6DD7E540C","id":"0x3982C0C6DD7E540C","l":"Leif Aland","f":0},{"h":"0xA7424D94DA17BA53","id":"cs_levi","l":"Levi","f":0},{"h":"0xEF81C48F4BD40ADD","id":"cs_lexy_campbell","l":"Lexy Campbell","f":0},{"h":"0x6B45E865A639048D","id":"0x6B45E865A639048D","l":"Li Chong","f":0},{"h":"0x1C4A3E594E017A28","id":"0x1C4A3E594E017A28","l":"Liliana Saavedra","f":0},{"h":"0xDA3D607F0CD55424","id":"cs_linda","l":"Linda","f":0},{"h":"0xEFCFD42B948E15C3","id":"cs_liquid_wilson","l":"Liquid Wilson","f":0},{"h":"0x78B204605BA13D15","id":"cs_little_sal","l":"Little Sal","f":0},{"h":"0x4CB45E275795D02A","id":"cs_liz_jackson","l":"Liz Jackson","f":0},{"h":"0xFA190CF18324A6F2","id":"cs_lorena_caminos","l":"Lorena Caminos","f":0},{"h":"0x62C9FB89039F1429","id":"cs_lucia_dad","l":"Lucia Dad","f":0},{"h":"0x67BDB9CC6A2F38BD","id":"0x67BDB9CC6A2F38BD","l":"Lucky the Dancer","f":0},{"h":"0x1624E1A96E07BB8E","id":"cs_maleek_rivers","l":"Maleek Rivers","f":0},{"h":"0xD7138B58D997BDB9","id":"cs_mam_matthews","l":"Mam Matthews","f":0},{"h":"0xCC12CB6F1BF64EE7","id":"cs_mangrove_hunter","l":"Mangrove Hunter","f":0},{"h":"0xF1E441649D940C24","id":"cs_manny_muscles","l":"Manny Muscles","f":0},{"h":"0x6FBCD3781C5FD4D0","id":"cs_manuel","l":"Manuel","f":0},{"h":"0x9E284887CDD94A13","id":"cs_marcel","l":"Marcel","f":0},{"h":"0x0A231E3CF60FEC44","id":"cs_marco","l":"Marco","f":0},{"h":"0x319748DE90CE237C","id":"cs_mario_the_dancer","l":"Mario The Dancer","f":0},{"h":"0x74501E287A8C33DA","id":"0x74501E287A8C33DA","l":"Marissa Tercio","f":0},{"h":"0xA01EAB7069631E79","id":"cs_marlon_clay","l":"Marlon Clay","f":0},{"h":"0x55D97BB83A6A9710","id":"cs_marta_ruiz","l":"Marta Ruiz","f":0},{"h":"0x514AC8CD0E5A255B","id":"cs_marv_carpenter","l":"Marv Carpenter","f":0},{"h":"0x16B8C33402F3DDC5","id":"cs_maryam_ansari","l":"Maryam Ansari","f":0},{"h":"0xFAF32683CB50D0E1","id":"cs_mason_hughes","l":"Mason Hughes","f":0},{"h":"0xE344F3E3EDE0DC42","id":"cs_mattia","l":"Mattia","f":0},{"h":"0x3F6F7EC69874889A","id":"cs_merman","l":"Merman","f":0},{"h":"0xAC322D97811B1901","id":"cs_mia_caminos","l":"Mia Caminos","f":0},{"h":"0x22EC86050BBF5E5D","id":"cs_mike_jimenez","l":"Mike Jimenez","f":0},{"h":"0xED6158D43A843656","id":"cs_missy","l":"Missy","f":0},{"h":"0x46A101CE3B499DEC","id":"cs_mister_mangrove","l":"Mister Mangrove","f":0},{"h":"0xA4F2F61A85B44D1A","id":"cs_mo_organizer","l":"Mo Organizer","f":0},{"h":"0x3E7B2BD347F8EBC5","id":"cs_mommy","l":"Mommy","f":0},{"h":"0x79E5A5477516F1E9","id":"cs_monalisa","l":"Monalisa","f":0},{"h":"0xAC9C64FD18F2D324","id":"cs_mud_puke","l":"Mud Puke","f":0},{"h":"0x861397138549E858","id":"cs_mx_organizer","l":"Mx Organizer","f":0},{"h":"0x2A48446C69F9D5FA","id":"cs_naked_john","l":"Naked John","f":0},{"h":"0x833A37C28AF1C140","id":"cs_nancy_buchanan","l":"Nancy Buchanan","f":0},{"h":"0x51BB15FE764813B4","id":"0x51BB15FE764813B4","l":"Nate Bozer","f":0},{"h":"0x6DE3FCE7BB060BFD","id":"cs_nick_dejunco","l":"Nick Dejunco","f":0},{"h":"0x2D01873C887F0976","id":"cs_nicole","l":"Nicole","f":0},{"h":"0xDC81117A423193D2","id":"cs_noah","l":"Noah","f":0},{"h":"0x08E0A12EAD79FF7F","id":"0x08E0A12EAD79FF7F","l":"Nolan Crockett","f":0},{"h":"0x2E7FC7FECE246C89","id":"cs_null","l":"Null","f":0},{"h":"0x81379303F4ECADD1","id":"cs_omar_dawoud","l":"Omar Dawoud","f":0},{"h":"0x312801A48B34C518","id":"0x312801A48B34C518","l":"Out of Towner","f":0},{"h":"0x8F452476FE52D30E","id":"cs_papa_audacity","l":"Papa Audacity","f":0},{"h":"0xCE2C08B13D84309F","id":"cs_parole_officer","l":"Parole Officer","f":0},{"h":"0x6E4EEF2F33F41EEB","id":"cs_party_exassist","l":"Party Exassist","f":0},{"h":"0x643CBE8ADDDC9C02","id":"cs_percy","l":"Percy","f":0},{"h":"0xB39A608110A56C9D","id":"cs_pete_galecki","l":"Pete Galecki","f":0},{"h":"0x068490B0DFF2CD9C","id":"cs_petra_navarro","l":"Petra Navarro","f":0},{"h":"0xEB357E38621B8C2E","id":"0xEB357E38621B8C2E","l":"Phil Cassidy","f":0},{"h":"0x862A1F6FA33996DF","id":"0x862A1F6FA33996DF","l":"Phil Jr.","f":0},{"h":"0x935557B34F8C5685","id":"cs_pianist","l":"Pianist","f":0},{"h":"0xB1F37F6DA0F3B21D","id":"cs_pilot_pete","l":"Pilot Pete","f":0},{"h":"0xDFED216B39D75100","id":"cs_pilot_smuggler","l":"Pilot Smuggler","f":0},{"h":"0x932F1943F1AF2247","id":"cs_pisswasser_nein","l":"Pisswasser Nein","f":0},{"h":"0xDC05A04BC981F1F5","id":"cs_pooch","l":"Pooch","f":0},{"h":"0x229FC8CADF672D36","id":"cs_pool_shark","l":"Pool Shark","f":0},{"h":"0xEAC9AC776ADC479A","id":"cs_president_russo","l":"President Russo","f":0},{"h":"0x60C2ED33168CA0AB","id":"cs_pricilla_pace","l":"Pricilla Pace","f":0},{"h":"0x95FDE9269319160E","id":"0x95FDE9269319160E","l":"Raina Koleva","f":0},{"h":"0x021677E295606662","id":"cs_randy_kozlov","l":"Randy Kozlov","f":0},{"h":"0x802A4242F58999E5","id":"cs_raymond","l":"Raymond","f":0},{"h":"0x8E62D2355B0825DD","id":"cs_rhonda","l":"Rhonda","f":0},{"h":"0xAFE577CB43D52A4B","id":"cs_ricardo_diaz","l":"Ricardo Diaz","f":0},{"h":"0xCCFFC6CA24EC3DE3","id":"cs_ricky_billysgang","l":"Ricky Billysgang","f":0},{"h":"0x416789C687BFC390","id":"cs_ricky_miller","l":"Ricky Miller","f":0},{"h":"0x86A6F8559532C11B","id":"cs_rita","l":"Rita","f":0},{"h":"0xF21B7DB3C98F9A00","id":"cs_rob_car_salesman","l":"Rob Car Salesman","f":0},{"h":"0x8C3490CCB950FAAF","id":"cs_rocky_chavez","l":"Rocky Chavez","f":0},{"h":"0x53F68F5128B70123","id":"0x53F68F5128B70123","l":"Rolo Cristobal","f":0},{"h":"0x5C5D85649D68D72E","id":"0x5C5D85649D68D72E","l":"Roman Olson","f":0},{"h":"0xFC8B0D7F53E843CD","id":"cs_roscoe","l":"Roscoe","f":0},{"h":"0x0C84ABA1DA98953E","id":"cs_rosebud","l":"Rosebud","f":0},{"h":"0x8845AC59A56697FA","id":"cs_rosella_gallo","l":"Rosella Gallo","f":0},{"h":"0x0067870D24445E05","id":"cs_royce","l":"Royce","f":0},{"h":"0x584EAEA2D799D824","id":"cs_runthagauntlet","l":"RunThaGauntlet","f":0},{"h":"0x5D040BC4A4CFCE56","id":"cs_sam_billysgang","l":"Sam Billysgang","f":0},{"h":"0x6B9599B1BFD25C45","id":"cs_sam_the_bookie","l":"Sam The Bookie","f":0},{"h":"0x3746F6D0A9F151E2","id":"cs_sandy","l":"Sandy","f":0},{"h":"0x426320035851F59A","id":"cs_santiago_lamora","l":"Santiago Lamora","f":0},{"h":"0x8F229052DC6956C0","id":"cs_santino","l":"Santino","f":0},{"h":"0x7EAC36DEBE2A9A58","id":"cs_savon","l":"Savon","f":0},{"h":"0x30F602CD4A502DB8","id":"cs_scarlet_sun","l":"Scarlet Sun","f":0},{"h":"0xA26C1CAF0F256B67","id":"0xA26C1CAF0F256B67","l":"Sebastian Nunez","f":0},{"h":"0x138D0FAD85DE3DE1","id":"cs_selina","l":"Selina","f":0},{"h":"0x99DF084451BA8313","id":"cs_senators_assistant","l":"Senators Assistant","f":0},{"h":"0xF80F6F17B225274A","id":"cs_shane","l":"Shane","f":0},{"h":"0xE4D48E328CA57B92","id":"cs_shanese","l":"Shanese","f":0},{"h":"0xDEC54E65A54EC670","id":"0xDEC54E65A54EC670","l":"Shanika Chong","f":0},{"h":"0x127697F2C4B78F64","id":"cs_shannon_long","l":"Shannon Long","f":0},{"h":"0xF46EB42F183DD48B","id":"cs_shirley_baker","l":"Shirley Baker","f":0},{"h":"0x62318D82E9889B89","id":"cs_skinny","l":"Skinny","f":0},{"h":"0xCCC9F72EB8F17FBE","id":"cs_sparky","l":"Sparky","f":0},{"h":"0x41D87A3F4D3870EC","id":"cs_sprunk_worker","l":"Sprunk Worker","f":0},{"h":"0x9D23A0D3048B6BDE","id":"cs_statewide_attorney","l":"Statewide Attorney","f":0},{"h":"0x8B25FB11BCA90835","id":"cs_stefanie","l":"Stefanie","f":0},{"h":"0x5CD55589D7427C79","id":"cs_swamp_witch","l":"Swamp Witch","f":0},{"h":"0x866AF8FDD10EB866","id":"cs_sweat_juicy","l":"Sweat Juicy","f":0},{"h":"0x4C705A0AB29A91FF","id":"cs_tal_bu","l":"Tal Bu","f":0},{"h":"0x5780ABBEB2542BD8","id":"cs_tal_dj_bd","l":"Tal DJ Bd","f":0},{"h":"0x6C0884DAF00C83F0","id":"cs_tal_dj_sj","l":"Tal DJ Sj","f":0},{"h":"0x4B5B3483DC519808","id":"cs_tal_kb","l":"Tal Kb","f":0},{"h":"0xB946CB1AE368E75F","id":"cs_tal_sk","l":"Tal Sk","f":0},{"h":"0xB4F612524ED9E2FB","id":"cs_tal_sr","l":"Tal Sr","f":0},{"h":"0x4568010501D960A9","id":"cs_terro","l":"Terro","f":0},{"h":"0x47552309E06E00EB","id":"cs_the_hitman","l":"The Hitman","f":0},{"h":"0x8A44009E1F112BE0","id":"cs_the_president","l":"The President","f":0},{"h":"0x68EB4CBE3033B00F","id":"0x68EB4CBE3033B00F","l":"Theimmigrator","f":0},{"h":"0x693D0F612E97A026","id":"cs_theo","l":"Theo","f":0},{"h":"0xF912FE88A463C443","id":"cs_thiago","l":"Thiago","f":0},{"h":"0x44B2F41FDDB4734B","id":"cs_todd_bancroft","l":"Todd Bancroft","f":0},{"h":"0xEB3501A66F8452CE","id":"cs_trailer_flipper","l":"Trailer Flipper","f":0},{"h":"0xE10558767EC539C2","id":"cs_tyler","l":"Tyler","f":0},{"h":"0x5CFAFD8AF4307F63","id":"0x5CFAFD8AF4307F63","l":"Tyrone Havenall","f":0},{"h":"0x62052CE2A2E08B1C","id":"cs_tyrone_russo","l":"Tyrone Russo","f":0},{"h":"0x193DE05CAD8D5822","id":"css_ufoara_m_00","l":"Ufoara M","f":0},{"h":"0x4D7DEA5EACF496AC","id":"css_ufoara_m_01","l":"Ufoara M #2","f":0},{"h":"0x096F5C5E520DEC14","id":"css_ufoara_m_02","l":"Ufoara M #3","f":0},{"h":"0x93C2CF3838498DD7","id":"cs_valentina","l":"Valentina","f":0},{"h":"0xA1CB1F3B634536DA","id":"cs_vanessa","l":"Vanessa","f":0},{"h":"0xD3993191EAB01790","id":"0xD3993191EAB01790","l":"Vinny Capsik","f":0},{"h":"0x18CFE8DEEB846F47","id":"cs_viper","l":"Viper","f":0},{"h":"0xA3747638CB2DB98B","id":"cs_vypertec","l":"Vypertec","f":0},{"h":"0xFE7A811A27EA69A5","id":"cs_wade_howard","l":"Wade Howard","f":0},{"h":"0xE06F4C6C886BAA9C","id":"cs_watchdealer","l":"Watch Dealer","f":0},{"h":"0x91C022B6A00AAF95","id":"cs_wax","l":"Wax","f":0},{"h":"0xA4C56BEC88263A0F","id":"cs_wesley_simmons","l":"Wesley Simmons","f":0},{"h":"0x76596606902DA9B0","id":"cs_wyman","l":"Wyman","f":0},{"h":"0x45786D24EDAB10D3","id":"0x45786D24EDAB10D3","l":"Y Valet Svr","f":0},{"h":"0x62F4988DC9E3215F","id":"cs_yago_jimenez","l":"Yago Jimenez","f":0},{"h":"0x473B27CB891444AC","id":"cs_yasmani_cabrera","l":"Yasmani Cabrera","f":0},{"h":"0x10998CCAD8ECAA4C","id":"cs_yolanda","l":"Yolanda","f":0},{"h":"0xC4EA666D0ED24750","id":"cs_yvonne","l":"Yvonne","f":0},{"h":"0x045AC109D9567A91","id":"cs_zach","l":"Zach","f":0},{"h":"0x8382622E13384057","id":"cs_zaria_luckett","l":"Zaria Luckett","f":0},{"h":"0xE83F85303D56C1D2","id":"cs_zeek","l":"Zeek","f":0}];
+const protagState = { swap: "", voice: "protagonist", filter: "featured", query: "" };
+
+function findStoryEntry(token) {
+  const t = String(token || "").trim().toLowerCase();
+  if (!t || t === "off" || t === "none" || t === "vanilla") return null;
+  return STORY_ROSTER.find((c) => c.id.toLowerCase() === t || c.h.toLowerCase() === t || c.l.toLowerCase() === t) || null;
+}
+
+function renderProtagUI() {
+  const badge = $("protagBadge");
+  const cur = String(protagState.swap || "").trim();
+  const matched = findStoryEntry(cur);
+  if (!cur || ["off", "none", "vanilla"].includes(cur.toLowerCase())) {
+    badge.textContent = "Vanilla Jason / Lucia";
+    badge.className = "facial-badge muted";
+  } else {
+    badge.textContent = matched ? `${matched.l} (Own Skeleton)` : `${cur} (Own Skeleton)`;
+    badge.className = "facial-badge active";
+  }
+
+  $("protagVoiceGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.voice === protagState.voice);
+  });
+  $("protagFilterGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.filter === protagState.filter);
+  });
+
+  const q = protagState.query.trim().toLowerCase();
+  const list = STORY_ROSTER.filter((c) => {
+    if (q) {
+      return c.l.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || c.h.toLowerCase().includes(q);
+    }
+    return protagState.filter === "all" || c.f === 1;
+  });
+
+  $("protagCount").textContent = `${list.length} / ${STORY_ROSTER.length}`;
+  const grid = $("protagGrid");
+  grid.innerHTML = "";
+  const curLow = cur.toLowerCase();
+  for (const c of list.slice(0, 120)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = curLow && (c.id.toLowerCase() === curLow || c.h.toLowerCase() === curLow);
+    btn.className = "protag-chip" + (isAct ? " active" : "");
+    btn.title = `${c.l} (${c.id} / ${c.h})`;
+    btn.innerHTML = `<span class="protag-chip-name"></span><span class="protag-chip-id"></span>`;
+    btn.querySelector(".protag-chip-name").textContent = c.l;
+    btn.querySelector(".protag-chip-id").textContent = c.id;
+    btn.addEventListener("click", () => {
+      protagState.swap = c.id;
+      renderProtagUI();
+      saveSettings(true, undefined, true);
+    });
+    grid.appendChild(btn);
+  }
+}
+
+function initProtagUI() {
+  $("protagVoiceGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      protagState.voice = btn.dataset.voice;
+      renderProtagUI();
+      saveSettings(true, undefined, true);
+    });
+  });
+  $("protagFilterGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      protagState.filter = btn.dataset.filter;
+      renderProtagUI();
+    });
+  });
+  $("protagSearch").addEventListener("input", (e) => {
+    protagState.query = e.target.value || "";
+    renderProtagUI();
+  });
+  $("protagCustomBtn").addEventListener("click", () => {
+    const v = ($("protagSearch").value || "").trim();
+    if (!v) return;
+    const hit = findStoryEntry(v);
+    protagState.swap = hit ? hit.id : v;
+    renderProtagUI();
+    saveSettings(true, undefined, true);
+  });
+  $("protagRevertBtn").addEventListener("click", () => {
+    protagState.swap = "";
+    renderProtagUI();
+    saveSettings(true, undefined, true);
+  });
+  renderProtagUI();
+}
+
 const MANAGED_KEYS = new Set([
   "enabled", "remember", "from", "to", "model_outfit", "rules", "scale", "z_offset", "rig", "shadow",
   "max_distance", "base_slot", "hide_original", "skip_in_vehicle", "occlusion_cull", "native_mesh",
-  "facial_target", "facial_preset", "facial_additive", "apply_seq", "debug", ...Object.keys(ARMY),
+  "facial_target", "facial_preset", "facial_additive", "protagonist_swap", "protagonist_voice",
+  "apply_seq", "debug", ...Object.keys(ARMY),
 ]);
 let extraMod = {};
 
@@ -1651,6 +1868,12 @@ function applyState(parsed) {
   $("key_restore_all").value = keys.restore_all || "";
   $("key_status").value = keys.status || "";
   $("key_copy_nearest").value = keys.copy_nearest || "";
+  $("key_protagonist_revert").value = keys.protagonist_revert || "";
+  $("key_protagonist_voice").value = keys.protagonist_voice || "";
+  protagState.swap = mod.protagonist_swap !== undefined ? String(mod.protagonist_swap).trim() : "";
+  const rawPv = mod.protagonist_voice !== undefined ? String(mod.protagonist_voice).trim().toLowerCase() : "protagonist";
+  protagState.voice = rawPv === "target" ? "target" : "protagonist";
+  renderProtagUI();
 
   $("scale").value = mod.scale !== undefined ? String(mod.scale) : "1.0";
   $("z_offset").value = mod.z_offset !== undefined ? String(mod.z_offset) : "-1.0";
@@ -1703,7 +1926,7 @@ function applyState(parsed) {
 
 function collectParsed() {
   const keys = { menu: ($("key_menu").value || "F8").trim() };
-  for (const [k, id] of [["toggle", "key_toggle"], ["restore_all", "key_restore_all"], ["status", "key_status"], ["copy_nearest", "key_copy_nearest"]]) {
+  for (const [k, id] of [["toggle", "key_toggle"], ["restore_all", "key_restore_all"], ["status", "key_status"], ["copy_nearest", "key_copy_nearest"], ["protagonist_revert", "key_protagonist_revert"], ["protagonist_voice", "key_protagonist_voice"]]) {
     const v = $(id).value.trim();
     if (v) keys[k] = v;
   }
@@ -1743,6 +1966,8 @@ function collectParsed() {
     mod[s.key] = Number((facialState.values[s.key] || 0).toFixed(2));
   }
   mod.facial_additive = Boolean(facialState.additive);
+  mod.protagonist_swap = protagState.swap || "";
+  mod.protagonist_voice = protagState.voice || "protagonist";
 
   return { keys, mod };
 }
@@ -1817,6 +2042,7 @@ $("debug").addEventListener("change", () => saveSettings(true));
 $("applyBtn").addEventListener("click", () => saveSettings(false, true, true));
 $("disableBtn").addEventListener("click", () => saveSettings(false, false, true));
 
+initProtagUI();
 initFacialUI();
 renderRules();
 if (window.viperMod) {
