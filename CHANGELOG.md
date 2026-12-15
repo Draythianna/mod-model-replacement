@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.24
+
+- **Fixed: custom `.glb` / `.vrm` native meshes shattered under Vodka (and any GPU-shadowed runtime).**
+  - In-place writes and restores for ped and vehicle vertex and meshlet buffers (`install_multi`, single-part `install`, `restore`, `native_vb_test`, and `native_vehicle`) now take and release a write lock (`map_flags = 2`) through RAGE9's own `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` (`tex_lock` / `tex_unlock`) functions instead of writing raw CPU RAM without notifying the runtime.
+  - This ensures runtimes that keep GPU VRAM shadows of static vertex/meshlet buffers (such as Vodka / `larp-gpu`) re-upload the modified vertex and meshlet bytes to VRAM when the lock closes, instead of indexing stale stock geometry with the new channel offsets and meshlet headers (VIper ccc29904, fixes #3).
+
 ## v0.3.23
 
 - **Fixed: VRChat `.vrm` and complex `.glb` avatars rejected as "invalid .glb / .vrm mesh".**
