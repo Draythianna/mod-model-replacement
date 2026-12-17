@@ -2301,6 +2301,8 @@ pub fn register(m: &mut Mod) {
         let tick = st.clone();
         let mut probed_native = false;
         let mut probe_delay = 3.0f32;
+        // Step markers for the first few frames after the start-up probe, so a hang names its step.
+        let mut trace_frames = 0u8;
         g.every(0, move |g| {
             let mut s = tick.borrow_mut();
             let dt = 1.0 / 60.0;
@@ -2308,23 +2310,35 @@ pub fn register(m: &mut Mod) {
                 probe_delay -= dt;
                 if probe_delay <= 0.0 {
                     probed_native = true;
+                    trace_frames = 4;
                     if let Ok(me) = g.player() {
                         viper::bone_rig::BoneRig::log_skeleton(&me);
                         if s.prefer_native_mesh {
                             viper::native_mesh::probe_ped(g, &me);
                         }
                     }
+                    viper::log!("model-replacement: step: start-up probe finished");
                 }
             }
-            s.tick_vehicle(g);
-            s.protagonist.tick(g);
-            s.tick_player_keep(g);
-            s.tick_parked(g, dt);
-            s.tick_rule_models(g, dt);
-            s.tick_entity_swap(g);
-            s.tick_swaps(g);
-            s.tick_lipsync(g);
-            s.npcs.tick(g);
+            let trace = trace_frames > 0;
+            macro_rules! step {
+                ($name:literal, $e:expr) => {{
+                    if trace {
+                        viper::log!(concat!("model-replacement: step: ", $name));
+                    }
+                    $e;
+                }};
+            }
+            step!("tick_vehicle", s.tick_vehicle(g));
+            step!("protagonist", s.protagonist.tick(g));
+            step!("tick_player_keep", s.tick_player_keep(g));
+            step!("tick_parked", s.tick_parked(g, dt));
+            step!("tick_rule_models", s.tick_rule_models(g, dt));
+            step!("tick_entity_swap", s.tick_entity_swap(g));
+            step!("tick_swaps", s.tick_swaps(g));
+            step!("tick_lipsync", s.tick_lipsync(g));
+            step!("npcs", s.npcs.tick(g));
+            trace_frames = trace_frames.saturating_sub(1);
             for note in model_file::take_notes() {
                 let _ = g.notify(&note);
             }
@@ -2358,6 +2372,9 @@ pub fn register(m: &mut Mod) {
                 }
                 s.first_toml_poll = false;
             }
+            if trace {
+                viper::log!("model-replacement: step: checking the player's draw handler");
+            }
             let (has_live_ped, has_components) = match g.player() {
                 Ok(me) => {
                     let dh = viper::native_mesh::ped_draw_handler(&me);
@@ -2376,11 +2393,19 @@ pub fn register(m: &mut Mod) {
                 has_live_ped,
                 has_components,
             );
+            if trace {
+                viper::log!(
+                    "model-replacement: step: launch gate settled={world_settled} (live ped={has_live_ped}, components={has_components})"
+                );
+            }
             let native_active = if world_settled {
                 s.tick_native_mesh(g)
             } else {
                 false
             };
+            if trace {
+                viper::log!("model-replacement: step: native swap tick done (active={native_active})");
+            }
             let ped_glb_waiting_native = s.prefer_native_mesh
                 && !world_settled
                 && matches!(
