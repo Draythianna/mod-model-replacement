@@ -53,7 +53,7 @@ pub const fn select_backend(host_scene3d_available: bool) -> RendererBackend {
     }
 }
 
-/// Returns `true` if `name` has a `.glb` or `.vrm` extension (case-insensitive).
+/// Returns `true` if `name` has a `.glb`, `.vrm` or `.fbx` extension (case-insensitive).
 #[inline]
 pub fn has_external_mesh_extension(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -61,7 +61,7 @@ pub fn has_external_mesh_extension(name: &str) -> bool {
         return false;
     }
     let tail = &bytes[bytes.len() - 4..];
-    tail.eq_ignore_ascii_case(b".glb") || tail.eq_ignore_ascii_case(b".vrm")
+    tail.eq_ignore_ascii_case(b".glb") || tail.eq_ignore_ascii_case(b".vrm") || tail.eq_ignore_ascii_case(b".fbx")
 }
 
 // -------------------------------------------------------------------------------------------------

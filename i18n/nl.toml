@@ -76,6 +76,7 @@ label.browse_models = "mods/models/ doorbladeren"
 rig.rigid = "Star"
 rig.humanoid = "Mensachtig 6 botten"
 rig.quadruped = "Viervoeter galop"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} model"

@@ -76,6 +76,7 @@ label.browse_models = "Bläddra i mods/models/"
 rig.rigid = "Stel"
 rig.humanoid = "Människolik 6 ben"
 rig.quadruped = "Fyrfoting galopp"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} modell"

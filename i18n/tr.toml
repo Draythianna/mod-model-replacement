@@ -76,6 +76,7 @@ label.browse_models = "mods/models/ klasörüne göz at"
 rig.rigid = "Sabit"
 rig.humanoid = "İnsansı 6 kemik"
 rig.quadruped = "Dört ayaklı dörtnala"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} model"

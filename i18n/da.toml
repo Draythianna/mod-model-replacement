@@ -76,6 +76,7 @@ label.browse_models = "Gennemse mods/models/"
 rig.rigid = "Stiv"
 rig.humanoid = "Humanoid 6 knogler"
 rig.quadruped = "Firbenet galop"
+rig.skeleton = "Skeleton (live bones)"
 
 # Hvem en regel udskifter.
 target.models.one = "{count} model"

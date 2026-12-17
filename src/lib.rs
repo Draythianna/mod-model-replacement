@@ -36,7 +36,7 @@ use viper::appearance::{Item, Outfit};
 use viper::facial::{FacialController, FacialPose, FacialPreset};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::replace::{
-    self, ForcedClothing, MeshSpec, ModelReplacer, Replacement, Rule, Target, DEFAULT_BASE_SLOT,
+    self, ForcedClothing, MeshSpec, ModelReplacer, Replacement, Rule, Target, DEFAULT_BASE_SLOT, NO_BONE_RIG,
 };
 use viper::scene3d::{self, AnimRig};
 use viper::schedule::Flow;
@@ -46,6 +46,7 @@ use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHan
 mod activity;
 mod body_shape;
 mod draw_spy;
+mod fbx;
 #[allow(dead_code)]
 mod drawable_guard;
 mod fallback_d3d12;
@@ -69,7 +70,7 @@ fn glb_error_reason(e: viper::glb::GlbError) -> &'static str {
     use viper::glb::GlbError;
     match e {
         GlbError::TooShort => "file is truncated or incomplete (.glb/.vrm)",
-        GlbError::BadMagic => "not a binary .glb/.vrm file (re-export as .glb, not .fbx/.gltf)",
+        GlbError::BadMagic => "not a binary .glb/.vrm file (.gltf is not supported; an .fbx is converted automatically, so if this is an .fbx the conversion failed: see the log)",
         GlbError::UnsupportedVersion => "unsupported GLB version (needs glTF 2.0)",
         GlbError::MissingJsonChunk => "GLB is missing its JSON header chunk",
         GlbError::InvalidJson => "GLB JSON metadata is corrupt or invalid UTF-8",
@@ -128,7 +129,33 @@ const PRESETS: &[(&str, Model)] = &[
     ("Vickie", VICKIE),
 ];
 
-const SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00, 3.00, 3.60, 4.20];
+/// Scale steps in the F8 menu. The small ones are for models built in centimetres (0.01 turns a
+/// 158 cm-tall model into a 1.58 m one).
+const SCALE_STEPS: &[f32] = &[
+    0.01, 0.02, 0.05, 0.10, 0.25, 0.50, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00, 3.00, 3.60, 4.20,
+];
+/// Smallest / largest `scale` accepted from the config file, the menu and the saved settings.
+const MIN_GLB_SCALE: f32 = 0.001;
+const MAX_GLB_SCALE: f32 = 50.0;
+
+/// The step after `cur` in `steps`: the next one when `cur` is one of them (wrapping), otherwise
+/// the first one above `cur` (so a hand-written `scale = "0.03"` goes to 0.05, not back to 1.0).
+fn next_step(steps: &[f32], cur: f32) -> f32 {
+    let tol = (cur.abs() * 0.02).max(0.0005);
+    if let Some(i) = steps.iter().position(|&v| (v - cur).abs() <= tol) {
+        return steps[(i + 1) % steps.len()];
+    }
+    steps.iter().copied().find(|&v| v > cur).unwrap_or(steps[0])
+}
+
+/// `scale` for display: two decimals, three below 0.1 so 0.01 / 0.005 don't both read "0.01x".
+fn fmt_scale(v: f32) -> String {
+    if v < 0.1 {
+        format!("{v:.3}x")
+    } else {
+        format!("{v:.2}x")
+    }
+}
 const Z_OFFSET_STEPS: &[f32] = &[-1.20, -1.00, -0.95, -0.50, 0.00, 0.50];
 const SHADOW_STEPS: &[Option<f32>] = &[None, Some(0.62), Some(1.35)];
 
@@ -1194,7 +1221,7 @@ impl FrontendState {
                 }
             }
             v.restore_all();
-            let full = replace::resolve_glb_path(&path);
+            let full = replace::resolve_glb_path(&model_file::prepare(&path));
             let Ok(bytes) = model_file::read(&full, "vehicle glb") else {
                 v.glb = None;
                 return;
@@ -1445,7 +1472,7 @@ impl FrontendState {
             Replacement::ExternalMeshPool(specs) => (
                 from_lbl,
                 TR.n("label.glb_pool", cnt(specs.len()), &[]),
-                format!("{:.2}x / {}", self.glb_opts.scale, rig_label(self.glb_opts.rig)),
+                format!("{} / {}", fmt_scale(self.glb_opts.scale), glb_rig_label(&self.glb_opts)),
             ),
         }
     }
@@ -1457,6 +1484,8 @@ impl FrontendState {
     /// hooks so the native mesh path runs with zero D3D12 hook interference. The overlay fallback
     /// is only installed lazily if native mesh refuses the model or `native_mesh = false`.
     fn register_external_mesh(&mut self, path: &str, defer_fallback: bool) -> Result<u32> {
+        // An .fbx is loaded through its converted .glb.
+        let path = &model_file::prepare(path);
         if fallback_raster::select_backend(scene3d::is_available())
             == fallback_raster::RendererBackend::HostScene3d
         {
@@ -1524,6 +1553,7 @@ impl FrontendState {
     /// (it has no animation of its own: without the rig the model would stand in its bind pose).
     /// `rig = "none"` (rigid) keeps the mesh in one piece.
     fn attach_bone_rig(&mut self, path: &str, opts: &GlbDefaults, spec: MeshSpec) -> MeshSpec {
+        let path = &model_file::prepare(path);
         let wanted = opts.skeleton || (self.using_fallback_renderer && opts.rig != AnimRig::None);
         if !wanted {
             return spec;
@@ -1605,18 +1635,70 @@ impl FrontendState {
         out
     }
 
-    fn sync_glb_opts_to_primary(&mut self) {
+    /// Applies the model options from the menu (`glb_opts`) to what is already on screen.
+    ///
+    /// Three places hold a copy of the options, and all of them must follow the menu:
+    /// * the config rule (`config_rules`): the in-game (native) mesh swap reads its scale and
+    ///   height from it when it is built, so it must be rebuilt after a change;
+    /// * the overlay rule's `MeshSpec`, which keeps its skeleton rig (`bone_rig`): rebuilding the
+    ///   spec from scratch used to drop the rig, so any menu change froze the model;
+    /// * the rig itself, which is built for one scale, so a new scale needs a new rig.
+    fn sync_glb_opts_to_primary(&mut self, g: &Game<'_>) {
+        let opts = self.glb_opts.clone();
+        if let Some(ConfigRule::ExternalGlb { opts: o, .. }) = self.config_rules.first_mut() {
+            *o = opts.clone();
+        }
+        // The native swap is built once per ped and model; drop it so the next tick rebuilds it
+        // with the new options (and forget an earlier failure: the options may have caused it).
+        if self.native_swap.is_some() {
+            self.restore_native_swap(g);
+        }
+        self.native_swap_failed_ped = None;
+
+        // Overlay rule: (slot, for_vehicle, old rig, old scale) per spec, read first because the
+        // rig is rebuilt through `&mut self`.
+        let mut old: Vec<(u32, bool, u32, f32)> = Vec::new();
+        let pooled = match self.replacer.rules().first() {
+            Some(rule) => {
+                let for_vehicle = matches!(rule.target, Target::AllVehicles { .. });
+                match &rule.replacement {
+                    Replacement::ExternalMesh(spec) => {
+                        old.push((spec.slot, for_vehicle, spec.bone_rig, spec.scale));
+                        false
+                    }
+                    Replacement::ExternalMeshPool(specs) => {
+                        old.extend(specs.iter().map(|sp| (sp.slot, for_vehicle, sp.bone_rig, sp.scale)));
+                        true
+                    }
+                    Replacement::InGame { .. } => return,
+                }
+            }
+            None => return,
+        };
+        let label = self.primary_glb_label.clone();
+        let wants_rig = opts.skeleton || (self.using_fallback_renderer && opts.rig != AnimRig::None);
+        let mut specs: Vec<MeshSpec> = Vec::with_capacity(old.len());
+        for (slot, for_vehicle, old_rig, old_scale) in old {
+            let mut spec = opts.to_spec(slot, for_vehicle);
+            if for_vehicle || !wants_rig {
+                // No rig wanted: rigid (the rig is only ever attached to peds).
+            } else if !pooled && !label.is_empty() && (old_rig == NO_BONE_RIG || old_scale != opts.scale) {
+                spec = self.attach_bone_rig(&label, &opts, spec);
+            } else {
+                spec.bone_rig = old_rig;
+            }
+            specs.push(spec);
+        }
         if let Some(rule) = self.replacer.rules_mut().first_mut() {
-            let for_vehicle = matches!(rule.target, Target::AllVehicles { .. });
             match &mut rule.replacement {
                 Replacement::ExternalMesh(spec) => {
-                    let slot = spec.slot;
-                    *spec = self.glb_opts.to_spec(slot, for_vehicle);
+                    if let Some(n) = specs.pop() {
+                        *spec = n;
+                    }
                 }
-                Replacement::ExternalMeshPool(specs) => {
-                    for spec in specs.iter_mut() {
-                        let slot = spec.slot;
-                        *spec = self.glb_opts.to_spec(slot, for_vehicle);
+                Replacement::ExternalMeshPool(list) => {
+                    for (dst, n) in list.iter_mut().zip(specs) {
+                        *dst = n;
                     }
                 }
                 Replacement::InGame { .. } => {}
@@ -1747,7 +1829,7 @@ impl FrontendState {
             return false;
         }
 
-        let full = replace::resolve_glb_path(&glb_path);
+        let full = replace::resolve_glb_path(&model_file::prepare(&glb_path));
         let Ok(bytes) = model_file::read(&full, "native_mesh") else {
             self.native_swap_failed_ped = Some(ped_ptr);
             return false;
@@ -2179,6 +2261,9 @@ pub fn register(m: &mut Mod) {
                 viper::log!("model-replacement: Remember rules between sessions is off: saved rule not loaded");
             }
             if let Some(saved) = saved {
+                if saved.to.as_deref().and_then(parse_glb_target).is_some() {
+                    s.glb_opts = read_saved_glb_opts(&g.store(), &s.glb_opts);
+                }
                 s.config_rules = vec![s.saved_config_rule(&saved)];
                 s.auto_enable = saved.enabled;
                 s.saved = Some(saved);
@@ -3301,7 +3386,74 @@ const SAVED_KEYS: &[&str] = &[
     "swap.to",
     "swap.clothing_kind",
     "swap.clothing_val",
+    "glb.scale",
+    "glb.z_offset",
+    "glb.rig",
+    "glb.shadow",
+    "glb.hide_original",
+    "glb.skip_in_vehicle",
+    "glb.occlusion_cull",
 ];
+
+/// The rig as the config file and the store spell it (`rig = "skeleton"` is a humanoid rig that
+/// follows the ped's live bones).
+fn rig_name(o: &GlbDefaults) -> &'static str {
+    match o.rig {
+        AnimRig::None => "none",
+        AnimRig::QuadrupedGallop => "quadruped",
+        AnimRig::Humanoid6Bone if o.skeleton => "skeleton",
+        AnimRig::Humanoid6Bone => "humanoid",
+    }
+}
+
+/// Saves the model options (scale, height, rig, shadow, toggles) next to the saved rule. They
+/// used to be lost on every restart: only the rule itself was saved.
+fn save_glb_opts(store: &viper::storage::Store<'_>, o: &GlbDefaults) -> Result<()> {
+    store.set("glb.scale", o.scale)?;
+    store.set("glb.z_offset", o.z_offset)?;
+    store.set("glb.rig", rig_name(o))?;
+    match o.shadow_radius {
+        Some(r) => store.set("glb.shadow", r)?,
+        None => store.set("glb.shadow", "none")?,
+    }
+    store.set("glb.hide_original", o.hide_original)?;
+    store.set("glb.skip_in_vehicle", o.skip_in_vehicle)?;
+    store.set("glb.occlusion_cull", o.occlusion_cull)
+}
+
+/// The model options saved with the rule, on top of `base` (what the config file gave). A key that
+/// is missing or unreadable keeps `base`'s value, so an old save without them changes nothing.
+fn read_saved_glb_opts(store: &viper::storage::Store<'_>, base: &GlbDefaults) -> GlbDefaults {
+    let mut o = base.clone();
+    if let Some(v) = store.get_f64("glb.scale") {
+        o.scale = (v as f32).clamp(MIN_GLB_SCALE, MAX_GLB_SCALE);
+    }
+    if let Some(v) = store.get_f64("glb.z_offset") {
+        o.z_offset = (v as f32).clamp(-10.0, 10.0);
+    }
+    if let Some(r) = store.get("glb.rig") {
+        o.rig = parse_rig(&r);
+        o.skeleton = is_skeleton_rig(&r);
+    }
+    if let Some(sh) = store.get("glb.shadow") {
+        let t = sh.trim();
+        if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+            o.shadow_radius = None;
+        } else if let Some(r) = parse_f32(t) {
+            o.shadow_radius = if r > 0.0 { Some(r) } else { None };
+        }
+    }
+    if let Some(b) = store.get_bool("glb.hide_original") {
+        o.hide_original = b;
+    }
+    if let Some(b) = store.get_bool("glb.skip_in_vehicle") {
+        o.skip_in_vehicle = b;
+    }
+    if let Some(b) = store.get_bool("glb.occlusion_cull") {
+        o.occlusion_cull = b;
+    }
+    o
+}
 
 /// This mod's saved swap, or (when it has none) the one the Character Swap mod saved.
 fn read_saved_swap(g: &Game<'_>) -> Option<SavedSwap> {
@@ -3423,6 +3575,24 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         store.remove(protagonist_swap::STORE_SWAP_KEY);
         store.remove(protagonist_swap::STORE_VOICE_KEY);
     }
+    // A mesh drawn by the in-game (native) renderer has no overlay rule at all: the config rule is
+    // the only record of it. Saving looked only at overlay rules, so "Save settings" failed with
+    // "no replacement rule to save" for exactly the models that work in game.
+    if s.replacer.rules().is_empty() {
+        if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = s.config_rules.first() {
+            if let (Some(from), false) = (serialize_target(target), paths.is_empty()) {
+                store.set("swap.to", format!("glb:{}", paths.join("|")))?;
+                save_glb_opts(&store, opts)?;
+                store.remove("swap.clothing_kind");
+                store.remove("swap.clothing_val");
+                store.set("swap.from", from)?;
+                store.set("swap.enabled", s.replacer.is_enabled())?;
+                store.set(saved::SOURCE_KEY, source)?;
+                store.set("swap.saved", true)?;
+                return store.save();
+            }
+        }
+    }
     let Some(rule) = s.replacer.rules().first() else {
         if s.protagonist.desired().is_some() {
             store.set(saved::SOURCE_KEY, source)?;
@@ -3465,6 +3635,7 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         }
         _ if !s.primary_glb_label.is_empty() => {
             store.set("swap.to", format!("glb:{}", s.primary_glb_label))?;
+            save_glb_opts(&store, &s.glb_opts)?;
             store.remove("swap.clothing_kind");
             store.remove("swap.clothing_val");
         }
@@ -3775,7 +3946,7 @@ fn libm_cos(x: f32) -> f32 {
 fn parse_glb_defaults(m: &mut Mod) -> GlbDefaults {
     let mut opts = GlbDefaults::default();
     if let Some(v) = m.setting("scale").and_then(parse_f32) {
-        opts.scale = v.clamp(0.05, 50.0);
+        opts.scale = v.clamp(MIN_GLB_SCALE, MAX_GLB_SCALE);
     }
     if let Some(v) = m.setting("z_offset").and_then(parse_f32) {
         opts.z_offset = v.clamp(-10.0, 10.0);
@@ -3971,7 +4142,12 @@ fn discover_external_mesh_files() -> Vec<String> {
     };
     let mut out: Vec<String> = entries
         .into_iter()
-        .filter(|e| !e.is_dir && fallback_raster::has_external_mesh_extension(&e.name))
+        .filter(|e| {
+            !e.is_dir
+                && fallback_raster::has_external_mesh_extension(&e.name)
+                // `<name>.fbx.glb` is what an .fbx is converted to; the .fbx itself is listed.
+                && !e.name.to_ascii_lowercase().ends_with(".fbx.glb")
+        })
         .map(|e| e.name)
         .collect();
     out.sort();
@@ -4332,7 +4508,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
 
     let mut opts = GlbDefaults::default();
     if let Some(v) = get("scale").and_then(parse_f32) {
-        opts.scale = v.clamp(0.05, 50.0);
+        opts.scale = v.clamp(MIN_GLB_SCALE, MAX_GLB_SCALE);
     }
     if let Some(v) = get("z_offset").and_then(parse_f32) {
         opts.z_offset = v.clamp(-10.0, 10.0);
@@ -4922,6 +5098,15 @@ fn parse_rig(s: &str) -> AnimRig {
         }
         "quadruped" | "quadrupedgallop" | "horse" => AnimRig::QuadrupedGallop,
         _ => AnimRig::None,
+    }
+}
+
+/// The rig row of the model options: `skeleton` (live bones) is a humanoid rig with the flag on.
+fn glb_rig_label(o: &GlbDefaults) -> String {
+    if o.skeleton && o.rig != AnimRig::None {
+        TR.t("rig.skeleton")
+    } else {
+        rig_label(o.rig)
     }
 }
 
@@ -5562,10 +5747,10 @@ impl ReplaceMenu {
         let pending = self.staged_target.is_some() || self.staged_to.is_some();
         let cloth_lbl = clothing_summary(&s.primary_clothing());
         let glb_detail = format!(
-            "{:.2}x | z={:+.2} | {}",
-            s.glb_opts.scale,
+            "{} | z={:+.2} | {}",
+            fmt_scale(s.glb_opts.scale),
             s.glb_opts.z_offset,
-            rig_label(s.glb_opts.rig)
+            glb_rig_label(&s.glb_opts)
         );
         let active_tag = if s.replacer.active_mesh_instances() > 0 {
             TR.n("label.mesh_instances", cnt(s.replacer.active_mesh_instances()), &[])
@@ -5648,6 +5833,7 @@ impl ReplaceMenu {
     }
 
     fn to_glb_page(&mut self) -> Page {
+        model_file::forget_conversions();
         self.glb_files = discover_external_mesh_files();
         let backend_badge = match &self.shared.borrow().render_status {
             RenderStatus::InGame => TR.t("glb.backend_ingame"),
@@ -5664,6 +5850,8 @@ impl ReplaceMenu {
             for name in &self.glb_files {
                 let kind = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".vrm") {
                     "VRM"
+                } else if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".fbx") {
+                    "FBX"
                 } else {
                     "GLB"
                 };
@@ -5815,12 +6003,12 @@ impl ReplaceMenu {
             TR.t("glb_opts.title"),
             vec![
                 Row::action(TR.t("glb_opts.scale"))
-                    .detail(format!("{:.2}x", o.scale))
+                    .detail(fmt_scale(o.scale))
                     .description(TR.t("glb_opts.scale_desc")),
                 Row::action(TR.t("glb_opts.z_offset"))
                     .detail(format!("{:+.2}m", o.z_offset))
                     .description(TR.t("glb_opts.z_offset_desc")),
-                Row::action(TR.t("glb_opts.rig")).detail(rig_label(o.rig)).description(TR.t("glb_opts.rig_desc")),
+                Row::action(TR.t("glb_opts.rig")).detail(glb_rig_label(&o)).description(TR.t("glb_opts.rig_desc")),
                 Row::action(TR.t("glb_opts.shadow")).detail(shadow_lbl).description(TR.t("glb_opts.shadow_desc")),
                 Row::toggle(TR.t("glb_opts.hide_original"), o.hide_original)
                     .description(TR.t("glb_opts.hide_original_desc")),
@@ -5945,7 +6133,7 @@ impl ReplaceMenu {
             Err(viper::Error::Unsupported(_)) if s.prefer_native_mesh && !for_vehicle => {
                 // Overlay renderer isn't available on this runtime, but native_mesh doesn't need it:
                 // verify the file parses cleanly and let tick_native_mesh install it on the ped.
-                let full = replace::resolve_glb_path(file);
+                let full = replace::resolve_glb_path(&model_file::prepare(file));
                 let bytes = model_file::read(&full, "native_mesh precheck").map_err(|e| match e {
                     viper_rt::sys::ReadError::NotFound => viper::Error::NotFound,
                     viper_rt::sys::ReadError::TooBig { .. } => viper::Error::Refused("the .glb file is too big"),
@@ -6369,28 +6557,17 @@ impl MenuHandler for ReplaceMenu {
                 {
                     let mut s = self.shared.borrow_mut();
                     match row {
-                        0 => {
-                            let idx = SCALE_STEPS
-                                .iter()
-                                .position(|&v| (v - s.glb_opts.scale).abs() < 0.01)
-                                .map(|i| (i + 1) % SCALE_STEPS.len())
-                                .unwrap_or(3);
-                            s.glb_opts.scale = SCALE_STEPS[idx];
-                        }
-                        1 => {
-                            let idx = Z_OFFSET_STEPS
-                                .iter()
-                                .position(|&v| (v - s.glb_opts.z_offset).abs() < 0.01)
-                                .map(|i| (i + 1) % Z_OFFSET_STEPS.len())
-                                .unwrap_or(1);
-                            s.glb_opts.z_offset = Z_OFFSET_STEPS[idx];
-                        }
+                        0 => s.glb_opts.scale = next_step(SCALE_STEPS, s.glb_opts.scale),
+                        1 => s.glb_opts.z_offset = next_step(Z_OFFSET_STEPS, s.glb_opts.z_offset),
                         2 => {
-                            s.glb_opts.rig = match s.glb_opts.rig {
-                                AnimRig::None => AnimRig::Humanoid6Bone,
-                                AnimRig::Humanoid6Bone => AnimRig::QuadrupedGallop,
-                                AnimRig::QuadrupedGallop => AnimRig::None,
+                            let (rig, skeleton) = match (s.glb_opts.rig, s.glb_opts.skeleton) {
+                                (AnimRig::None, _) => (AnimRig::Humanoid6Bone, false),
+                                (AnimRig::Humanoid6Bone, false) => (AnimRig::Humanoid6Bone, true),
+                                (AnimRig::Humanoid6Bone, true) => (AnimRig::QuadrupedGallop, false),
+                                (AnimRig::QuadrupedGallop, _) => (AnimRig::None, false),
                             };
+                            s.glb_opts.rig = rig;
+                            s.glb_opts.skeleton = skeleton;
                         }
                         3 => {
                             let idx = SHADOW_STEPS
@@ -6402,7 +6579,7 @@ impl MenuHandler for ReplaceMenu {
                         }
                         _ => {}
                     }
-                    s.sync_glb_opts_to_primary();
+                    s.sync_glb_opts_to_primary(g);
                 }
                 if let Some(p) = menu.page_mut() {
                     *p = self.glb_opts_page();
@@ -6417,7 +6594,7 @@ impl MenuHandler for ReplaceMenu {
                         6 => s.glb_opts.occlusion_cull = on,
                         _ => {}
                     }
-                    s.sync_glb_opts_to_primary();
+                    s.sync_glb_opts_to_primary(g);
                 }
                 if let Some(p) = menu.page_mut() {
                     *p = self.glb_opts_page();
@@ -6602,6 +6779,7 @@ mod tests {
             parse_glb_target("glb:the Black Beast of Argh.glb"),
             Some(vec![String::from("the Black Beast of Argh.glb")])
         );
+        assert!(parse_glb_target("beast.FBX").is_some());
         assert_eq!(
             parse_glb_target("avatar.vrm"),
             Some(vec![String::from("avatar.vrm")])

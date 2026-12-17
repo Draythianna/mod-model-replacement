@@ -76,6 +76,7 @@ label.browse_models = "mods/models/ böngészése"
 rig.rigid = "Merev"
 rig.humanoid = "Humanoid 6 csontos"
 rig.quadruped = "Négylábú vágta"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} modell"

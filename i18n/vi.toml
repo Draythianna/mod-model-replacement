@@ -71,6 +71,7 @@ label.browse_models = "Duyệt mods/models/"
 rig.rigid = "Cứng"
 rig.humanoid = "Hình người 6 xương"
 rig.quadruped = "Bốn chân phi nước đại"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.other = "{count} mô hình"

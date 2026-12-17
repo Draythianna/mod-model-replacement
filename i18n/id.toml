@@ -71,6 +71,7 @@ label.browse_models = "Jelajahi mods/models/"
 rig.rigid = "Kaku"
 rig.humanoid = "Humanoid 6 Tulang"
 rig.quadruped = "Berkaki Empat Berlari"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.other = "{count} model"

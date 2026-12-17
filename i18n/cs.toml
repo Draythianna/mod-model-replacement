@@ -81,6 +81,7 @@ label.browse_models = "Procházet mods/models/"
 rig.rigid = "Pevný"
 rig.humanoid = "Humanoid 6 kostí"
 rig.quadruped = "Čtyřnožec cval"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} model"

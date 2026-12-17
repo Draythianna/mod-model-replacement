@@ -76,6 +76,7 @@ label.browse_models = "Bla gjennom mods/models/"
 rig.rigid = "Stiv"
 rig.humanoid = "Humanoid 6 bein"
 rig.quadruped = "Firbeint galopp"
+rig.skeleton = "Skeleton (live bones)"
 
 # Hvem en regel erstatter.
 target.models.one = "{count} modell"

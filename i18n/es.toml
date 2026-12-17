@@ -76,6 +76,7 @@ label.browse_models = "Explorar mods/models/"
 rig.rigid = "Rígido"
 rig.humanoid = "Humanoide de 6 huesos"
 rig.quadruped = "Cuadrúpedo al galope"
+rig.skeleton = "Skeleton (live bones)"
 
 # A quién reemplaza una regla.
 target.models.one = "{count} modelo"

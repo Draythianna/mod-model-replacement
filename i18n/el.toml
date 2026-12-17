@@ -76,6 +76,7 @@ label.browse_models = "Περιήγηση στο mods/models/"
 rig.rigid = "Άκαμπτο"
 rig.humanoid = "Ανθρωποειδές 6 οστών"
 rig.quadruped = "Τετράποδο καλπασμός"
+rig.skeleton = "Skeleton (live bones)"
 
 # Who a rule replaces.
 target.models.one = "{count} μοντέλο"

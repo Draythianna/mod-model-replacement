@@ -1,4 +1,4 @@
-//! Reading `.glb` / `.vrm` model files: the whole file up to the framework's model limit
+//! Reading `.glb` / `.vrm` / `.fbx` model files (an `.fbx` is converted to a cached `.glb` first): the whole file up to the framework's model limit
 //! (`replace::MAX_GLB_BYTES`), or a logged reason, and for a file that is too big a message the
 //! player sees once (e.g. "Nardoragon.glb is 74 MB; the limit is 256 MB").
 
@@ -56,6 +56,66 @@ pub fn read(full: &str, what: &str) -> Result<Vec<u8>, ReadError> {
         }
     }
     r
+}
+
+/// Conversions done this session: `.fbx` path as given -> the `.glb` path to load instead.
+struct Converted(RefCell<Vec<(String, String)>>);
+// SAFETY: the mod runs on the game's script thread only.
+unsafe impl Sync for Converted {}
+static CONVERTED: Converted = Converted(RefCell::new(Vec::new()));
+
+fn is_fbx_name(path: &str) -> bool {
+    path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".fbx")
+}
+
+/// Forgets this session's conversions, so the next use converts the `.fbx` files again (after
+/// editing one: "Rescan" in the picker).
+pub fn forget_conversions() {
+    CONVERTED.0.borrow_mut().clear();
+}
+
+/// The file to load for `path`. A `.glb` / `.vrm` is returned as it is. An `.fbx` is converted
+/// (once per session) to `<name>.fbx.glb` next to it, and that path is returned; if the
+/// conversion fails the reason is logged and the `.fbx` path is returned (the load then fails
+/// with its own message). Textures that are not inside the FBX are read from the same folder.
+pub fn prepare(path: &str) -> String {
+    if !is_fbx_name(path) {
+        return String::from(path);
+    }
+    if let Some((_, out)) = CONVERTED.0.borrow().iter().find(|(p, _)| p == path) {
+        return out.clone();
+    }
+    let full = replace::resolve_glb_path(path);
+    let Ok(bytes) = read(&full, "fbx") else {
+        return String::from(path);
+    };
+    let dir = match full.rfind(['\\', '/']) {
+        Some(i) => String::from(&full[..=i]),
+        None => String::new(),
+    };
+    let load = |name: &str| -> Option<Vec<u8>> {
+        let wide: Vec<u16> = alloc::format!("{dir}{name}").encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        viper_rt::sys::read_file(&wp, 64 << 20)
+    };
+    let glb = match crate::fbx::fbx_to_glb(&bytes, &load) {
+        Ok(g) => g,
+        Err(e) => {
+            viper::log!("model-replacement: can't convert '{full}': {e}");
+            return String::from(path);
+        }
+    };
+    let out_full = alloc::format!("{full}.glb");
+    let wide: Vec<u16> = out_full.encode_utf16().collect();
+    let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+    if !viper_rt::sys::write_file_atomic(&wp, &glb) {
+        viper::log!("model-replacement: can't write the converted model '{out_full}'");
+        return String::from(path);
+    }
+    let out = alloc::format!("{path}.glb");
+    viper::log!("model-replacement: converted '{full}' to '{out_full}' ({} bytes)", glb.len());
+    CONVERTED.0.borrow_mut().push((String::from(path), out.clone()));
+    out
 }
 
 /// Messages about too-big model files not shown to the player yet.

@@ -86,6 +86,7 @@ label.browse_models = "Обзор mods/models/"
 rig.rigid = "Жёсткий"
 rig.humanoid = "Гуманоид, 6 костей"
 rig.quadruped = "Четвероногий, галоп"
+rig.skeleton = "Skeleton (live bones)"
 
 # Кого заменяет правило.
 target.models.one = "{count} модель"

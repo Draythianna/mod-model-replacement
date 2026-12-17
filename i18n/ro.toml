@@ -81,6 +81,7 @@ label.browse_models = "Răsfoiește mods/models/"
 rig.rigid = "Rigid"
 rig.humanoid = "Umanoid 6 oase"
 rig.quadruped = "Patruped galop"
+rig.skeleton = "Skeleton (live bones)"
 
 # Pe cine înlocuiește o regulă.
 target.models.one = "{count} model"

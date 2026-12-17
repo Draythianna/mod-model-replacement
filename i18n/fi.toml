@@ -76,6 +76,7 @@ label.browse_models = "Selaa mods/models/"
 rig.rigid = "Jäykkä"
 rig.humanoid = "Ihmismäinen 6 luuta"
 rig.quadruped = "Nelijalkainen laukka"
+rig.skeleton = "Skeleton (live bones)"
 
 # Ketä sääntö korvaa.
 target.models.one = "{count} malli"
