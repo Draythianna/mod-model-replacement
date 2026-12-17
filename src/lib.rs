@@ -1486,6 +1486,7 @@ impl FrontendState {
     fn register_external_mesh(&mut self, path: &str, defer_fallback: bool) -> Result<u32> {
         // An .fbx is loaded through its converted .glb.
         let path = &model_file::prepare(path);
+        viper::log!("model-replacement: loading '{path}' (scene3d backend, defer_fallback={defer_fallback})");
         if fallback_raster::select_backend(scene3d::is_available())
             == fallback_raster::RendererBackend::HostScene3d
         {
@@ -1829,6 +1830,7 @@ impl FrontendState {
             return false;
         }
 
+        viper::log!("model-replacement: native_mesh: reading '{glb_path}'");
         let full = replace::resolve_glb_path(&model_file::prepare(&glb_path));
         let Ok(bytes) = model_file::read(&full, "native_mesh") else {
             self.native_swap_failed_ped = Some(ped_ptr);
@@ -2248,6 +2250,7 @@ pub fn register(m: &mut Mod) {
 
     let st = shared.clone();
     m.on_start(move |g| {
+        viper::log!("model-replacement: build 'fbx + live settings' (fix/glb-options-fbx); .fbx, live menu options, saved model options");
         {
             let mut s = st.borrow_mut();
             if let Some(text) = read_config_toml().and_then(|b| String::from_utf8(b).ok()) {
