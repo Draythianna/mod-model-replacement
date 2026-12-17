@@ -4133,26 +4133,24 @@ fn parse_glb_target(s: &str) -> Option<Vec<String>> {
 }
 
 fn discover_external_mesh_files() -> Vec<String> {
-    let mut folder = viper::files::game_folder();
-    if !folder.is_empty() && !folder.ends_with('\\') && !folder.ends_with('/') {
-        folder.push('\\');
-    }
-    folder.push_str("mods\\models\\");
-    let wide: Vec<u16> = folder.encode_utf16().collect();
-    let wp = viper_rt::sys::WidePath::join(&[&wide], "");
-    let Some(entries) = viper_rt::sys::list_dir(&wp) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = entries
-        .into_iter()
-        .filter(|e| {
-            !e.is_dir
+    let mut out: Vec<String> = Vec::new();
+    for folder in model_file::model_folders() {
+        let wide: Vec<u16> = folder.encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        let Some(entries) = viper_rt::sys::list_dir(&wp) else {
+            continue;
+        };
+        for e in entries {
+            if !e.is_dir
                 && fallback_raster::has_external_mesh_extension(&e.name)
                 // `<name>.fbx.glb` is what an .fbx is converted to; the .fbx itself is listed.
                 && !e.name.to_ascii_lowercase().ends_with(".fbx.glb")
-        })
-        .map(|e| e.name)
-        .collect();
+                && !out.iter().any(|n| n.eq_ignore_ascii_case(&e.name))
+            {
+                out.push(e.name);
+            }
+        }
+    }
     out.sort();
     out
 }

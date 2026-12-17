@@ -74,23 +74,85 @@ pub fn forget_conversions() {
     CONVERTED.0.borrow_mut().clear();
 }
 
-/// The file to load for `path`. A `.glb` / `.vrm` is returned as it is. An `.fbx` is converted
-/// (once per session) to `<name>.fbx.glb` next to it, and that path is returned; if the
-/// conversion fails the reason is logged and the `.fbx` path is returned (the load then fails
-/// with its own message). Textures that are not inside the FBX are read from the same folder.
+fn is_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || p.starts_with("\\\\")
+}
+
+fn with_trailing_sep(mut s: String) -> String {
+    if !s.is_empty() && !s.ends_with('\\') && !s.ends_with('/') {
+        s.push('\\');
+    }
+    s
+}
+
+/// VIper's own folder, `%LOCALAPPDATA%\VIper\` (where the loader keeps `mods\`), if known.
+fn viper_folder() -> Option<String> {
+    let base = viper_rt::win32::env_var("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let mut b = with_trailing_sep(base);
+    b.push_str("VIper\\");
+    Some(b)
+}
+
+/// The folders external models are looked up in, with a trailing separator, in this order:
+/// `%LOCALAPPDATA%\VIper\mods\models\` (where the loader and launcher keep them), then
+/// `<game>\mods\models\`.
+pub fn model_folders() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(v) = viper_folder() {
+        out.push(alloc::format!("{v}mods\\models\\"));
+    }
+    let game = with_trailing_sep(viper::files::game_folder());
+    let g = alloc::format!("{game}mods\\models\\");
+    if !out.iter().any(|f| f.eq_ignore_ascii_case(&g)) {
+        out.push(g);
+    }
+    out
+}
+
+fn file_exists(full: &str) -> bool {
+    let wide: Vec<u16> = full.encode_utf16().collect();
+    let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+    viper_rt::sys::file_attributes(&wp).is_some_and(|a| a & 0x10 == 0)
+}
+
+/// The full path of `path` where it exists in one of the model folders (an absolute path is kept
+/// as it is; `mods\...` is looked up under VIper's folder too). `None` where it is nowhere: the
+/// caller then goes on with `path` as given (the framework resolves it under `<game>\mods\models\`).
+fn locate(path: &str) -> Option<String> {
+    let p = path.trim();
+    if p.is_empty() || is_absolute(p) {
+        return None;
+    }
+    let clean = p.trim_start_matches(['/', '\\']).replace('/', "\\");
+    if clean.len() >= 5 && clean[..5].eq_ignore_ascii_case("mods\\") {
+        let full = alloc::format!("{}{clean}", viper_folder()?);
+        return file_exists(&full).then_some(full);
+    }
+    model_folders().into_iter().map(|f| alloc::format!("{f}{clean}")).find(|f| file_exists(f))
+}
+
+/// The file to load for `path`. A relative name is found in the model folders first
+/// (`%LOCALAPPDATA%\VIper\mods\models\`, then `<game>\mods\models\`) and returned as a full
+/// path. A `.glb` / `.vrm` is otherwise returned as it is. An `.fbx` is converted (once per
+/// session) to `<name>.fbx.glb` next to it, and that path is returned; if the conversion fails
+/// the reason is logged and the `.fbx` path is returned (the load then fails with its own
+/// message). Textures that are not inside the FBX are read from a folder named like the model
+/// or from the model's own folder.
 pub fn prepare(path: &str) -> String {
-    if !is_fbx_name(path) {
-        return String::from(path);
+    let located = locate(path).unwrap_or_else(|| String::from(path));
+    if !is_fbx_name(&located) {
+        return located;
     }
     if let Some((_, out)) = CONVERTED.0.borrow().iter().find(|(p, _)| p == path) {
         return out.clone();
     }
     // Whatever happens below, do not try this file again this session (until a rescan): a failed
     // conversion retried every frame would stall the game.
-    CONVERTED.0.borrow_mut().push((String::from(path), String::from(path)));
-    let full = replace::resolve_glb_path(path);
+    CONVERTED.0.borrow_mut().push((String::from(path), located.clone()));
+    let full = replace::resolve_glb_path(&located);
     let Ok(bytes) = read(&full, "fbx") else {
-        return String::from(path);
+        return located;
     };
     let dir = match full.rfind(['\\', '/']) {
         Some(i) => String::from(&full[..=i]),
@@ -129,7 +191,7 @@ pub fn prepare(path: &str) -> String {
         Ok(g) => g,
         Err(e) => {
             viper::log!("model-replacement: can't convert '{full}': {e}");
-            return String::from(path);
+            return located;
         }
     };
     let out_full = alloc::format!("{full}.glb");
@@ -137,9 +199,9 @@ pub fn prepare(path: &str) -> String {
     let wp = viper_rt::sys::WidePath::join(&[&wide], "");
     if !viper_rt::sys::write_file_atomic(&wp, &glb) {
         viper::log!("model-replacement: can't write the converted model '{out_full}'");
-        return String::from(path);
+        return located;
     }
-    let out = alloc::format!("{path}.glb");
+    let out = alloc::format!("{located}.glb");
     viper::log!("model-replacement: converted '{full}' to '{out_full}' ({} bytes)", glb.len());
     if let Some(e) = CONVERTED.0.borrow_mut().iter_mut().find(|(p, _)| p == path) {
         e.1 = out.clone();
@@ -154,6 +216,15 @@ pub fn take_notes() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absolute_paths_are_told_from_model_names() {
+        assert!(super::is_absolute("C:\\Models\\a.glb"));
+        assert!(super::is_absolute("D:/Models/a.glb"));
+        assert!(super::is_absolute("\\\\server\\share\\a.glb"));
+        assert!(!super::is_absolute("a.glb"));
+        assert!(!super::is_absolute("mods\\models\\a.glb"));
+    }
+
     use super::*;
 
     #[test]
