@@ -85,6 +85,9 @@ pub fn prepare(path: &str) -> String {
     if let Some((_, out)) = CONVERTED.0.borrow().iter().find(|(p, _)| p == path) {
         return out.clone();
     }
+    // Whatever happens below, do not try this file again this session (until a rescan): a failed
+    // conversion retried every frame would stall the game.
+    CONVERTED.0.borrow_mut().push((String::from(path), String::from(path)));
     let full = replace::resolve_glb_path(path);
     let Ok(bytes) = read(&full, "fbx") else {
         return String::from(path);
@@ -138,7 +141,9 @@ pub fn prepare(path: &str) -> String {
     }
     let out = alloc::format!("{path}.glb");
     viper::log!("model-replacement: converted '{full}' to '{out_full}' ({} bytes)", glb.len());
-    CONVERTED.0.borrow_mut().push((String::from(path), out.clone()));
+    if let Some(e) = CONVERTED.0.borrow_mut().iter_mut().find(|(p, _)| p == path) {
+        e.1 = out.clone();
+    }
     out
 }
 
