@@ -6222,6 +6222,7 @@ impl MenuHandler for ReplaceMenu {
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        viper::log!("model-replacement: menu event: {event:?}");
         match event {
             Event::Toggled { page: PAGE_MAIN, row: MAIN_ENABLED, on } => {
                 if !on {
