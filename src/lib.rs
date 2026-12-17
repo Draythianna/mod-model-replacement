@@ -1486,11 +1486,15 @@ impl FrontendState {
     fn register_external_mesh(&mut self, path: &str, defer_fallback: bool) -> Result<u32> {
         // An .fbx is loaded through its converted .glb.
         let path = &model_file::prepare(path);
-        viper::log!("model-replacement: loading '{path}' (scene3d backend, defer_fallback={defer_fallback})");
-        if fallback_raster::select_backend(scene3d::is_available())
-            == fallback_raster::RendererBackend::HostScene3d
-        {
-            match self.replacer.register_glb_file(path) {
+        let host_scene3d = fallback_raster::select_backend(scene3d::is_available())
+            == fallback_raster::RendererBackend::HostScene3d;
+        viper::log!(
+            "model-replacement: loading '{path}' (host scene3d: {host_scene3d}, defer_fallback={defer_fallback})"
+        );
+        if host_scene3d {
+            let registered = self.replacer.register_glb_file(path);
+            viper::log!("model-replacement: host scene3d answered for '{path}'");
+            match registered {
                 Ok(slot) => return Ok(slot),
                 Err(viper::Error::Unsupported(_)) => {
                     // Host emulator does not expose viper_scene3d_register_glb — fall through.
@@ -1914,6 +1918,7 @@ impl FrontendState {
         }
         let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
         let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
+        viper::log!("model-replacement: native_mesh: installing '{glb_path}' (multi={use_multi}, scale={scale}, z={z_offset})");
         let installed = if use_multi {
             viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
         } else {
@@ -1930,7 +1935,9 @@ impl FrontendState {
                     vec![swap.host_comp_idx]
                 };
                 let phase = if use_multi { "install_multi" } else { "install_single" };
+                viper::log!("model-replacement: native_mesh: installed, flushing {} buffer part(s) ({phase})", host_comps.len());
                 let (bufs, _) = sga_flush::flush_ped_components(&me, &host_comps, phase);
+                viper::log!("model-replacement: native_mesh: buffers flushed");
                 self.native_swap_bufs = bufs;
 
                 // Capture & pin EVERY shader texture slot across swap.host_sgs BEFORE tick_texture
