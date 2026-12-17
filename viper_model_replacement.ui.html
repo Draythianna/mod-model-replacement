@@ -878,11 +878,11 @@
     </div>
 
     <div class="drawer hidden" id="drawerOpts">
-      <div class="drawer-title">External .glb Mesh Options</div>
+      <div class="drawer-title">External Mesh Options (.glb / .vrm / .fbx)</div>
       <div class="grid-3">
         <div class="field">
           <label for="scale">Scale</label>
-          <input id="scale" type="number" step="0.05" min="0.05" max="50" value="1.0" />
+          <input id="scale" type="number" step="any" min="0.001" max="50" value="1.0" />
         </div>
         <div class="field">
           <label for="z_offset">Z-Offset (m)</label>
@@ -892,6 +892,7 @@
           <label for="rig">Animation Rig</label>
           <select id="rig">
             <option value="humanoid">Humanoid (6-Bone)</option>
+            <option value="skeleton">Skeleton (live bones)</option>
             <option value="quadruped">Quadruped Gallop</option>
             <option value="none">Rigid (None)</option>
           </select>
@@ -952,7 +953,7 @@
         <button type="button" class="tile-btn del" id="pickerClose">&#10005;</button>
       </div>
       <div class="tabs hidden" id="pickerTabs">
-        <button type="button" class="tab active" id="pTabGlb">External .glb Meshes</button>
+        <button type="button" class="tab active" id="pTabGlb">External Meshes (.glb / .vrm / .fbx)</button>
         <button type="button" class="tab" id="pTabInGame">In-Game Models</button>
       </div>
       <div id="pickerClothingBar" class="hidden">
@@ -969,10 +970,10 @@
       <div class="picker-grid" id="pickerGrid"></div>
       <div class="custom-row">
         <div class="field">
-          <label id="pickerCustomLabel" for="pickerCustomInput">Custom hash or .glb filename</label>
-          <input id="pickerCustomInput" type="text" class="mono" placeholder="0x... or my_mesh.glb" />
+          <label id="pickerCustomLabel" for="pickerCustomInput">Custom hash or model filename (.glb / .vrm / .fbx)</label>
+          <input id="pickerCustomInput" type="text" class="mono" placeholder="0x... or my_mesh.glb / .vrm / .fbx" />
         </div>
-        <button type="button" class="icon-pill hidden" id="pickerImportBtn">+ Import .glb</button>
+        <button type="button" class="icon-pill hidden" id="pickerImportBtn">+ Import model</button>
         <button type="button" class="btn-save" id="pickerCustomApply">Use</button>
       </div>
     </div>
@@ -984,7 +985,7 @@ const dynamicThumbs = {};
 const dynamicGlbFiles = [];
 
 function prettyGlbName(fname) {
-  return fname.replace(/\.(glb|vrm)$/i, "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return fname.replace(/\.fbx\.glb$/i, "").replace(/\.(glb|vrm|fbx)$/i, "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 function getAllGlbCatalog() {
@@ -992,7 +993,7 @@ function getAllGlbCatalog() {
   const out = [];
   for (const f of dynamicGlbFiles) {
     const low = f.toLowerCase();
-    if ((!low.endsWith(".glb") && !low.endsWith(".vrm")) || seen.has(low)) continue;
+    if ((!/\.(glb|vrm|fbx)$/.test(low) || low.endsWith(".fbx.glb")) || seen.has(low)) continue;
     seen.add(low);
     const known = GLB_CATALOG.find((g) => g.id.toLowerCase() === low);
     out.push({ id: f, label: known ? known.label : prettyGlbName(f) });
@@ -1146,9 +1147,15 @@ function renderGlbBytesToDataUrl(bytes, size) {
 async function hydrateDynamicGlb(fname) {
   if (!window.viperMod || !window.viperMod.readFile) return;
   if (GLB_THUMBS[fname] || dynamicThumbs[fname]) return;
+  // An .fbx has no preview until the mod has converted it (first use writes "<name>.fbx.glb").
+  let src = fname;
+  if (/\.fbx$/i.test(fname)) {
+    if (!diskFiles || !diskFiles.has(fname.toLowerCase() + ".glb")) return;
+    src = fname + ".glb";
+  }
   dynamicThumbs[fname] = "loading";
   try {
-    const bytes = await window.viperMod.readFile("models/" + fname);
+    const bytes = await window.viperMod.readFile("models/" + src);
     const url = renderGlbBytesToDataUrl(bytes, 112);
     if (url) {
       dynamicThumbs[fname] = url;
@@ -1201,7 +1208,7 @@ async function discoverDiskGlbs() {
       diskFiles = new Set(files.map((f) => String(f).toLowerCase()));
       updateArmyPack();
       dynamicGlbFiles.length = 0;
-      files.filter((f) => /\.(glb|vrm)$/i.test(f)).forEach((f) => dynamicGlbFiles.push(f));
+      files.filter((f) => /\.(glb|vrm|fbx)$/i.test(f) && !/\.fbx\.glb$/i.test(f)).forEach((f) => dynamicGlbFiles.push(f));
       for (const f of dynamicGlbFiles) {
         if (!GLB_THUMBS[f]) hydrateDynamicGlb(f);
       }
@@ -1295,7 +1302,7 @@ function parseRuleString(spec) {
   if (arrowIdx < 0) return null;
   const target = modelsPart.slice(0, arrowIdx).trim();
   const toRaw = modelsPart.slice(arrowIdx + 2).trim();
-  const isGlb = /^glb:/i.test(toRaw) || /\.(glb|vrm)$/i.test(toRaw);
+  const isGlb = /^glb:/i.test(toRaw) || /\.(glb|vrm|fbx)$/i.test(toRaw);
   if (isGlb) {
     const items = toRaw.replace(/^glb:/i, "").split("|").map((s) => s.trim()).filter(Boolean);
     return { target, mode: "glb", items: items.length ? items : ["ballerina_cappuccina.glb"], outfit: "" };
@@ -1347,7 +1354,7 @@ function renderRules() {
         ? info.meta
         : (rule.outfit ? `outfit: ${rule.outfit}` : "in-game model");
       rSlot.appendChild(buildTile({
-        badge: rule.mode === "glb" ? "3D GLB" : "In-Game",
+        badge: rule.mode === "glb" ? (/\.fbx$/i.test(item) ? "3D FBX" : /\.vrm$/i.test(item) ? "3D VRM" : "3D GLB") : "In-Game",
         badgeClass: rule.mode === "glb" ? "glb" : "",
         info: { ...info, meta },
         isTarget: false,
@@ -1376,7 +1383,7 @@ function renderRules() {
     const plus = document.createElement("button");
     plus.type = "button";
     plus.className = "btn-plus";
-    plus.title = rule.mode === "glb" ? "Add another .glb variant to pool" : "Add replacement variant";
+    plus.title = rule.mode === "glb" ? "Add another .glb / .vrm / .fbx variant to pool" : "Add replacement variant";
     plus.textContent = "+";
     plus.addEventListener("click", () => openPicker({ kind: "add_variant", ruleIdx: rIdx }));
     rightCol.appendChild(plus);
@@ -1471,7 +1478,7 @@ function openPicker(ctx) {
   $("pickerTitle").textContent = isTarget
     ? "Choose Replaced Target"
     : isAddVar
-      ? "Add Replacement Variant (.glb)"
+      ? "Add Replacement Variant (.glb / .vrm / .fbx)"
       : "Choose Replacing Model";
 
   $("pickerTabs").classList.toggle("hidden", isTarget || isAddVar);
@@ -1500,7 +1507,7 @@ function updatePickerTabs() {
   $("pickerClothingBar").classList.toggle("hidden", pickerTab !== "in_game");
   $("pickerImportBtn").classList.toggle("hidden", pickerTab !== "glb" || !(window.viperMod && window.viperMod.importFile));
   $("pickerCustomLabel").textContent = pickerTab === "glb"
-    ? "Custom .glb filename (from <game>/mods/models/)"
+    ? "Custom .glb / .vrm / .fbx filename (from <game>/mods/models/; an .fbx can keep its textures in a folder with its name)"
     : "Custom 64-bit in-game model hash (0x...)";
   if (pickerTab === "glb") renderGlbPicker();
   else renderInGamePicker();
