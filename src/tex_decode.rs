@@ -31,6 +31,11 @@ pub struct DecodedTexture {
 /// Decodes an embedded PNG or JPEG byte slice into RGBA8 pixels, automatically downsampling
 /// images larger than [`MAX_TEX_DIM`] × [`MAX_TEX_DIM`].
 pub fn decode_image_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
+    decode_image_rgba8_max(bytes, MAX_TEX_DIM)
+}
+
+/// Decodes a PNG or JPEG byte slice into RGBA8 pixels, downsampling only if larger than `max_dim`.
+pub fn decode_image_rgba8_max(bytes: &[u8], max_dim: u32) -> Option<DecodedTexture> {
     let raw = if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         decode_png_rgba8(bytes)?
     } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
@@ -43,8 +48,9 @@ pub fn decode_image_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
         return None;
     }
 
-    if raw.width > MAX_TEX_DIM || raw.height > MAX_TEX_DIM {
-        Some(downsample_box(&raw, MAX_TEX_DIM))
+    let limit = max_dim.max(1);
+    if raw.width > limit || raw.height > limit {
+        Some(downsample_box(&raw, limit))
     } else {
         Some(raw)
     }

@@ -44,6 +44,7 @@ use saved::SavedSwap;
 use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
 
 mod activity;
+mod body_packs;
 mod body_shape;
 mod draw_spy;
 #[allow(dead_code)]
@@ -61,7 +62,7 @@ mod shader_restore;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.1";
+pub const MOD_VERSION: &str = "0.4.2-beta.1";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -648,6 +649,8 @@ struct FrontendState {
     protagonist: protagonist_swap::ProtagonistSwap,
     /// Saved protagonist swap loaded from `g.store()` when `remember = true`.
     saved_protagonist: Option<(Model, protagonist_swap::VoiceMode)>,
+    /// Custom Body & Character Pack loader (`mods\body_packs\*\body_pack.json`, Hybrid & Full).
+    body_packs: body_packs::BodyPackManager,
     first_toml_poll: bool,
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
     /// rule saved with Save settings at startup.
@@ -2154,6 +2157,7 @@ pub fn register(m: &mut Mod) {
         saved: None,
         protagonist,
         saved_protagonist: None,
+        body_packs: body_packs::BodyPackManager::new(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
         entity_dress: None,
@@ -2230,6 +2234,7 @@ pub fn register(m: &mut Mod) {
             s.tick_swaps(g);
             s.tick_lipsync(g);
             s.npcs.tick(g);
+            s.body_packs.tick(g);
             for note in model_file::take_notes() {
                 let _ = g.notify(&note);
             }
@@ -2328,6 +2333,7 @@ pub fn register(m: &mut Mod) {
         let mut s = st.borrow_mut();
         s.restore_entity_swaps(g);
         s.protagonist.shutdown(g);
+        s.body_packs.clear_all();
         s.npcs.restore(g);
         ped_tex::uninstall();
         drawable_guard::uninstall();
@@ -5009,26 +5015,29 @@ const PAGE_BODY: u32 = 14;
 const PAGE_PROTAGONIST: u32 = 15;
 const PAGE_PROTAGONIST_STORY: u32 = 16;
 const PAGE_PROTAGONIST_ALL_PEDS: u32 = 17;
+const PAGE_BODY_PACKS: u32 = 18;
+const PAGE_BODY_PACK_DETAIL: u32 = 19;
 
 /// How far "Pick nearby character" looks, in metres.
 const NEARBY_RADIUS: f32 = 30.0;
 
 const MAIN_ENABLED: usize = 0;
 const MAIN_PROTAGONIST: usize = 1;
-const MAIN_TARGET: usize = 2;
-const MAIN_TO_INGAME: usize = 3;
-const MAIN_TO_GLB: usize = 4;
-const MAIN_CLOTHING: usize = 5;
-const MAIN_GLB_OPTS: usize = 6;
-const MAIN_FACIAL: usize = 7;
-const MAIN_BODY: usize = 8;
-const MAIN_APPLY: usize = 9;
-const MAIN_RESTORE: usize = 10;
-const MAIN_COPY_NEAREST: usize = 11;
-const MAIN_AM_PRESET: usize = 12;
-const MAIN_SAVE: usize = 13;
-const MAIN_REMEMBER: usize = 14;
-const MAIN_CLEAR_SAVED: usize = 15;
+const MAIN_BODY_PACKS: usize = 2;
+const MAIN_TARGET: usize = 3;
+const MAIN_TO_INGAME: usize = 4;
+const MAIN_TO_GLB: usize = 5;
+const MAIN_CLOTHING: usize = 6;
+const MAIN_GLB_OPTS: usize = 7;
+const MAIN_FACIAL: usize = 8;
+const MAIN_BODY: usize = 9;
+const MAIN_APPLY: usize = 10;
+const MAIN_RESTORE: usize = 11;
+const MAIN_COPY_NEAREST: usize = 12;
+const MAIN_AM_PRESET: usize = 13;
+const MAIN_SAVE: usize = 14;
+const MAIN_REMEMBER: usize = 15;
+const MAIN_CLEAR_SAVED: usize = 16;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -5059,6 +5068,8 @@ struct ReplaceMenu {
     staged_target: Option<(Target, String)>,
     /// The replacement picked in the menu and not applied yet.
     staged_to: Option<StagedTo>,
+    /// Index of the selected pack on [`PAGE_BODY_PACK_DETAIL`].
+    selected_body_pack: usize,
 }
 
 /// A replacement picked in the menu, applied only by Apply (picking one side never swaps anyone).
@@ -5321,6 +5332,7 @@ impl ReplaceMenu {
             pulse: 0,
             staged_target: None,
             staged_to: None,
+            selected_body_pack: 0,
         }
     }
 
@@ -5575,6 +5587,14 @@ impl ReplaceMenu {
             detail_lbl
         };
         let protagonist_lbl = s.protagonist.summary_label();
+        let bp_diag = s.body_packs.diagnostics();
+        let bp_lbl = if bp_diag.active_slots > 0 {
+            format!("{} active / {} found", bp_diag.active_slots, bp_diag.discovered_count)
+        } else if bp_diag.discovered_count > 0 {
+            format!("{} found", bp_diag.discovered_count)
+        } else {
+            String::from("mods\\body_packs\\")
+        };
         vec![
             Row::toggle(TR.t("main.enabled"), s.replacer.is_enabled())
                 .detail(active_tag)
@@ -5582,6 +5602,9 @@ impl ReplaceMenu {
             Row::submenu(TR.t("main.protagonist"))
                 .detail(protagonist_lbl)
                 .description(TR.t("main.protagonist_desc")),
+            Row::submenu("Body Packs (Hybrid / Full)")
+                .detail(bp_lbl)
+                .description("Load custom body_pack.json + 560-bone .glb packs from mods\\body_packs\\ with Hybrid (keeps retail Head, FaceEngine & strand hair) or Full swap mode and automatic wardrobe-rebuild watchdog."),
             Row::submenu(TR.t("main.target")).detail(from_lbl).description(TR.t("main.target_desc")),
             Row::submenu(TR.t("main.in_game")).detail(to_lbl.clone()).description(TR.t("main.in_game_desc")),
             Row::submenu(TR.t("main.glb"))
@@ -5617,6 +5640,106 @@ impl ReplaceMenu {
                 p.set_rows(self.main_rows());
             }
         }
+    }
+
+    fn body_packs_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let pd = s.body_packs.diagnostics();
+        let mode_lbl = if s.body_packs.full_mode {
+            "Full (Head+Body)"
+        } else {
+            "Hybrid (Keep Head+Hair)"
+        };
+        let mut rows = vec![
+            Row::action("Rescan mods\\body_packs\\")
+                .detail(format!("{} found", s.body_packs.packs().len()))
+                .description("Scans <game>\\mods\\body_packs\\*\\body_pack.json for custom character & body packs."),
+            Row::toggle("Full Swap Mode (OFF = Hybrid)", s.body_packs.full_mode)
+                .detail(mode_lbl)
+                .description("OFF (Recommended Hybrid): preserves retail GTA VI Head, FaceEngine facial expressions & strand hair while swapping body drawables. ON: swaps head + body."),
+            Row::action("Restore Vanilla Body (All)")
+                .detail(format!("{} active", pd.active_slots))
+                .description("Restores all active Body Pack swaps back to retail GTA VI meshes."),
+            Row::action("Live Pack Diagnostics")
+                .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
+                .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
+        ];
+        if s.body_packs.packs().is_empty() {
+            rows.push(
+                Row::action("(No packs found)")
+                    .detail("mods\\body_packs\\")
+                    .description("Place a pack folder containing body_pack.json, body.glb, and optional tex_diffuse/bump/spec PNGs into <game>\\mods\\body_packs\\<name>\\."),
+            );
+        } else {
+            for pack in s.body_packs.packs() {
+                let is_active = body_packs::TargetSlot::ALL
+                    .iter()
+                    .any(|&slot| s.body_packs.active_folder_for(slot) == Some(pack.folder_name.as_str()));
+                let badge = if is_active {
+                    String::from("[ACTIVE]")
+                } else {
+                    String::from(pack.manifest.ped_target.label())
+                };
+                rows.push(
+                    Row::submenu(pack.folder_name.clone())
+                        .detail(badge)
+                        .description(format!(
+                            "{} | {} | {}v / {}t / {} bones | Neck {}",
+                            pack.manifest.name,
+                            pack.manifest.mode.label(),
+                            pack.manifest.stats.vertex_count,
+                            pack.manifest.stats.triangle_count,
+                            pack.manifest.stats.bone_count,
+                            pack.manifest.neck_match_hex,
+                        )),
+                );
+            }
+        }
+        Page::new(PAGE_BODY_PACKS, "Body Packs", rows)
+    }
+
+    fn body_pack_detail_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let Some(pack) = s.body_packs.packs().get(self.selected_body_pack) else {
+            drop(s);
+            return self.body_packs_page();
+        };
+        let mode = s.body_packs.effective_mode();
+        let badge = |slot: body_packs::TargetSlot| -> &str {
+            if s.body_packs.active_folder_for(slot) == Some(pack.folder_name.as_str()) {
+                "ACTIVE"
+            } else {
+                mode.label()
+            }
+        };
+        let rows = vec![
+            Row::action("Apply to Lucia")
+                .detail(badge(body_packs::TargetSlot::Lucia))
+                .description("Applies this pack onto Lucia with automatic wardrobe-rebuild watchdog."),
+            Row::action("Apply to Jason")
+                .detail(badge(body_packs::TargetSlot::Jason))
+                .description("Applies this pack onto Jason with automatic wardrobe-rebuild watchdog."),
+            Row::action("Apply to Nearest NPC")
+                .detail(if s.body_packs.active_folder_for(body_packs::TargetSlot::NearestNpc) == Some(pack.folder_name.as_str()) { "ACTIVE" } else { "within 15m" })
+                .description("Applies this pack onto the nearest live NPC within 15 m."),
+            Row::action("Restore Lucia to Vanilla")
+                .description("Restores Lucia's retail GTA VI body mesh."),
+            Row::action("Restore Jason to Vanilla")
+                .description("Restores Jason's retail GTA VI body mesh."),
+            Row::action("Restore Nearest NPC to Vanilla")
+                .description("Restores the pinned NPC back to retail GTA VI meshes."),
+            Row::action("Pack Manifest Info")
+                .detail(format!("{}v / {}b", pack.manifest.stats.vertex_count, pack.manifest.stats.bone_count))
+                .description(format!(
+                    "{} | GLB: {} | Mode: {} | Target: {} | Neck: {}",
+                    pack.manifest.name,
+                    pack.manifest.glb_path,
+                    pack.manifest.mode.label(),
+                    pack.manifest.ped_target.label(),
+                    pack.manifest.neck_match_hex,
+                )),
+        ];
+        Page::new(PAGE_BODY_PACK_DETAIL, pack.folder_name.clone(), rows)
     }
 
     fn target_page(&self) -> Page {
@@ -6012,6 +6135,10 @@ impl MenuHandler for ReplaceMenu {
             Event::Selected { page: PAGE_MAIN, row: MAIN_PROTAGONIST } => {
                 menu.push(self.protagonist_page());
             }
+            Event::Selected { page: PAGE_MAIN, row: MAIN_BODY_PACKS } => {
+                self.shared.borrow_mut().body_packs.ensure_scanned();
+                menu.push(self.body_packs_page());
+            }
             Event::Selected { page: PAGE_MAIN, row: MAIN_TARGET } => {
                 menu.push(self.target_page());
             }
@@ -6040,6 +6167,7 @@ impl MenuHandler for ReplaceMenu {
             Event::Selected { page: PAGE_MAIN, row: MAIN_RESTORE } => {
                 let mut s = self.shared.borrow_mut();
                 s.protagonist.revert(g);
+                s.body_packs.clear_all();
                 s.restore_native_swap(g);
                 s.restore_entity_swaps(g);
                 fallback_d3d12::clear();
@@ -6073,6 +6201,75 @@ impl MenuHandler for ReplaceMenu {
                 s.saved_protagonist = None;
                 drop(s);
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
+            }
+
+            // Body Packs (Hybrid / Full) submenu
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 1, on } => {
+                self.shared.borrow_mut().body_packs.full_mode = on;
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_packs_page();
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACKS, row } => {
+                match row {
+                    0 => {
+                        let n = self.shared.borrow_mut().body_packs.rescan();
+                        let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
+                    }
+                    2 => {
+                        self.shared.borrow_mut().body_packs.clear_all();
+                        let _ = g.notify("Restored vanilla meshes for all Body Packs");
+                    }
+                    3 => {
+                        let pd = self.shared.borrow().body_packs.diagnostics();
+                        let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                    }
+                    r if r >= 4 => {
+                        let idx = r - 4;
+                        let len = self.shared.borrow().body_packs.packs().len();
+                        if idx < len {
+                            self.selected_body_pack = idx;
+                            menu.push(self.body_pack_detail_page());
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_packs_page();
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACK_DETAIL, row } => {
+                let idx = self.selected_body_pack;
+                let msg = {
+                    let mut s = self.shared.borrow_mut();
+                    match row {
+                        0 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia),
+                        1 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Jason),
+                        2 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::NearestNpc),
+                        3 => {
+                            s.body_packs.clear_slot(body_packs::TargetSlot::Lucia);
+                            Ok(String::from("Restored Lucia to vanilla"))
+                        }
+                        4 => {
+                            s.body_packs.clear_slot(body_packs::TargetSlot::Jason);
+                            Ok(String::from("Restored Jason to vanilla"))
+                        }
+                        5 => {
+                            s.body_packs.clear_slot(body_packs::TargetSlot::NearestNpc);
+                            Ok(String::from("Restored Nearest NPC to vanilla"))
+                        }
+                        _ => Ok(String::new()),
+                    }
+                };
+                match msg {
+                    Ok(m) if !m.is_empty() => { let _ = g.notify(&m); }
+                    Err(e) => { let _ = g.notify(&format!("Body pack error: {e}")); }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_pack_detail_page();
+                }
             }
 
             // Protagonist Swap (Own Skeleton) submenu

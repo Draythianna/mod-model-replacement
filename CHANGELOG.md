@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2-beta.1
+
+- **Custom Body & Character Pack Loader (`mods\body_packs\*\body_pack.json`)**:
+  - New **Body Packs (Hybrid / Full)** submenu in the in-game menu for browsing and applying packaged `.glb` + PBR texture character/body packs onto Lucia, Jason, or the nearest NPC.
+  - **Direct 560+ GTA VI Bone Resolution**: probes `joaat_lower(joint_name)` directly against the live skeleton before falling back to heuristic retargeting — natively binding fingers (`SKEL_L/R_Finger00..43`), facial (`FB_*`), and extended GTA VI `1.0.2.1` skeleton bones.
+  - **Hybrid Mode (default) + Targeted Low-Vert Slots**: keeps retail GTA VI Head, `FaceEngine` facial expressions, and strand hair untouched while swapping body drawables; relaxes the minimum slot vertex floor down to `64` vertices for targeted sub-meshes.
+  - **3-TXD PBR Atlas Support**: decodes and caches up to 4096×4096 Diffuse, Bump, and Specular atlases via `ped_tex` without clobbering NPC swap bindings.
+  - **Wardrobe-Rebuild Watchdog**: monitors each swapped ped's live drawable signature every 100 ms and cleanly re-binds active packs after outfit or clothing changes with zero dangling GPU writes.
+
 ## v0.4.1
 
 - **Fixed: custom `.glb` / `.vrm` meshes still shattered on Vodka (`larp-gpu::pieces`) after `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`.**

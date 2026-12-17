@@ -31,10 +31,15 @@ const HASH_SPEC: u32 = 0xC1C0_1CC4;
 const HASH_ALT: u32 = 0x0149_D3C3;
 
 const SLOTS: usize = 1024;
+const PACK_SLOTS: usize = 64;
 /// (shader group, unused, diffuse, bump, spec); 0 = free.
 static MAP: [[AtomicUsize; 5]; SLOTS] = [const { [const { AtomicUsize::new(0) }; 5] }; SLOTS];
 /// Used slots of `MAP` (the render-thread hook scans only these).
 static MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Independent body-pack shader-group table `(sg, diffuse, bump, spec)` so `set_map` from NPC
+/// scans never overwrites active body-pack PBR atlas bindings.
+static PACK_MAP: [[AtomicUsize; 4]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS];
+static PACK_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Original 5 bytes of each call site (restored on unload).
 static SAVED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static MAT_SAVED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -144,6 +149,7 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
         l[0].store(tbl, Relaxed);
         l[1].store(comp as usize, Relaxed);
     }
+    let mut matched = false;
     let n = MAP_COUNT.load(Ordering::Acquire).min(SLOTS);
     for m in &MAP[..n] {
         // Keyed by shader group: a host drawable's group is shared by every ped wearing it, and
@@ -167,7 +173,35 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
             if viper::debug::enabled() {
                 HITS.fetch_add(1, Relaxed);
             }
+            matched = true;
             break;
+        }
+    }
+    if !matched {
+        let pn = PACK_MAP_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+        for m in &PACK_MAP[..pn] {
+            if m[0].load(Relaxed) == sg {
+                let set: SetTex = unsafe { core::mem::transmute(base + SET_TEX_RVA) };
+                let d = m[1].load(Relaxed);
+                if d != 0 {
+                    unsafe {
+                        set(d, sg, HASH_DIFFUSE as u64);
+                        set(d, sg, HASH_ALT as u64);
+                    }
+                }
+                let b = m[2].load(Relaxed);
+                if b != 0 {
+                    unsafe { set(b, sg, HASH_BUMP as u64) };
+                }
+                let sp = m[3].load(Relaxed);
+                if sp != 0 {
+                    unsafe { set(sp, sg, HASH_SPEC as u64) };
+                }
+                if viper::debug::enabled() {
+                    HITS.fetch_add(1, Relaxed);
+                }
+                break;
+            }
         }
     }
     r
@@ -249,7 +283,11 @@ pub fn uninstall() {
     LENDER_DH.store(0, Ordering::Release);
     MAT_TARGET_COUNT.store(0, Ordering::Release);
     SG_MAP_COUNT.store(0, Ordering::Release);
+    PACK_MAP_COUNT.store(0, Ordering::Release);
     for m in &MAP {
+        m[0].store(0, Relaxed);
+    }
+    for m in &PACK_MAP {
         m[0].store(0, Relaxed);
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -334,4 +372,48 @@ pub fn set_map(entries: &[(usize, usize, usize, usize, usize)]) {
         viper::dlog!("model-replacement: texture map full ({} > {SLOTS} entries)", entries.len());
     }
     MAP_COUNT.store(entries.len().min(SLOTS), Ordering::Release);
+}
+
+/// Registers (or updates) one body-pack PBR shader-group binding independently of `set_map`.
+pub fn set_pack_sg(sg: usize, diffuse: usize, bump: usize, spec: usize) {
+    if sg == 0 || diffuse == 0 {
+        return;
+    }
+    let n = PACK_MAP_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+    for slot in &PACK_MAP[..n] {
+        if slot[0].load(Relaxed) == sg {
+            slot[1].store(diffuse, Relaxed);
+            slot[2].store(bump, Relaxed);
+            slot[3].store(spec, Relaxed);
+            return;
+        }
+    }
+    for (idx, slot) in PACK_MAP.iter().enumerate() {
+        if slot[0].load(Relaxed) == 0 {
+            slot[1].store(diffuse, Relaxed);
+            slot[2].store(bump, Relaxed);
+            slot[3].store(spec, Relaxed);
+            slot[0].store(sg, Ordering::Release);
+            if idx + 1 > n {
+                PACK_MAP_COUNT.store(idx + 1, Ordering::Release);
+            }
+            return;
+        }
+    }
+}
+
+/// Removes one body-pack shader-group binding.
+pub fn clear_pack_sg(sg: usize) {
+    if sg == 0 {
+        return;
+    }
+    let n = PACK_MAP_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+    for slot in &PACK_MAP[..n] {
+        if slot[0].load(Relaxed) == sg {
+            slot[0].store(0, Ordering::Release);
+            slot[1].store(0, Relaxed);
+            slot[2].store(0, Relaxed);
+            slot[3].store(0, Relaxed);
+        }
+    }
 }
