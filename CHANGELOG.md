@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Added: `.fbx` models.** Drop a binary `.fbx` into `mods/models/`; the first time it is used it is converted to `<name>.fbx.glb` next to it (skeleton, skin weights, materials and textures kept; Blender's 100x unit scale is corrected). Textures that are not embedded are read from a subfolder with the model's name (`beast.fbx` -> `mods/models/beast/`), then from the models folder itself.
+- **Fixed: F8 menu changes (scale, height, rig) did not apply to the in-game swap and froze the skeleton.** They now apply live.
+- **Fixed: "Save settings" failed for in-game models; model options were never saved.** Scale, height offset, rig, shadow, hide-original, skip-in-vehicle and occlusion-cull are now saved and restored.
+- **Fixed: `scale = "0.01"` was clamped to 0.05.** The range is now 0.001-50, with finer menu steps and a new `rig = "skeleton"` option.
+
 ## v0.4.1
 
 - **Fixed: custom `.glb` / `.vrm` meshes still shattered on Vodka (`larp-gpu::pieces`) after `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`.**

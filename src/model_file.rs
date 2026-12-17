@@ -93,10 +93,34 @@ pub fn prepare(path: &str) -> String {
         Some(i) => String::from(&full[..=i]),
         None => String::new(),
     };
-    let load = |name: &str| -> Option<Vec<u8>> {
-        let wide: Vec<u16> = alloc::format!("{dir}{name}").encode_utf16().collect();
+    // Textures that are not inside the FBX are looked up in a folder named like the model
+    // (`beast.fbx` -> `beast/`), then next to the model. A name the FBX gives with a different
+    // extension (`body.tga` when only `body.png` exists) is matched by its base name.
+    let stem = {
+        let f = &full[dir.len()..];
+        String::from(&f[..f.len().saturating_sub(4)])
+    };
+    let read_at = |rel: &str| -> Option<Vec<u8>> {
+        let wide: Vec<u16> = alloc::format!("{dir}{rel}").encode_utf16().collect();
         let wp = viper_rt::sys::WidePath::join(&[&wide], "");
         viper_rt::sys::read_file(&wp, 64 << 20)
+    };
+    let load = |name: &str| -> Option<Vec<u8>> {
+        let base = match name.rfind('.') {
+            Some(i) => &name[..i],
+            None => name,
+        };
+        for folder in [alloc::format!("{stem}/"), String::new()] {
+            if let Some(d) = read_at(&alloc::format!("{folder}{name}")) {
+                return Some(d);
+            }
+            for ext in ["png", "PNG", "jpg", "jpeg", "JPG"] {
+                if let Some(d) = read_at(&alloc::format!("{folder}{base}.{ext}")) {
+                    return Some(d);
+                }
+            }
+        }
+        None
     };
     let glb = match crate::fbx::fbx_to_glb(&bytes, &load) {
         Ok(g) => g,
