@@ -23,7 +23,7 @@ use viper::bone_rig::SegmentPiece;
 use viper::glb::{GlbAsset, GlbError};
 use viper::scene3d::{Instance, SceneCamera, MAX_INSTANCES, MAX_SLOTS};
 
-use super::fallback_raster::RasterMesh;
+use super::fallback_raster::{DebugOverlayData, RasterMesh};
 
 // -------------------------------------------------------------------------------------------------
 // D3D12 / DXGI ABI structs (Windows x64)
@@ -181,23 +181,31 @@ struct SharedScene {
     meshes: Vec<Option<RasterMesh>>,
     camera: SceneCamera,
     instances: Vec<Instance>,
+    debug_camera: SceneCamera,
+    debug_overlay: DebugOverlayData,
 }
 
 impl SharedScene {
     const fn new() -> Self {
+        let zero_cam = SceneCamera {
+            pos: [0.0; 3],
+            fov_deg: 50.0,
+            right: [1.0, 0.0, 0.0],
+            time_hr: 12.0,
+            forward: [0.0, 1.0, 0.0],
+            fog_density: 0.0,
+            up: [0.0, 0.0, 1.0],
+            sun_elev: 0.0,
+        };
         Self {
             meshes: Vec::new(),
-            camera: SceneCamera {
-                pos: [0.0; 3],
-                fov_deg: 50.0,
-                right: [1.0, 0.0, 0.0],
-                time_hr: 12.0,
-                forward: [0.0, 1.0, 0.0],
-                fog_density: 0.0,
-                up: [0.0, 0.0, 1.0],
-                sun_elev: 0.0,
-            },
+            camera: zero_cam,
             instances: Vec::new(),
+            debug_camera: zero_cam,
+            debug_overlay: DebugOverlayData {
+                lines: Vec::new(),
+                dots: Vec::new(),
+            },
         }
     }
 }
@@ -205,6 +213,7 @@ impl SharedScene {
 static SCENE_LOCK: AtomicBool = AtomicBool::new(false);
 static SCENE_DATA: SyncCell<SharedScene> = SyncCell(UnsafeCell::new(SharedScene::new()));
 static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+static HAS_DEBUG_OVERLAY: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn try_lock(flag: &AtomicBool) -> bool {
@@ -226,11 +235,25 @@ fn unlock(flag: &AtomicBool) {
 
 /// Parses and stores a `.glb` / `.vrm` mesh in fallback slot `slot` (`0..MAX_SLOTS`).
 /// Returns `(raster_verts, raster_tris, decoded_textures)` on success.
+#[allow(dead_code)]
 pub fn register_glb_bytes(slot: u32, bytes: &[u8]) -> Result<(usize, usize, usize), GlbError> {
     if slot >= MAX_SLOTS {
         return Err(GlbError::InvalidAccessor);
     }
     let mesh = RasterMesh::from_glb_bytes(bytes)?;
+    register_raster_mesh(slot, mesh)
+}
+
+/// Registers an already-parsed [`GlbAsset`] (`.glb`, `.vrm`, or `.fbx`) into fallback `slot`.
+pub fn register_asset(slot: u32, asset: &GlbAsset) -> Result<(usize, usize, usize), GlbError> {
+    if slot >= MAX_SLOTS {
+        return Err(GlbError::InvalidAccessor);
+    }
+    let mesh = RasterMesh::from_glb_asset(asset)?;
+    register_raster_mesh(slot, mesh)
+}
+
+fn register_raster_mesh(slot: u32, mesh: RasterMesh) -> Result<(usize, usize, usize), GlbError> {
     let stats = (mesh.positions.len(), mesh.triangle_count(), mesh.textures.len());
 
     spin_lock(&SCENE_LOCK);
@@ -295,6 +318,37 @@ pub fn clear() {
         unsafe {
             let s = &mut *SCENE_DATA.0.get();
             s.instances.clear();
+        }
+        unlock(&SCENE_LOCK);
+    }
+}
+
+/// Publishes a 3D debug wireframe/vertex-cloud overlay frame (reserved for non-vkd3d hosts).
+#[allow(dead_code)]
+pub fn submit_debug_overlay(camera: &SceneCamera, overlay: DebugOverlayData) {
+    if overlay.is_empty() {
+        clear_debug_overlay();
+        return;
+    }
+    spin_lock(&SCENE_LOCK);
+    unsafe {
+        let s = &mut *SCENE_DATA.0.get();
+        s.debug_camera = *camera;
+        s.debug_overlay = overlay;
+    }
+    HAS_DEBUG_OVERLAY.store(true, Ordering::Release);
+    unlock(&SCENE_LOCK);
+}
+
+/// Clears the active Body Packs debug overlay so `Present` performs zero debug rendering work.
+#[allow(dead_code)]
+pub fn clear_debug_overlay() {
+    HAS_DEBUG_OVERLAY.store(false, Ordering::Release);
+    if try_lock(&SCENE_LOCK) {
+        unsafe {
+            let s = &mut *SCENE_DATA.0.get();
+            s.debug_overlay.lines.clear();
+            s.debug_overlay.dots.clear();
         }
         unlock(&SCENE_LOCK);
     }
@@ -970,7 +1024,7 @@ mod win_impl {
 
     unsafe fn render_onto_swapchain(sc: *mut c_void) {
         if !ACTIVE.load(Ordering::Acquire)
-            || !HAS_FRAME.load(Ordering::Acquire)
+            || (!HAS_FRAME.load(Ordering::Acquire) && !HAS_DEBUG_OVERLAY.load(Ordering::Acquire))
             || DEVICE_FAULTED.load(Ordering::Acquire)
         {
             return;
@@ -1040,16 +1094,22 @@ mod win_impl {
         // registration is rare (only on config/menu change), trying SCENE_LOCK is non-blocking.
         let region = if try_lock(&SCENE_LOCK) {
             let s = &*SCENE_DATA.0.get();
-            pipe.frame_instances.clear();
-            pipe.frame_instances.extend_from_slice(&s.instances);
-            let cam = s.camera;
-            let reg = pipe.rasterizer.render_scene(
-                &s.meshes,
-                &cam,
-                &pipe.frame_instances,
-                screen_w,
-                screen_h,
-            );
+            let reg = if HAS_DEBUG_OVERLAY.load(Ordering::Acquire) && !s.debug_overlay.is_empty() {
+                let cam = s.debug_camera;
+                pipe.rasterizer
+                    .render_debug_overlay(&cam, &s.debug_overlay, screen_w, screen_h)
+            } else {
+                pipe.frame_instances.clear();
+                pipe.frame_instances.extend_from_slice(&s.instances);
+                let cam = s.camera;
+                pipe.rasterizer.render_scene(
+                    &s.meshes,
+                    &cam,
+                    &pipe.frame_instances,
+                    screen_w,
+                    screen_h,
+                )
+            };
             unlock(&SCENE_LOCK);
             reg
         } else {
@@ -1551,7 +1611,10 @@ mod win_impl {
             let s = &mut *SCENE_DATA.0.get();
             s.instances.clear();
             s.meshes.clear();
+            s.debug_overlay.lines.clear();
+            s.debug_overlay.dots.clear();
         }
+        HAS_DEBUG_OVERLAY.store(false, Ordering::Release);
         unlock(&SCENE_LOCK);
         LOGGED_FIRST_DRAW.store(false, Ordering::Release);
     }
@@ -1579,7 +1642,10 @@ mod win_impl {
             let s = &mut *SCENE_DATA.0.get();
             s.instances.clear();
             s.meshes.clear();
+            s.debug_overlay.lines.clear();
+            s.debug_overlay.dots.clear();
         }
+        HAS_DEBUG_OVERLAY.store(false, Ordering::Release);
         unlock(&SCENE_LOCK);
     }
 

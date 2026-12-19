@@ -1,9 +1,10 @@
-//! Pure `#![no_std]` embedded PNG and JPEG texture decoder for `.glb` / `.vrm` materials.
+//! Pure `#![no_std]` PNG, JPEG, BMP, and TGA texture decoder for `.glb` / `.vrm` / `.fbx` materials.
 //!
 //! Zero `std` and zero OS/CRT imports: uses `miniz_oxide` (alloc-only inflate) for PNG `IDAT`
-//! streams and `zune-jpeg` (`default-features = false`, scalar `no_std`) for baseline and
-//! progressive JPEGs. Decoded textures larger than [`MAX_TEX_DIM`] in either dimension are
-//! box-filtered down on load to keep memory small and cache-friendly during 60 FPS rasterization.
+//! streams, `zune-jpeg` (`default-features = false`, scalar `no_std`) for baseline and
+//! progressive JPEGs, plus pure-Rust BMP (24/32-bit `BI_RGB`) and TGA (uncompressed & RLE
+//! 8/24/32-bit) decoders for external `.fbx` textures. Decoded textures larger than [`MAX_TEX_DIM`]
+//! in either dimension are box-filtered down on load to keep memory small and cache-friendly.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,12 +35,16 @@ pub fn decode_image_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
     decode_image_rgba8_max(bytes, MAX_TEX_DIM)
 }
 
-/// Decodes a PNG or JPEG byte slice into RGBA8 pixels, downsampling only if larger than `max_dim`.
+/// Decodes a PNG, JPEG, BMP, or TGA byte slice into RGBA8 pixels, downsampling only if larger than `max_dim`.
 pub fn decode_image_rgba8_max(bytes: &[u8], max_dim: u32) -> Option<DecodedTexture> {
     let raw = if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         decode_png_rgba8(bytes)?
     } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         decode_jpeg_rgba8(bytes)?
+    } else if bytes.len() >= 54 && &bytes[..2] == b"BM" {
+        decode_bmp_rgba8(bytes)?
+    } else if bytes.len() >= 18 {
+        decode_tga_rgba8(bytes)?
     } else {
         return None;
     };
@@ -591,6 +596,184 @@ fn decode_png_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
     })
 }
 
+/// Pure `#![no_std]` Windows BMP (`BI_RGB`, 24-bit BGR or 32-bit BGRA) decoder.
+fn decode_bmp_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
+    if bytes.len() < 54 || &bytes[..2] != b"BM" {
+        return None;
+    }
+    let data_off = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
+    if dib_size < 40 || data_off >= bytes.len() {
+        return None;
+    }
+    let width_i = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let height_i = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    let planes = u16::from_le_bytes(bytes[26..28].try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
+    if planes != 1 || (compression != 0 && compression != 3) || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    if width_i <= 0 || height_i == 0 {
+        return None;
+    }
+    let top_down = height_i < 0;
+    let width = width_i as u32;
+    let height = height_i.unsigned_abs();
+    if width > MAX_RAW_DIM || height > MAX_RAW_DIM {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let bpp_bytes = (bpp / 8) as usize;
+    let row_stride = (w.checked_mul(bpp_bytes)? + 3) & !3;
+    let needed = data_off.checked_add(row_stride.checked_mul(h)?)?;
+    if needed > bytes.len() {
+        return None;
+    }
+    let mut pixels = vec![[0u8; 4]; w.checked_mul(h)?];
+    let mut any_nonzero_alpha = false;
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let row = &bytes[data_off + src_y * row_stride..data_off + (src_y + 1) * row_stride];
+        let dst_row = y * w;
+        if bpp == 24 {
+            for x in 0..w {
+                let p = x * 3;
+                pixels[dst_row + x] = [row[p + 2], row[p + 1], row[p], 255];
+            }
+        } else {
+            for x in 0..w {
+                let p = x * 4;
+                let a = row[p + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                pixels[dst_row + x] = [row[p + 2], row[p + 1], row[p], a];
+            }
+        }
+    }
+    // Many 32-bit BMP exporters leave the alpha channel all-zero for opaque BGRX images.
+    if bpp == 32 && !any_nonzero_alpha {
+        for px in &mut pixels {
+            px[3] = 255;
+        }
+    }
+    Some(DecodedTexture { width, height, pixels })
+}
+
+/// Pure `#![no_std]` Truevision TGA decoder (uncompressed & RLE, 8-bit grayscale and 24/32-bit BGR/BGRA).
+fn decode_tga_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
+    if bytes.len() < 18 {
+        return None;
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
+    let pixel_depth = bytes[16];
+    let descriptor = bytes[17];
+
+    // Strict header validation so arbitrary non-TGA binary blobs are rejected cleanly.
+    if color_map_type != 0 {
+        return None;
+    }
+    let (is_rle, is_gray) = match image_type {
+        2 => (false, false),
+        3 => (false, true),
+        10 => (true, false),
+        11 => (true, true),
+        _ => return None,
+    };
+    let valid_depth = if is_gray {
+        pixel_depth == 8
+    } else {
+        pixel_depth == 24 || pixel_depth == 32
+    };
+    if !valid_depth || width == 0 || height == 0 || width > MAX_RAW_DIM || height > MAX_RAW_DIM {
+        return None;
+    }
+
+    let mut pos = 18usize.checked_add(id_len)?;
+    if pos >= bytes.len() {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let total = w.checked_mul(h)?;
+    let bpp = (pixel_depth / 8) as usize;
+
+    let read_px = |src: &[u8], off: usize| -> Option<[u8; 4]> {
+        if off + bpp > src.len() {
+            return None;
+        }
+        Some(match bpp {
+            1 => {
+                let g = src[off];
+                [g, g, g, 255]
+            }
+            3 => [src[off + 2], src[off + 1], src[off], 255],
+            4 => [src[off + 2], src[off + 1], src[off], src[off + 3]],
+            _ => return None,
+        })
+    };
+
+    let mut raw = Vec::with_capacity(total);
+    if !is_rle {
+        let needed = pos.checked_add(total.checked_mul(bpp)?)?;
+        if needed > bytes.len() {
+            return None;
+        }
+        for _ in 0..total {
+            raw.push(read_px(bytes, pos)?);
+            pos += bpp;
+        }
+    } else {
+        while raw.len() < total {
+            if pos >= bytes.len() {
+                return None;
+            }
+            let hdr = bytes[pos];
+            pos += 1;
+            let count = ((hdr & 0x7F) as usize) + 1;
+            if raw.len() + count > total {
+                return None;
+            }
+            if (hdr & 0x80) != 0 {
+                let px = read_px(bytes, pos)?;
+                pos += bpp;
+                for _ in 0..count {
+                    raw.push(px);
+                }
+            } else {
+                for _ in 0..count {
+                    raw.push(read_px(bytes, pos)?);
+                    pos += bpp;
+                }
+            }
+        }
+    }
+
+    let top_origin = (descriptor & 0x20) != 0;
+    let right_origin = (descriptor & 0x10) != 0;
+    let pixels = if top_origin && !right_origin {
+        raw
+    } else {
+        let mut flipped = vec![[0u8; 4]; total];
+        for y in 0..h {
+            let dst_y = if top_origin { y } else { h - 1 - y };
+            for x in 0..w {
+                let dst_x = if right_origin { w - 1 - x } else { x };
+                flipped[dst_y * w + dst_x] = raw[y * w + x];
+            }
+        }
+        flipped
+    };
+
+    Some(DecodedTexture { width, height, pixels })
+}
+
 #[cfg(test)]
 pub fn encode_test_png_rgba(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
@@ -673,5 +856,45 @@ mod tests {
         assert_eq!(ds.width, 512);
         assert_eq!(ds.height, 256);
         assert_eq!(ds.pixels[0], [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn decodes_24bit_bmp_bottom_up() {
+        // 2x2 24-bit BMP (row stride = 8 bytes with 2 bytes padding per row)
+        let mut bmp = vec![0u8; 54 + 16];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        // Bottom row (y=1): [blue=(0,0,255), green=(0,255,0)] in BGR
+        bmp[54..60].copy_from_slice(&[255, 0, 0, 0, 255, 0]);
+        // Top row (y=0): [red=(255,0,0), white=(255,255,255)] in BGR
+        bmp[62..68].copy_from_slice(&[0, 0, 255, 255, 255, 255]);
+        let dec = decode_image_rgba8(&bmp).expect("valid 24-bit BMP");
+        assert_eq!((dec.width, dec.height), (2, 2));
+        assert_eq!(dec.pixels[0], [255, 0, 0, 255]);
+        assert_eq!(dec.pixels[1], [255, 255, 255, 255]);
+        assert_eq!(dec.pixels[2], [0, 0, 255, 255]);
+        assert_eq!(dec.pixels[3], [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_rle_32bit_tga_top_left() {
+        let mut tga = vec![0u8; 18];
+        tga[2] = 10; // RLE true-color
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&1u16.to_le_bytes());
+        tga[16] = 32; // BGRA
+        tga[17] = 0x28; // top-left origin, 8 alpha bits
+        // RLE packet: 2 identical pixels (0x80 | 1) of BGRA = (40, 80, 200, 180)
+        tga.push(0x81);
+        tga.extend_from_slice(&[40, 80, 200, 180]);
+        let dec = decode_image_rgba8(&tga).expect("valid RLE TGA");
+        assert_eq!((dec.width, dec.height), (2, 1));
+        assert_eq!(dec.pixels[0], [200, 80, 40, 180]);
+        assert_eq!(dec.pixels[1], [200, 80, 40, 180]);
     }
 }

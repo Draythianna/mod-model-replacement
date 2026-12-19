@@ -1,0 +1,4503 @@
+//! Enhanced Native Multi-Part `.glb` / `.vrm` Ped Avatar Swapper (`#![no_std]` + `alloc`).
+//!
+//! Combines all 3 fixes on top of `viper` `a7e1e1e9` without touching `write_sga_buffer_in_place`:
+//! 1. **T-Pose -> A-Pose LBS Rest-Pose Retargeting (`crate::rest_pose`)** + **Per-Host Rockstar-
+//!    Sorted `own_palette` Merge (`grmModel::m_BoneIds` + cached `pmaps`)** so EVERY used outfit
+//!    component skins arms, hands, fingers, fluff, tail, and head with `cost = 0.0` (zero frozen
+//!    T-pose arms, zero floating detached fur chunks!).
+//! 2. **Multi-Material UV Texture Atlas (`crate::tex_atlas`)** so ALL materials (`materials=5`
+//!    body, eyes, hair, fluff, claws, accessories) render with their exact textures/colors and
+//!    4px bleed gutters.
+//! 3. **Full 12-Sampler Ped Overlay Neutralization + `ShaderSlotGuard` + `maintain_textures`**
+//!    neutralizing `0x7C00_55B9` (DetailTex weave), `0x0CD2_7763` (DetailBump weave), `0x0149_D3C3`
+//!    (`SHINE_2` vs `AltDiffuse`), and all 6 skin/wrinkle/dirt/SSS overlays so Jason/Lucia's
+//!    fabric weave and pores never bleed onto custom avatars (and restore 100% cleanly!).
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use viper::facial::SkeletonBufferView;
+use viper::glb::{self, GlbAsset, NativeMeshPack};
+use viper::native_mesh::{
+    self, BuiltSoaVb, GeometryDesc, GlbToBind, HASH_ALT_DIFFUSE, MODEL_BONE_PALETTE,
+    PedComponentGuard, ShaderTextureBackup, SoaTemplate, TextureBindings,
+    bind_shader_group_texture_hashes, bind_shader_group_textures, bind_to_vertex_space,
+    build_color_palette, build_native_vb, build_rage_meshlet_buf, drawable_first_shader_index,
+    glb_joint_positions, hide_ped_components_keep, inspect_geometry, instance_get_texture_view,
+    map_to_palette, model_palette, native_joint_ids, OUR_VIEWS, ped_draw_handler, ped_skeleton,
+    plausible, render_data_ptrs, resolve_runtime_texture_ptr, restore_ped_components,
+    set_all_geometry_shaders, sg_diffuse_shader, shader_var_slot, skeleton_bone_index,
+    sort_triangles_spatially,
+};
+use viper::textures::RuntimeTexture;
+use viper::{Game, Ped};
+use viper_rt::layout::game::native_mesh as nm;
+
+use crate::rest_pose::{patch_host_palette_in_place, retarget_limbs_to_gta_bind};
+use crate::sga_flush::{self, FlushSummary};
+use crate::shader_restore::{
+    HASH_DETAIL_BUMP, HASH_DETAIL_TEX, HASH_ZERO_OVERLAYS, PED_SAMPLER_HASHES, ShaderSlotGuard,
+};
+use crate::hide_original::HideOriginal;
+use crate::tex_atlas;
+
+const MAX_PED_COMPONENTS: usize = 64;
+const VAR_TYPE_TEXTURE: u8 = 0;
+/// `CPedRenderData::m_HairActiveMask` (`[u32; 2]`): bitmask checked by
+/// `CPedDrawHandler_SubmitHairGroomsToDrawList` (`0x3B0180`). Zeroing hides 100% of strand hair
+/// (`smhGroom`) without touching `RD_HAS_HAIR_FLAG` (`+0x3AC`) used by cleanup.
+pub(crate) const RD_HAIR_ACTIVE_MASK: usize = 0x384;
+/// Authoritative main component draw table (`CPedCompDrawEntryMain*`, stride `0x50`) synced into
+/// `RD_COMP_ENTRIES` (`+0x48`, stride `0x60`) every frame by `CPedRenderData_SyncMainToRenderTable`
+/// (`0x523B0A0`). Verified on GTA VI 1.0.2.1 (`crates/viper-layout/src/game.rs`).
+pub(crate) const RD_COMP_ENTRIES_MAIN: usize = 0x30;
+pub(crate) const COMP_MAIN_STRIDE: usize = 0x50;
+/// RAGE9 `rmcDrawable::m_LodGroup` frustum culling bounds (`0x20..0x50`, right before `DRAWABLE_LODS` `0x50`).
+pub(crate) const DRAWABLE_CULL_SPHERE: usize = 0x20;
+pub(crate) const DRAWABLE_BOX_MIN: usize = 0x30;
+pub(crate) const DRAWABLE_BOX_MAX: usize = 0x40;
+/// RAGE9 `grmModel::m_AABBs` pointer (`+0x18`, right between `MODEL_MATRIX_COUNT` `+0x14` and `MODEL_SHADER_IDX` `+0x20`).
+pub(crate) const MODEL_AABBS: usize = 0x18;
+/// RAGE9 live `CPedRenderData` GPU skinning remap pipeline offsets (GTA VI 1.0.2.1, verified from
+/// disassembly of `CPedRenderData_BuildSkinRemap` `0x027B_AC00` at `0x027B_B0DA..0x027B_B1D8`):
+/// - `+0xA0`: `[u16; 4]` per component starting offsets into `RD_SKIN_REMAP_BUF` (`0xFFFF` = unused LOD)
+/// - `+0xA8`: live GPU `u16` remap `sgaBuffer*` (`R16_UINT`, `stride=2`) mapping `(start + slot) -> active_idx`
+/// - `+0xB0`: deduplicated active `crSkeleton` bone-index array (`u16*`), allocated to `active_counts[0] * 2` bytes
+/// - `+0xB8`: `[u32; 4]` cumulative per-LOD active bone counts `[lod0, lod1, lod2, lod3]`
+///            (`lod0 >= lod1 >= lod2 >= lod3` because `BuildSkinRemap` populates LOD `3 -> 2 -> 1 -> 0`!).
+pub(crate) const RD_SKIN_REMAP_OFFSETS: usize = 0xA0;
+pub(crate) const RD_SKIN_REMAP_BUF: usize = 0xA8;
+pub(crate) const RD_SKIN_ACTIVE_BONES: usize = 0xB0;
+pub(crate) const RD_SKIN_ACTIVE_COUNTS: usize = 0xB8;
+/// RAGE9 `crSkeleton::m_SubSkelParentIndices` (`i16*` for `bone_idx >= SKEL_PRIMARY_BONES`),
+/// verified directly from `GetParentBoneIndex` (`0x144DA5A50`: `add rcx, 0x198`).
+pub(crate) const SKEL_SUB_PARENTS: usize = 0x198;
+/// RAGE9 `CPedDrawHandler::m_SkinCtx.m_RemapBuf` (`dh + 0x220 + 0x20 = dh + 0x240`),
+/// verified from `0x140AC7886` (`lea rdx, [r14 + 0x220]`) and `0x144E351BA` (`mov rbx, [rcx + 0x20]`).
+pub(crate) const DH_SKIN_CTX_REMAP_BUF: usize = 0x240;
+/// RAGE9 `CompDrawEntry::m_ClothOverride` (`*(entry + 0x50)` in `PedDraw` `0x1427A5CDC`).
+pub(crate) const COMP_ENTRY_CLOTH_PTR: usize = 0x50;
+
+#[inline]
+unsafe fn rd<T: Copy>(addr: usize) -> T {
+    core::ptr::read_unaligned(addr as *const T)
+}
+
+#[inline]
+unsafe fn wr<T: Copy>(addr: usize, val: T) {
+    core::ptr::write_unaligned(addr as *mut T, val);
+}
+
+/// Returns `true` for any user-space virtual address (regardless of 4-byte alignment — safe for
+/// `u8` fields like `COMP_FLAGS` at `+0x4B` and `u16` GPU `pmap` arrays at `y + 2`).
+#[inline]
+pub(crate) const fn valid_user_addr(p: usize) -> bool {
+    p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000
+}
+
+fn pal_mem_writable(addr: usize, len: usize) -> bool {
+    if !plausible(addr) || len == 0 {
+        return false;
+    }
+    viper_rt::sys::query(addr).is_some_and(|r| {
+        r.writable()
+            && r.base
+                .checked_add(r.size)
+                .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
+    })
+}
+
+/// Unaligned writable-memory check for 2-byte aligned GPU `pmap` arrays (`y + 2`).
+/// Strictly requires `r.writable()` (NEVER `PAGE_READONLY` `0x02`!) so Darner/Windows read-only
+/// pages can never be mistaken for writable heap allocations.
+pub(crate) fn pal_mem_writable_unaligned(addr: usize, len: usize) -> bool {
+    if !valid_user_addr(addr) || len == 0 {
+        return false;
+    }
+    viper_rt::sys::query(addr).is_some_and(|r| {
+        r.writable()
+            && r.base
+                .checked_add(r.size)
+                .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
+    })
+}
+
+/// Pure safety gate for `own_palette` patching: NEVER overwrite `grmModel::m_BoneIds` unless
+/// `merged != stock_pal`, at least one GPU `pmap` is writable (`writable_pmaps > 0`), and no
+/// cross-component `pmap` collision exists. Otherwise the caller MUST fall back to `stock_pal`
+/// so CPU and GPU bone indices can never desync.
+pub(crate) fn can_apply_own_palette(
+    stock_pal: &[u32],
+    merged: &[u32],
+    writable_pmaps: usize,
+    has_collision: bool,
+) -> bool {
+    !stock_pal.is_empty()
+        && merged.len() == stock_pal.len()
+        && merged != stock_pal
+        && writable_pmaps > 0
+        && !has_collision
+}
+
+/// Per-component specification for RAGE9's live GPU skinning remap pipeline (`*(rd+0xA0)`,
+/// `*(rd+0xA8)`, `*(rd+0xB0)`): maps each used `(palette_slot, crSkeleton_bone_idx)` pair on
+/// `comp_idx` (whose full LOD0 palette length is `pal_len`).
+#[derive(Clone, Debug)]
+pub(crate) struct GpuSkinSpec {
+    pub comp_idx: usize,
+    pub pal_len: usize,
+    pub slot_bones: Vec<(usize, u16)>,
+}
+
+/// Diagnostic summary returned by [`patch_rd_gpu_skin_remap`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuSkinPatchStats {
+    pub remap_writes: usize,
+    pub snapped_bones: usize,
+    pub lod_count_bumps: usize,
+    pub lod_hits: usize,
+    pub missing_active: usize,
+    pub a8_buf: usize,
+    pub lod0_len: usize,
+    pub n_act: usize,
+    pub active_counts: [u32; 4],
+    pub a0_offs: [u16; 4],
+    pub lod_lens: [usize; 4],
+    /// Compact sample of up to 6 `(bone_idx, resolved_bone_or_u16_max_on_miss)` for diagnostics.
+    pub snap_or_miss_sample: Vec<(u16, u16)>,
+}
+
+#[inline]
+fn valid_u16_readable(addr: usize, len: usize) -> bool {
+    if len == 0 || (addr & 1) != 0 {
+        return false;
+    }
+    #[cfg(all(test, not(target_os = "windows")))]
+    {
+        addr != 0
+    }
+    #[cfg(not(all(test, not(target_os = "windows"))))]
+    {
+        valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, len)
+    }
+}
+
+/// Writable check specifically for verified RAGE9 GPU skinning buffers (`*(a8 + SGA_BUF_CPU_PTR)`
+/// and `*(rd + RD_SKIN_ACTIVE_BONES)`). Unlike arbitrary pointer scans, these pointers are read
+/// from verified `CPedRenderData` / `sgaBuffer` headers and may carry Darner soft-dirty
+/// `PAGE_READONLY` (`0x02`) write-watch tracking identical to `gd.vb_gpu_addr` and `md_cpu`.
+#[inline]
+pub(crate) fn sga_u16_writable(addr: usize, len: usize) -> bool {
+    if len == 0 || (addr & 1) != 0 {
+        return false;
+    }
+    #[cfg(all(test, not(target_os = "windows")))]
+    {
+        addr != 0
+    }
+    #[cfg(not(all(test, not(target_os = "windows"))))]
+    {
+        if !valid_user_addr(addr) {
+            return false;
+        }
+        if let Some(r) = viper_rt::sys::query(addr) {
+            r.committed
+                && (r.writable() || r.protect == 0x02)
+                && r.base.checked_add(r.size).is_some_and(|rend| {
+                    addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend)
+                })
+        } else {
+            viper::native_vehicle::is_readable(addr, len)
+        }
+    }
+}
+
+#[inline]
+fn rd_ptr_readable(addr: usize, len: usize) -> bool {
+    #[cfg(all(test, not(target_os = "windows")))]
+    {
+        addr != 0 && len > 0
+    }
+    #[cfg(not(all(test, not(target_os = "windows"))))]
+    {
+        plausible(addr) && viper::native_vehicle::is_readable(addr, len)
+    }
+}
+
+/// Builds the complete RAGE9 global parent-index table for `skel`, matching `GetParentBoneIndex`
+/// (`0x144DA5A50`) verbatim:
+/// - `0..SKEL_PRIMARY_BONES` (`*(skel + 0x1D0)`): `*(i16**)(*(skel + 0x18) + 0x40)[i]`
+/// - `SKEL_PRIMARY_BONES..SKEL_TOTAL_BONES`: `*(i16**)(skel + 0x198)[i - primary]` (TRUE global
+///   attachment parents for `BM_*`, `SEC_*`, `MH_*` soft-tissue & sub-skeleton bones!)
+///
+/// Falls back to `viper::bone_rig::skeleton_parents(skel)` whenever any pointer is unreadable.
+pub(crate) fn rage9_skeleton_parents(skel: usize) -> Vec<Option<usize>> {
+    let mut out = viper::bone_rig::skeleton_parents(skel);
+    if !plausible(skel) || !viper::native_vehicle::is_readable(skel, 0x1DC) {
+        return out;
+    }
+    let primary = unsafe { rd::<i32>(skel + nm::SKEL_PRIMARY_BONES) };
+    let total = unsafe { rd::<u32>(skel + nm::SKEL_TOTAL_BONES) } as usize;
+    if primary <= 0 || total == 0 || total > 2048 || (primary as usize) > total {
+        return out;
+    }
+    let primary = primary as usize;
+    if out.len() < total {
+        out.resize(total, None);
+    }
+    let sub0 = unsafe { rd::<usize>(skel + nm::SKEL_DATA_ARRAY) };
+    if plausible(sub0) && viper::native_vehicle::is_readable(sub0 + nm::SKEL_DATA_PARENTS, 8) {
+        let p0 = unsafe { rd::<usize>(sub0 + nm::SKEL_DATA_PARENTS) };
+        if valid_u16_readable(p0, primary * 2) {
+            for i in 0..primary {
+                let p = unsafe { rd::<i16>(p0 + i * 2) };
+                out[i] = (p >= 0 && (p as usize) < total && (p as usize) != i).then_some(p as usize);
+            }
+        }
+    }
+    if total > primary {
+        let sub_cnt = total - primary;
+        let sub_parents = unsafe { rd::<usize>(skel + SKEL_SUB_PARENTS) };
+        if valid_u16_readable(sub_parents, sub_cnt * 2) {
+            for k in 0..sub_cnt {
+                let i = primary + k;
+                let p = unsafe { rd::<i16>(sub_parents + k * 2) };
+                out[i] = (p >= 0 && (p as usize) < total && (p as usize) != i).then_some(p as usize);
+            }
+        }
+    }
+    out
+}
+
+/// Reads `crSkeleton`'s live `bone_to_slot` map via [`SkeletonBufferView`]: returns `live[bi] == true`
+/// iff `0x14534D7C4` (`UploadSkinningMatrices`) will find a real live `object[slot]` transform for
+/// `crSkeleton` bone index `bi` (preventing inactive bones like male `MH_C_Penis*` on Lucia from
+/// being appended to `*(rd + 0xB0)` while allowing all real `SKEL_*` and active `BM_*`/`MH_*` bones!).
+pub(crate) fn rage9_live_bone_slots(skel: usize) -> Vec<bool> {
+    let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
+        return Vec::new();
+    };
+    (0..view.total_bones())
+        .map(|bi| view.bone_to_slot(bi).is_some())
+        .collect()
+}
+
+/// Grows `*(rd_ptr + RD_SKIN_ACTIVE_BONES)` (`+0xB0`) ONCE across all `specs` using RAGE9's exact
+/// `GameAlloc` (`0x144F97130`, matching `CPedRenderData_BuildSkinRemap` `0x1427BB12D`) so every
+/// live `crSkeleton` bone missing from the vanilla outfit's `active_bones` table (e.g. `SKEL_Pelvis`,
+/// `SKEL_L/R_UpperArm`, `SKEL_L/R_Forearm`, `SKEL_L/R_Thigh`, `SKEL_L/R_Calf`, `SKEL_L/R_Foot`,
+/// `SKEL_Spine0..2`, `SKEL_L/R_Clavicle` — which retail GTA VI outfits replace with `BM_*`/`MH_*`/`RB_*`
+/// helper bones!) gets its own TRUE live GPU skinning matrix slot in `0x14534D620` (`UploadSkinningMatrices`)!
+///
+/// Race-safe write ordering:
+/// 1. Copies `orig_b0[0..orig_n_act]` verbatim into `new_b0` and appends missing live bones at tail.
+/// 2. Writes `*(rd_ptr + 0xB0) = new_b0` FIRST (concurrent render thread sees identical `0..orig_n_act`).
+/// 3. THEN raises `*(u32*)(rd_ptr + 0xB8 + lod*4)` to `new_n_act` for all active LODs (`orig > 0`)
+///    so main pass, shadow pass, and LOD1+ all dynamically upload all `new_n_act` real bone matrices!
+///
+/// Returns `Some((orig_n_act, new_n_act, orig_b0, new_b0))` when grown.
+pub(crate) unsafe fn grow_rd_active_bones_for_specs(
+    rd_ptr: usize,
+    specs: &[GpuSkinSpec],
+    live_bones: &[bool],
+    skel_parents: &[Option<usize>],
+    fallback_parents: &[Option<usize>],
+    mut u32_backup: Option<&mut Vec<(usize, u32)>>,
+    saved_active_bufs: &mut Vec<(usize, usize, usize)>,
+) -> Option<(usize, usize, usize, usize)> {
+    if specs.is_empty() || !rd_ptr_readable(rd_ptr, 0xC8) || !sga_u16_writable(rd_ptr + RD_SKIN_ACTIVE_BONES, 24) {
+        return None;
+    }
+    let (orig_n_act, active_counts) = read_rd_active_counts(rd_ptr)?;
+    let orig_b0 = rd::<usize>(rd_ptr + RD_SKIN_ACTIVE_BONES);
+    if !valid_u16_readable(orig_b0, orig_n_act * 2) {
+        return None;
+    }
+
+    let is_live = |bi: u16| -> bool {
+        if live_bones.is_empty() {
+            true
+        } else {
+            live_bones.get(bi as usize).copied().unwrap_or(false)
+        }
+    };
+
+    let mut active: Vec<u16> = (0..orig_n_act).map(|j| rd::<u16>(orig_b0 + j * 2)).collect();
+    for spec in specs {
+        for &(_, bi) in &spec.slot_bones {
+            if active.contains(&bi) {
+                continue;
+            }
+            if is_live(bi) {
+                if active.len() < 2048 {
+                    active.push(bi);
+                }
+                continue;
+            }
+            // Inactive bone in `crSkeleton` (`bone_to_slot == -1`): walk up to nearest live ancestor
+            // and append that ancestor if not already present in `active`!
+            'anc_search: for parents in [skel_parents, fallback_parents] {
+                let mut cur = bi as usize;
+                for _ in 0..32 {
+                    let Some(p) = parents.get(cur).copied().flatten() else {
+                        break;
+                    };
+                    if p == cur {
+                        break;
+                    }
+                    cur = p;
+                    let cand = cur as u16;
+                    if active.contains(&cand) {
+                        break 'anc_search;
+                    }
+                    if is_live(cand) {
+                        if active.len() < 2048 {
+                            active.push(cand);
+                        }
+                        break 'anc_search;
+                    }
+                }
+            }
+        }
+    }
+
+    if active.len() <= orig_n_act {
+        return None;
+    }
+
+    let new_b0 = sga_flush::alloc_active_bones_u16(&active)?;
+    let new_n_act = active.len();
+
+    // Step 1: Publish `new_b0` BEFORE raising `active_counts` (concurrent render threads reading
+    // `orig_n_act` from `new_b0` see exact identical `0..orig_n_act` entries!).
+    wr::<usize>(rd_ptr + RD_SKIN_ACTIVE_BONES, new_b0);
+
+    // Step 2: Raise every active LOD count (`rd + 0xB8 + lod*4`) so main pass AND shadow/LOD1+
+    // passes all dynamically upload `new_n_act` matrices via `0x14534D620` (`UploadSkinningMatrices`).
+    for lod in 0..4usize {
+        if active_counts[lod] > 0 && (active_counts[lod] as usize) < new_n_act {
+            let cnt_addr = rd_ptr + RD_SKIN_ACTIVE_COUNTS + lod * 4;
+            let old_cnt = rd::<u32>(cnt_addr);
+            if let Some(bk) = u32_backup.as_deref_mut() {
+                if !bk.iter().any(|&(a, _)| a == cnt_addr) {
+                    bk.push((cnt_addr, old_cnt));
+                }
+            }
+            wr::<u32>(cnt_addr, new_n_act as u32);
+        }
+    }
+
+    // Track `(rd_ptr, true_orig_b0, current_new_b0)` — if `rd_ptr` was already grown once, keep
+    // the original `orig_b0` and defer-free the superseded intermediate `new_b0`!
+    if let Some(slot) = saved_active_bufs.iter_mut().find(|e| e.0 == rd_ptr) {
+        let prev_new = slot.2;
+        slot.2 = new_b0;
+        if prev_new != orig_b0 {
+            sga_flush::defer_free_active_bones(prev_new);
+        }
+    } else {
+        saved_active_bufs.push((rd_ptr, orig_b0, new_b0));
+    }
+
+    Some((orig_n_act, new_n_act, orig_b0, new_b0))
+}
+
+/// Restores grown `*(rd_ptr + RD_SKIN_ACTIVE_BONES)` (`+0xB0`) arrays cleanly!
+/// MUST be called **AFTER** `restore_gpu_skin_u32_backup` so `active_counts[0..4]` shrinks back
+/// to `<= orig_n_act` BEFORE `*(rd_ptr + 0xB0)` swaps back to `orig_b0`.
+pub(crate) unsafe fn restore_active_bone_buffers(
+    same_rd: bool,
+    saved_active_bufs: &mut Vec<(usize, usize, usize)>,
+) {
+    for (rdp, orig_b0, new_b0) in saved_active_bufs.drain(..) {
+        if same_rd {
+            if rd_ptr_readable(rdp, 0xB8)
+                && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
+                && rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) == new_b0
+            {
+                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
+            }
+            sga_flush::defer_free_active_bones(new_b0);
+        } else {
+            // `CPedRenderData` was rebuilt/destroyed and RAGE9's own destructor already called
+            // `0x144D9C130(new_b0)`; free our unreferenced `orig_b0` cleanly!
+            let _ = sga_flush::free_active_bones_u16(orig_b0);
+        }
+    }
+}
+
+/// Builds a secondary parent table in `crSkeleton` bone-index space from the GLB asset's own
+/// `joint_parents` hierarchy, so even an orphan sub-skeleton bone whose RAGE9 parent is `-1`
+/// cleanly snaps to its true anatomical `SKEL_*` parent rather than missing!
+pub(crate) fn build_glb_fallback_parents(
+    joint_parents: &[Option<u16>],
+    targets: &[Option<usize>],
+    total_bones: usize,
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; total_bones];
+    for (ji, &opt_bi) in targets.iter().enumerate() {
+        let Some(bi) = opt_bi else {
+            continue;
+        };
+        if bi >= total_bones || out[bi].is_some() {
+            continue;
+        }
+        let mut cur = ji;
+        for _ in 0..32 {
+            let Some(pji) = joint_parents.get(cur).copied().flatten() else {
+                break;
+            };
+            let pji = pji as usize;
+            if pji == cur {
+                break;
+            }
+            if let Some(pbi) = targets.get(pji).copied().flatten() {
+                if pbi < total_bones && pbi != bi {
+                    out[bi] = Some(pbi);
+                    break;
+                }
+            }
+            cur = pji;
+        }
+    }
+    out
+}
+
+/// Sanitizes a 16-byte `RD_META_ARRAY[comp]` entry for a swapped host component:
+/// - Optionally copies `lender_m01` (`+0x00..+0x08`) for borrowed shaders.
+/// - Clears `PedDraw` (`0x1427A5BA3`/`0x1427A5BB3`) component-skip bits `0x01 | 0x02` in byte `+0x0A`.
+/// - When byte `+0x0B` has a non-zero LOD visibility mask (`(b11 >> 1) & 7 != 0`), sets bit 1
+///   (`0x02`, LOD 0 visible) so `PedDraw` (`0x1427A5B8D`) never culls LOD 0 of a swapped host!
+#[inline]
+pub(crate) fn sanitize_ped_meta_entry(mut meta: [u8; 16], lender_m01: Option<[u8; 8]>) -> [u8; 16] {
+    if let Some(m01) = lender_m01 {
+        meta[0..8].copy_from_slice(&m01);
+    }
+    meta[0x0A] &= !(0x01 | 0x02);
+    if ((meta[0x0B] >> 1) & 0x07) != 0 {
+        meta[0x0B] |= 0x02;
+    }
+    meta
+}
+
+/// Resolves a `crSkeleton` bone index `bi` to an existing index `j` in `active[0..n_act]` without
+/// EVER mutating or evicting `*(rd + RD_SKIN_ACTIVE_BONES)`:
+/// 1. Direct exact hit in `active[0..n_act]`.
+/// 2. Walk `skel_parents` (RAGE9 `0x144DA5A50` primary + `*(skel + 0x198)` sub-skeleton parents) up
+///    to 32 hops to the nearest ancestor in `active[0..n_act]`.
+/// 3. Walk `fallback_parents` (GLB hierarchy mapped into `crSkeleton` indices) up to 32 hops.
+/// 4. Last-resort fallback to `pelvis_active` (`SKEL_Pelvis` slot in `active`) so a patched slot
+///    NEVER stays pointed at an unrelated stock bone!
+///
+/// Returns `Some((active_idx, snapped, resolved_bone_idx))`.
+#[inline]
+pub(crate) fn resolve_active_bone_slot(
+    bi: u16,
+    active: &[u16],
+    skel_parents: &[Option<usize>],
+    fallback_parents: &[Option<usize>],
+    pelvis_active: Option<(u16, u16)>,
+) -> Option<(u16, bool, u16)> {
+    if let Some(j) = active.iter().position(|&v| v == bi) {
+        return Some((j as u16, false, bi));
+    }
+    for parents in [skel_parents, fallback_parents] {
+        let mut cur = bi as usize;
+        for _ in 0..32 {
+            let Some(p) = parents.get(cur).copied().flatten() else {
+                break;
+            };
+            if p == cur {
+                break;
+            }
+            cur = p;
+            if let Some(j) = active.iter().position(|&v| v == cur as u16) {
+                return Some((j as u16, true, cur as u16));
+            }
+        }
+    }
+    if let Some((pelvis_slot, pelvis_bi)) = pelvis_active {
+        return Some((pelvis_slot, true, pelvis_bi));
+    }
+    None
+}
+
+/// Reads RAGE9's per-LOD cumulative active-bone counts `[lod0, lod1, lod2, lod3]` from
+/// `rd_ptr + RD_SKIN_ACTIVE_COUNTS` (`+0xB8..+0xC8`) and returns `(full_lod0_len, active_counts)`.
+#[inline]
+pub(crate) unsafe fn read_rd_active_counts(rd_ptr: usize) -> Option<(usize, [u32; 4])> {
+    if !rd_ptr_readable(rd_ptr, 0xC8) {
+        return None;
+    }
+    let counts = rd::<[u32; 4]>(rd_ptr + RD_SKIN_ACTIVE_COUNTS);
+    let n_act = counts[0] as usize;
+    if n_act == 0 || n_act > 4096 {
+        return None;
+    }
+    Some((n_act, counts))
+}
+
+/// Patches RAGE9's live `CPedRenderData` GPU skinning remap pipeline for `spec.comp_idx` so every
+/// `(palette_slot, crSkeleton_bone_idx)` in `spec.slot_bones` resolves to a valid live skeleton
+/// matrix on Frame 1 (both Darner and Vodka) with ZERO evictions of `RD_SKIN_ACTIVE_BONES`:
+/// 1. Reads the FULL `active_counts[0]` (`*(u32*)(rd + 0xB8)`) entries of `*(rd + RD_SKIN_ACTIVE_BONES)`
+///    (`+0xB0`, matching `CPedRenderData_BuildSkinRemap` `0x027B_B0DA..0x027B_B147`, instead of
+///    truncating to `active_counts[1]` at `+0xBC` which hid all LOD-0-only bones!).
+/// 2. Resolves every needed `crSkeleton_bone_idx` directly into `active[0..active_counts[0]]`,
+///    cleanly snapping any unskinned exotic helper bone to its nearest active ancestor via
+///    `skel_parents` — NEVER mutating or evicting any live slot in `*(rd + 0xB0)`!
+/// 3. Patches every full-length LOD slice (`slice_len >= spec.pal_len`) of `spec.comp_idx` in
+///    `*(rd + RD_SKIN_REMAP_BUF)` (`+0xA8`, indexed by `*(rd + RD_SKIN_REMAP_OFFSETS)` `+0xA0`),
+///    and if any `lod > 0` slice references `active_idx >= active_counts[lod]`, raises
+///    `*(u32*)(rd + 0xB8 + lod * 4)` (clamped `<= active_counts[0]`) so shadow/LOD1+ passes upload
+///    every referenced matrix!
+///
+/// Strictly compare-before-write (0 writes when already synced) and records first-touch original
+/// `u16`/`u32` values into `u16_backup`/`u32_backup` for exact reverse restore.
+pub(crate) unsafe fn patch_rd_gpu_skin_remap(
+    rd_ptr: usize,
+    spec: &GpuSkinSpec,
+    skel_parents: &[Option<usize>],
+    fallback_parents: &[Option<usize>],
+    pelvis_bi: Option<u16>,
+    mut u16_backup: Option<&mut Vec<(usize, u16)>>,
+    mut u32_backup: Option<&mut Vec<(usize, u32)>>,
+) -> GpuSkinPatchStats {
+    let mut stats = GpuSkinPatchStats::default();
+    if spec.slot_bones.is_empty() || spec.pal_len == 0 || !rd_ptr_readable(rd_ptr, 0xC8) {
+        return stats;
+    }
+    let comp_count = (rd::<u32>(rd_ptr + nm::RD_COMP_COUNT) as usize).min(MAX_PED_COMPONENTS);
+    if spec.comp_idx >= comp_count {
+        return stats;
+    }
+    let Some((n_act, mut active_counts)) = read_rd_active_counts(rd_ptr) else {
+        return stats;
+    };
+    let a0 = rd::<usize>(rd_ptr + RD_SKIN_REMAP_OFFSETS);
+    let a8 = rd::<usize>(rd_ptr + RD_SKIN_REMAP_BUF);
+    let b0 = rd::<usize>(rd_ptr + RD_SKIN_ACTIVE_BONES);
+    stats.n_act = n_act;
+    stats.active_counts = active_counts;
+    if !valid_u16_readable(a0, comp_count * 8)
+        || !rd_ptr_readable(a8, 0x40)
+        || !valid_u16_readable(b0, n_act * 2)
+    {
+        return stats;
+    }
+    let elem_cnt = rd::<u32>(a8 + nm::SGA_BUF_ELEM_COUNT) as usize;
+    let stride = rd::<u16>(a8 + nm::SGA_BUF_STRIDE) as usize;
+    let gpu_cpu = rd::<usize>(a8 + nm::SGA_BUF_CPU_PTR);
+    if stride != 2
+        || elem_cnt == 0
+        || elem_cnt > 65536
+        || !sga_u16_writable(gpu_cpu, elem_cnt * 2)
+    {
+        return stats;
+    }
+    stats.a8_buf = a8;
+
+    let active: Vec<u16> = (0..n_act).map(|j| rd::<u16>(b0 + j * 2)).collect();
+    let mut needed_bones: Vec<u16> = Vec::with_capacity(spec.slot_bones.len());
+    for &(_, bi) in &spec.slot_bones {
+        if !needed_bones.contains(&bi) {
+            needed_bones.push(bi);
+        }
+    }
+
+    // Helper: compute exact slice end in `gpu_remap[0..elem_cnt]` for any `(comp, lod)` start.
+    let slice_end_for = |start: usize| -> usize {
+        let mut end = elem_cnt;
+        for c in 0..comp_count {
+            let co = rd::<[u16; 4]>(a0 + c * 8);
+            for &o_u16 in &co {
+                let o = o_u16 as usize;
+                if o != 0xFFFF && o > start && o < end {
+                    end = o;
+                }
+            }
+        }
+        end
+    };
+
+    let mut record_and_write_u16 = |addr: usize, old_v: u16, new_v: u16| -> bool {
+        if old_v == new_v {
+            return false;
+        }
+        if let Some(bk) = u16_backup.as_deref_mut() {
+            if !bk.iter().any(|&(a, _)| a == addr) {
+                bk.push((addr, old_v));
+            }
+        }
+        wr::<u16>(addr, new_v);
+        true
+    };
+
+    // 1. Resolve every needed `crSkeleton` bone index into `active[0..active_counts[0]]` with
+    //    ZERO mutations/evictions to `*(rd + RD_SKIN_ACTIVE_BONES)`.
+    let pelvis_active = pelvis_bi
+        .and_then(|pbi| active.iter().position(|&v| v == pbi).map(|j| (j as u16, pbi)))
+        .or_else(|| active.first().map(|&b| (0u16, b)));
+    let mut bone_to_active: Vec<(u16, u16)> = Vec::with_capacity(needed_bones.len());
+    for &bi in &needed_bones {
+        if let Some((active_idx, snapped, resolved_bi)) =
+            resolve_active_bone_slot(bi, &active, skel_parents, fallback_parents, pelvis_active)
+        {
+            if snapped {
+                stats.snapped_bones += 1;
+                if stats.snap_or_miss_sample.len() < 6 {
+                    stats.snap_or_miss_sample.push((bi, resolved_bi));
+                }
+            }
+            bone_to_active.push((bi, active_idx));
+        } else {
+            stats.missing_active += 1;
+            if stats.snap_or_miss_sample.len() < 6 {
+                stats.snap_or_miss_sample.push((bi, u16::MAX));
+            }
+        }
+    }
+
+    // 2. Patch every full-length LOD slice (`slice_len >= spec.pal_len`) of `spec.comp_idx` in
+    //    `*(rd + RD_SKIN_REMAP_BUF)` (skipping smaller LOD 2/3 slices so adjacent components'
+    //    remap slices can never be touched!). Also raise `active_counts[lod]` (within
+    //    `<= active_counts[0]`) if any `lod > 0` slice references `active_idx >= active_counts[lod]`.
+    let comp_offs = rd::<[u16; 4]>(a0 + spec.comp_idx * 8);
+    stats.a0_offs = comp_offs;
+    let rd_counts_writable = sga_u16_writable(rd_ptr + RD_SKIN_ACTIVE_COUNTS, 16);
+    for lod in 0..4usize {
+        let start = comp_offs[lod] as usize;
+        if start == 0xFFFF || start + spec.pal_len > elem_cnt {
+            continue;
+        }
+        let slice_len = slice_end_for(start).saturating_sub(start);
+        stats.lod_lens[lod] = slice_len;
+        if lod == 0 {
+            stats.lod0_len = slice_len;
+        }
+        if slice_len < spec.pal_len {
+            continue;
+        }
+        stats.lod_hits += 1;
+        let mut max_needed_count = active_counts[lod] as usize;
+        for &(slot, bi) in &spec.slot_bones {
+            if slot >= spec.pal_len {
+                continue;
+            }
+            let Some(&(_, active_idx)) = bone_to_active.iter().find(|&&(b, _)| b == bi) else {
+                continue;
+            };
+            let addr = gpu_cpu + (start + slot) * 2;
+            let cur = rd::<u16>(addr);
+            if record_and_write_u16(addr, cur, active_idx) {
+                stats.remap_writes += 1;
+            }
+            max_needed_count = max_needed_count.max((active_idx as usize) + 1);
+        }
+        let clamped_need = (max_needed_count.min(n_act)) as u32;
+        if lod > 0 && clamped_need > active_counts[lod] && rd_counts_writable {
+            let cnt_addr = rd_ptr + RD_SKIN_ACTIVE_COUNTS + lod * 4;
+            let old_cnt = rd::<u32>(cnt_addr);
+            if let Some(bk) = u32_backup.as_deref_mut() {
+                if !bk.iter().any(|&(a, _)| a == cnt_addr) {
+                    bk.push((cnt_addr, old_cnt));
+                }
+            }
+            wr::<u32>(cnt_addr, clamped_need);
+            active_counts[lod] = clamped_need;
+            stats.active_counts[lod] = clamped_need;
+            stats.lod_count_bumps += 1;
+        }
+    }
+    stats
+}
+
+/// Restores all recorded first-touch `u16` writes from [`patch_rd_gpu_skin_remap`] in reverse order.
+pub(crate) unsafe fn restore_gpu_skin_u16_backup(backup: &mut Vec<(usize, u16)>) {
+    for (addr, orig_val) in backup.drain(..).rev() {
+        if sga_u16_writable(addr, 2) {
+            wr::<u16>(addr, orig_val);
+        }
+    }
+}
+
+/// Restores all recorded first-touch `u32` per-LOD active-count writes in reverse order.
+pub(crate) unsafe fn restore_gpu_skin_u32_backup(backup: &mut Vec<(usize, u32)>) {
+    for (addr, orig_val) in backup.drain(..).rev() {
+        if sga_u16_writable(addr, 4) {
+            wr::<u32>(addr, orig_val);
+        }
+    }
+}
+
+/// Replaces `*(rdp + RD_SKIN_REMAP_BUF)` with a freshly allocated native RAGE9 `R16_UINT`
+/// `sgaBuffer*` created by `sga::CreateBuffer` (`0x140AD0AD0`) holding the patched remap table,
+/// updates `*(dh + DH_SKIN_CTX_REMAP_BUF)` if it cached `orig_a8`, and restores `orig_a8`'s CPU
+/// bytes so `orig_a8` stays pristine for clean unload!
+///
+/// Returns `Some((orig_a8, new_a8, byte_len))` on native replacement, or `None` to fall back to
+/// in-place `sga_flush`.
+pub(crate) unsafe fn install_native_skin_remap_buffer(
+    dh: usize,
+    rdp: usize,
+    u16_backup: &mut Vec<(usize, u16)>,
+    saved_bufs: &mut Vec<(usize, usize, usize)>,
+) -> Option<(usize, usize, usize)> {
+    if !rd_ptr_readable(rdp, 0xC8) || !sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8) {
+        return None;
+    }
+    if saved_bufs.iter().any(|&(r, _, _)| r == rdp) {
+        return None;
+    }
+    let orig_a8 = rd::<usize>(rdp + RD_SKIN_REMAP_BUF);
+    if !rd_ptr_readable(orig_a8, 0x40) {
+        return None;
+    }
+    let elem_cnt = rd::<u32>(orig_a8 + nm::SGA_BUF_ELEM_COUNT) as usize;
+    let stride = (rd::<u16>(orig_a8 + nm::SGA_BUF_STRIDE) & 0x0FFF) as usize;
+    let cpu_ptr = rd::<usize>(orig_a8 + nm::SGA_BUF_CPU_PTR);
+    if stride != 2 || elem_cnt == 0 || elem_cnt > 65536 || !valid_u16_readable(cpu_ptr, elem_cnt * 2) {
+        return None;
+    }
+    let patched: Vec<u16> = (0..elem_cnt).map(|i| rd::<u16>(cpu_ptr + i * 2)).collect();
+    let new_a8 = sga_flush::create_skin_remap_sga_buffer(&patched)?;
+    wr::<usize>(rdp + RD_SKIN_REMAP_BUF, new_a8);
+    // `0x1403B1C1B..0x1403B1C57` caches `*( *(rd + 0xA8) + 0x28 )` (the buffer's SRV/view handle,
+    // NOT `sgaBuffer*` itself!) at `dh + DH_SKIN_CTX_REMAP_BUF` (`+0x240`) every frame!
+    let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
+        rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
+    } else {
+        0
+    };
+    let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
+        rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
+    } else {
+        0
+    };
+    if plausible(dh)
+        && orig_srv != 0
+        && new_srv != 0
+        && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
+        && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == orig_srv
+    {
+        wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, new_srv);
+    }
+    let cpu_end = cpu_ptr.saturating_add(elem_cnt * 2);
+    let mut keep_bk = Vec::new();
+    for (addr, orig) in u16_backup.drain(..) {
+        if addr >= cpu_ptr && addr + 2 <= cpu_end {
+            if sga_u16_writable(addr, 2) {
+                wr::<u16>(addr, orig);
+            }
+        } else {
+            keep_bk.push((addr, orig));
+        }
+    }
+    *u16_backup = keep_bk;
+    saved_bufs.push((rdp, orig_a8, new_a8));
+    Some((orig_a8, new_a8, elem_cnt * 2))
+}
+
+/// Restores native `RD_SKIN_REMAP_BUF` swaps cleanly:
+/// - `same_rd == true`: restores `*(rdp + 0xA8) = orig_a8` (and `*(dh + 0x240)` if `== new_a8`),
+///   then queues `new_a8` for frame-safe deferred deletion via `0x1400F9E50`.
+/// - `same_rd == false`: `CPedRenderData` was rebuilt & already deferred-deleted `new_a8`, so we
+///   never touch `new_a8` and instead queue our unreferenced `orig_a8` for deferred deletion!
+pub(crate) unsafe fn restore_native_skin_remap_buffers(
+    dh: usize,
+    same_rd: bool,
+    saved_bufs: &mut Vec<(usize, usize, usize)>,
+) {
+    for (rdp, orig_a8, new_a8) in saved_bufs.drain(..) {
+        if same_rd {
+            if rd_ptr_readable(rdp, 0xB0)
+                && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
+                && rd::<usize>(rdp + RD_SKIN_REMAP_BUF) == new_a8
+            {
+                wr::<usize>(rdp + RD_SKIN_REMAP_BUF, orig_a8);
+            }
+            let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
+                rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
+            } else {
+                0
+            };
+            let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
+                rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
+            } else {
+                0
+            };
+            if plausible(dh)
+                && orig_srv != 0
+                && new_srv != 0
+                && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
+                && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == new_srv
+            {
+                wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, orig_srv);
+            }
+            let _ = sga_flush::deferred_delete_sga_buffer(new_a8);
+        } else {
+            let _ = sga_flush::deferred_delete_sga_buffer(orig_a8);
+        }
+    }
+}
+
+struct HostPatch {
+    vb_cpu: usize,
+    vb_backup: Vec<u8>,
+    md_cpu: usize,
+    md_backup: Vec<u8>,
+    vcl: usize,
+    vcl_offsets: [u32; 52],
+    vcl_count: u32,
+    meshlet_data: usize,
+    md_header: u64,
+    model: usize,
+    orig_geom_count: u16,
+    installed_header: u64,
+    installed_vb_head: [u8; 64],
+    /// Meshlet headers `(meshlet_data, original header)` of the host LOD-0's other models
+    /// (`models[1..]`), whose meshlet count we zeroed so the original garment's leftover pieces
+    /// never draw through the avatar.
+    extra_md_kills: Vec<(usize, u64)>,
+}
+
+impl HostPatch {
+    fn live(&self) -> bool {
+        if !viper::native_vehicle::is_readable(self.meshlet_data + nm::MD_HEADER, 8)
+            || !viper::native_vehicle::is_readable(self.vb_cpu, 64)
+        {
+            return false;
+        }
+        let hdr = unsafe { rd::<u64>(self.meshlet_data + nm::MD_HEADER) };
+        if hdr != self.installed_header {
+            return false;
+        }
+        let head = unsafe { rd::<[u8; 64]>(self.vb_cpu) };
+        head == self.installed_vb_head
+    }
+
+    fn restore(&self) {
+        if !self.live() {
+            return;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.vb_backup.as_ptr(),
+                self.vb_cpu as *mut u8,
+                self.vb_backup.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                self.md_backup.as_ptr(),
+                self.md_cpu as *mut u8,
+                self.md_backup.len(),
+            );
+            for ch in 0..52 {
+                wr::<u32>(self.vcl + nm::VCL_OFFSETS + ch * 4, self.vcl_offsets[ch]);
+            }
+            wr::<u32>(self.vcl + nm::VCL_VERT_COUNT, self.vcl_count);
+            wr::<u64>(self.meshlet_data + nm::MD_HEADER, self.md_header);
+            if plausible(self.model) && self.orig_geom_count > 0 {
+                wr::<u16>(self.model + nm::MODEL_GEOM_COUNT, self.orig_geom_count);
+            }
+            for &(md, hdr) in &self.extra_md_kills {
+                if viper::native_vehicle::is_readable(md + nm::MD_HEADER, 8) {
+                    wr::<u64>(md + nm::MD_HEADER, hdr);
+                }
+            }
+        }
+    }
+}
+
+/// Bit `i` set for every host component `i` below 64.
+pub(crate) fn host_mask_of(hosts: &[usize]) -> u64 {
+    hosts.iter().filter(|&&h| h < 64).fold(0u64, |m, &h| m | (1u64 << h))
+}
+
+/// Meshlet count bits of a `MeshletData` header (`+0x08`); zero draws nothing (as
+/// `viper::native_mesh`'s non-host kill does).
+const MD_MESHLET_COUNT_MASK: u64 = 0x7FFF;
+
+/// Zeroes the meshlet count of every geometry in `drw`'s LOD-0 models `1..`, skipping
+/// `keep_md` (the host geometry the avatar was written into). Returns `(meshlet_data, header)`
+/// for each one changed.
+fn kill_extra_lod0_models(drw: usize, keep_md: usize) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    if !plausible(drw) || !viper::native_vehicle::is_readable(drw + nm::DRAWABLE_LODS, 8) {
+        return out;
+    }
+    let lod0 = unsafe { rd::<usize>(drw + nm::DRAWABLE_LODS) };
+    if !plausible(lod0) || !viper::native_vehicle::is_readable(lod0, nm::LOD_COUNT + 2) {
+        return out;
+    }
+    let models = unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) };
+    let mcnt = (unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) } as usize).min(16);
+    if mcnt < 2 || !plausible(models) || !viper::native_vehicle::is_readable(models, mcnt * 8) {
+        return out;
+    }
+    for mi in 1..mcnt {
+        let model = unsafe { rd::<usize>(models + mi * 8) };
+        if !plausible(model) || !viper::native_vehicle::is_readable(model, nm::MODEL_GEOM_COUNT + 2) {
+            continue;
+        }
+        let geoms = unsafe { rd::<usize>(model + nm::MODEL_GEOMS) };
+        let gcnt = (unsafe { rd::<u16>(model + nm::MODEL_GEOM_COUNT) } as usize).min(32);
+        if !plausible(geoms) || !viper::native_vehicle::is_readable(geoms, gcnt * 8) {
+            continue;
+        }
+        for gi in 0..gcnt {
+            let Some(gd) = inspect_geometry(unsafe { rd::<usize>(geoms + gi * 8) }) else {
+                continue;
+            };
+            let md = gd.meshlet_data;
+            if !plausible(md)
+                || md == keep_md
+                || out.iter().any(|&(m, _)| m == md)
+                || !viper::native_vehicle::is_readable(md + nm::MD_HEADER, 8)
+            {
+                continue;
+            }
+            let hdr = unsafe { rd::<u64>(md + nm::MD_HEADER) };
+            if hdr & MD_MESHLET_COUNT_MASK != 0 {
+                out.push((md, hdr));
+                unsafe { wr::<u64>(md + nm::MD_HEADER, hdr & !MD_MESHLET_COUNT_MASK) };
+            }
+        }
+    }
+    out
+}
+
+struct SavedModelPalette {
+    pal_ptr: usize,
+    orig_ids: Vec<u32>,
+    pmaps: Vec<(usize, Vec<u16>)>,
+}
+
+/// Pure full-length cached palette-map matcher (replaces `viper`'s 8-element prefix check so two
+/// host components sharing an 8-bone prefix never collide and clobber each other's GPU `pmaps`!).
+fn pmap_slice_matches_exact(got: &[u16], want: &[u16]) -> bool {
+    if got.len() != want.len() || want.len() < 2 {
+        return false;
+    }
+    got.iter()
+        .zip(want.iter())
+        .all(|(&g, &w)| g == w || (w == u16::MAX && g == 0))
+}
+
+/// Pure region-clamped scan bound helper: returns the exact 8-byte-aligned byte length safe to
+/// scan from `ptr` inside a verified committed readable region `[region_base, region_base + region_size)`,
+/// capped at `cap` (0 if `ptr` lies outside the region or overflows).
+pub(crate) fn clamped_scan_len(ptr: usize, region_base: usize, region_size: usize, cap: usize) -> usize {
+    let Some(rend) = region_base.checked_add(region_size) else {
+        return 0;
+    };
+    if ptr < region_base || ptr >= rend {
+        return 0;
+    }
+    (rend - ptr).min(cap) & !7usize
+}
+
+/// Finds cached `pmap` (`u16[want.len()]`) arrays in `*(rd + 0x90)` (strictly clamped to the
+/// queried committed readable region up to `0x8000` bytes — zero per-offset `VirtualQueryEx`
+/// storms and zero arbitrary `rd + 0x60..=0x140` non-pointer walks!) matching **100%** of `want`
+/// (not just an 8-bone prefix!), preferring entries whose 2-byte header at `y + 0` equals
+/// `want.len() as u16`. Strictly requires `r.writable()` on every candidate `y`.
+pub(crate) fn find_exact_palette_maps(dh: usize, want: &[u16]) -> Vec<usize> {
+    if want.len() < 2 {
+        return Vec::new();
+    }
+    let need_bytes = 2 + want.len() * 2;
+    let w0 = want[0];
+    let w1 = want[1];
+    let mut exact_hdr: Vec<usize> = Vec::new();
+    let mut full_only: Vec<usize> = Vec::new();
+    let mut scratch = vec![0u16; want.len()];
+    let mut seen_roots: Vec<usize> = Vec::new();
+
+    for rd_ptr in render_data_ptrs(dh) {
+        if !viper::native_vehicle::is_readable(rd_ptr + 0x90, 8) {
+            continue;
+        }
+        let x = unsafe { rd::<usize>(rd_ptr + 0x90) };
+        if !plausible(x) || seen_roots.contains(&x) {
+            continue;
+        }
+        seen_roots.push(x);
+        let Some(xr) = viper_rt::sys::query(x).filter(|r| r.readable()) else {
+            continue;
+        };
+        let max_off = clamped_scan_len(x, xr.base, xr.size, 0x8000);
+        for off in (0..max_off).step_by(8) {
+            let y = unsafe { rd::<usize>(x + off) };
+            if !plausible(y) || (y & 7) != 0 || !pal_mem_writable(y, need_bytes) {
+                continue;
+            }
+            // Fast 2-entry prefix check before scanning all `want.len()` u16s.
+            let g0 = unsafe { rd::<u16>(y + 2) };
+            if g0 != w0 && !(w0 == u16::MAX && g0 == 0) {
+                continue;
+            }
+            let g1 = unsafe { rd::<u16>(y + 4) };
+            if g1 != w1 && !(w1 == u16::MAX && g1 == 0) {
+                continue;
+            }
+            for (k, slot) in scratch.iter_mut().enumerate() {
+                *slot = unsafe { rd::<u16>(y + 2 + k * 2) };
+            }
+            if !pmap_slice_matches_exact(&scratch, want) {
+                continue;
+            }
+            let hdr = unsafe { rd::<u16>(y) };
+            let addr = y + 2;
+            if hdr as usize == want.len() {
+                if !exact_hdr.contains(&addr) {
+                    exact_hdr.push(addr);
+                }
+            } else if !full_only.contains(&addr) {
+                full_only.push(addr);
+            }
+        }
+    }
+    if !exact_hdr.is_empty() { exact_hdr } else { full_only }
+}
+
+#[inline]
+fn sqrt_f32_local(x: f32) -> f32 {
+    if !(x > 0.0) || !x.is_finite() {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y
+}
+
+/// Validates and expands an `rmcDrawable`'s cull sphere (`+0x20`) and AABB (`+0x30`, `+0x40`)
+/// to cover the symmetric union of the original bounds and `[target_lo, target_hi]` (covering
+/// both `bind` and `vertex` coordinate spaces with generous animation margin).
+pub(crate) fn compute_expanded_drawable_bounds(
+    orig_sph: [f32; 4],
+    orig_min: [f32; 4],
+    orig_max: [f32; 4],
+    target_lo: [f32; 3],
+    target_hi: [f32; 3],
+) -> Option<([f32; 4], [f32; 4], [f32; 4])> {
+    if !orig_sph.iter().all(|v| v.is_finite())
+        || !orig_min[..3].iter().all(|v| v.is_finite())
+        || !orig_max[..3].iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    if !(orig_sph[3] >= 0.001 && orig_sph[3] <= 50.0) {
+        return None;
+    }
+    for k in 0..3 {
+        if orig_min[k] > orig_max[k] + 1e-3 || orig_min[k] < -25.0 || orig_max[k] > 25.0 {
+            return None;
+        }
+    }
+    let mut new_min = orig_min;
+    let mut new_max = orig_max;
+    for k in 0..3 {
+        new_min[k] = orig_min[k].min(target_lo[k]);
+        new_max[k] = orig_max[k].max(target_hi[k]);
+    }
+    let cx = 0.5 * (new_min[0] + new_max[0]);
+    let cy = 0.5 * (new_min[1] + new_max[1]);
+    let cz = 0.5 * (new_min[2] + new_max[2]);
+    let hx = 0.5 * (new_max[0] - new_min[0]);
+    let hy = 0.5 * (new_max[1] - new_min[1]);
+    let hz = 0.5 * (new_max[2] - new_min[2]);
+    let r = sqrt_f32_local(hx * hx + hy * hy + hz * hz).max(orig_sph[3]).max(2.5);
+    Some(([cx, cy, cz, r], new_min, new_max))
+}
+
+/// Validates and expands one `grmModel::m_AABBs` (`min[4], max[4]`) entry, preserving `w`.
+pub(crate) fn compute_expanded_model_aabb(
+    orig_min: [f32; 4],
+    orig_max: [f32; 4],
+    target_lo: [f32; 3],
+    target_hi: [f32; 3],
+) -> Option<([f32; 4], [f32; 4])> {
+    if !orig_min[..3].iter().all(|v| v.is_finite()) || !orig_max[..3].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    for k in 0..3 {
+        if orig_min[k] > orig_max[k] + 1e-3 || orig_min[k] < -25.0 || orig_max[k] > 25.0 {
+            return None;
+        }
+    }
+    let mut new_min = orig_min;
+    let mut new_max = orig_max;
+    for k in 0..3 {
+        new_min[k] = orig_min[k].min(target_lo[k]);
+        new_max[k] = orig_max[k].max(target_hi[k]);
+    }
+    Some((new_min, new_max))
+}
+
+/// Collapses non-body / `FACIAL_*` joints (`FACIAL_jaw`, `FACIAL_tongue`, `FACIAL_L_eye`,
+/// `FACIAL_R_eye`, cheek fluff, etc.) onto their nearest canonical body ancestor (typically
+/// `SKEL_Head`) so stylized `.glb` avatars whose head sits at a different height than Jason's
+/// `SKEL_Head` never swing their tongue/jaw out behind the neck on a 19 cm lever arm!
+fn collapse_facial_joints_to_head(
+    joint_ids: &mut [Option<u32>],
+    recognised: &mut [bool],
+    joint_parents: &[Option<u16>],
+) -> usize {
+    let n = joint_ids.len();
+    let orig_ids = joint_ids.to_vec();
+    let mut collapsed = 0usize;
+    for j in 0..n {
+        let Some(bid) = orig_ids[j] else { continue };
+        if glb::body_bone_name(bid).is_some() {
+            continue;
+        }
+        // Walk up `joint_parents` to find the nearest canonical body bone (e.g. `SKEL_Head`).
+        let mut target = nm::BONE_HEAD;
+        let mut cur = j;
+        for _ in 0..n.min(64) {
+            let Some(p) = joint_parents.get(cur).copied().flatten() else { break };
+            let pu = p as usize;
+            if pu >= n || pu == cur {
+                break;
+            }
+            if let Some(pbid) = orig_ids[pu] {
+                if glb::body_bone_name(pbid).is_some() {
+                    target = pbid;
+                    break;
+                }
+            }
+            cur = pu;
+        }
+        joint_ids[j] = Some(target);
+        if let Some(r) = recognised.get_mut(j) {
+            *r = false;
+        }
+        collapsed += 1;
+    }
+    collapsed
+}
+
+/// Active multi-part custom `.glb`/`.vrm` avatar swap with natural-origin A-pose retargeting,
+/// full exact-length `own_palette` skinning, frustum bounds expansion, multi-material UV atlas,
+/// render-thread `ped_tex` protection, shader-group lending, and `smhGroom` hair hide.
+pub struct EnhancedAvatarSwap {
+    pub hosts: Vec<usize>,
+    pub host_sgs: Vec<usize>,
+    pub sga_bufs: Vec<(usize, &'static str)>,
+    pub flush_summary: FlushSummary,
+    pub install_note: String,
+    dh: usize,
+    rd_ptr: usize,
+    entries_ptr: usize,
+    parts: Vec<HostPatch>,
+    saved_meta: Vec<(usize, [u8; 16])>,
+    saved_bucket_masks: Vec<(usize, [u32; 4])>,
+    saved_hidden_masks: Vec<(usize, [u32; 2])>,
+    saved_comp_flags: Vec<(usize, u8)>,
+    saved_geom_shaders: Vec<(usize, u16)>,
+    saved_hair_masks: Vec<(usize, [u32; 2])>,
+    saved_drw_bounds: Vec<(usize, [f32; 12])>,
+    saved_model_aabbs: Vec<(usize, Vec<[f32; 8]>)>,
+    saved_palettes: Vec<SavedModelPalette>,
+    /// Live RAGE9 GPU skinning remap backups (`*(rd+0xA8)`) for clean reverse restore.
+    gpu_skin_u16_backup: Vec<(usize, u16)>,
+    /// Per-LOD active-bone count backups (`rd+0xB8..0xC8`) for clean reverse restore.
+    gpu_skin_u32_backup: Vec<(usize, u32)>,
+    /// Native `sga::CreateBuffer` (`0x140AD0AD0`) replacements `(rdp, orig_a8, new_a8)`.
+    saved_skin_remap_bufs: Vec<(usize, usize, usize)>,
+    /// Native `GameAlloc` (`0x144F97130`) active-bone array replacements `(rdp, orig_b0, new_b0)`.
+    saved_active_bone_bufs: Vec<(usize, usize, usize)>,
+    /// Per-host GPU skinning remap specs re-verified in `tick_textures` (compare-before-write).
+    gpu_skin_specs: Vec<GpuSkinSpec>,
+    /// Live `crSkeleton` `bone_to_slot` bitmap (`true` iff bone has a live `object[slot]` matrix).
+    live_bones: Vec<bool>,
+    /// RAGE9 `0x144DA5A50` skeleton parent hierarchy (`primary + *(skel + 0x198)` sub-skeletons).
+    skel_parents: Vec<Option<usize>>,
+    /// Secondary GLB-derived parent hierarchy in `crSkeleton` index space.
+    glb_fallback_parents: Vec<Option<usize>>,
+    /// Live `SKEL_Pelvis` bone index used as last-resort active-bone fallback.
+    pelvis_bi: Option<u16>,
+    /// Extra texture sampler hashes discovered on host shader groups beyond `PED_SAMPLER_HASHES`.
+    extra_hashes: Vec<u32>,
+    comp_guard: PedComponentGuard,
+    /// `(component, drawable)` of every host as installed (at `comp_slot`): when the ped no
+    /// longer wears one of these, the outfit was rebuilt and the swap must be built again.
+    host_drws: Vec<(usize, usize)>,
+    comp_slot: usize,
+    /// Keeps every non-host component hidden every frame (the game re-shows them on outfit
+    /// rebuilds; the install-time hide alone let the original clothes come back through).
+    keep_hidden: HideOriginal,
+    /// The first per-frame hide has been logged (proof it runs in this mode).
+    hide_logged: bool,
+    /// Host mask already reported as having had the game's alternate drawable suppressed.
+    alt_logged: usize,
+    shader_guard: ShaderSlotGuard,
+    tex_backup: ShaderTextureBackup,
+    pending_diffuse: Option<RuntimeTexture>,
+    pending_bump: Option<RuntimeTexture>,
+    pending_spec: Option<RuntimeTexture>,
+    /// `[0] = flat grey [128,128,128,255]` (`0x7C0055B9` DetailTex + unknown extra samplers),
+    /// `[1] = flat normal [128,128,255,255]` (`0x0CD27763` DetailBump),
+    /// `[2] = zero black [0,0,0,255]` (`SHINE_2` + 6 skin/wrinkle/dirt masks).
+    pending_neutral: [Option<RuntimeTexture>; 3],
+    tex_bound: bool,
+    held_dicts: bool,
+    used_ped_tex_hooks: bool,
+}
+
+pub(crate) fn layout_compatible(lender: u64, target: u64) -> bool {
+    const IGNORE: u64 = (1 << 9) | (1 << 10);
+    let req = lender & !IGNORE;
+    (req & target) == req
+}
+
+/// `joaat_lower("bm_head")` and `joaat_lower("fb_jaw")` — GTA VI FaceEngine Head components
+/// (`pal=39` / `pal=51`) often weight vertices onto facial/neck bones without `SKEL_Head` itself.
+const BONE_BM_HEAD: u32 = 0x89EA_2ED6;
+const BONE_FB_JAW: u32 = 0x067C_5ECA;
+
+/// Returns `true` when `stock_pal` belongs to an uncovered ped Head skin component (such as
+/// Jason's Head or Lucia's `comp[3]` `pal=39`), distinguishing it from:
+/// - tiny 1–7 bone dummy/eye/teeth slots (`pal_len < 8`), and
+/// - shirt/pants-covered `bodyuppers` (`pal=195..199`, e.g. Jason `comp[12]` / Lucia `comp[6]`)
+///   and `bodylowers` (`pal=102..108`) whose `*(dh + 0x5C0) + comp * 0x80` material cbuffer
+///   carries the ped's clothing body-cull mask!
+pub(crate) fn is_uncovered_head_palette(stock_pal: &[u32]) -> bool {
+    let has_head_or_face = stock_pal.contains(&nm::BONE_HEAD)
+        || stock_pal.contains(&nm::BONE_NECK0)
+        || stock_pal.contains(&BONE_BM_HEAD)
+        || stock_pal.contains(&BONE_FB_JAW);
+    stock_pal.len() >= 8
+        && has_head_or_face
+        && !stock_pal.contains(&nm::BONE_L_HAND)
+        && !stock_pal.contains(&nm::BONE_R_HAND)
+        && !stock_pal.contains(&nm::BONE_L_THIGH)
+        && !stock_pal.contains(&nm::BONE_R_THIGH)
+        && !stock_pal.contains(&nm::BONE_PELVIS)
+        && !stock_pal.contains(&nm::BONE_SPINE0)
+        && !stock_pal.contains(&nm::BONE_SPINE2)
+        && !stock_pal.contains(&nm::BONE_SPINE3)
+}
+
+/// Candidate host component for full-RGB `DiffuseTex` shader-group and `sub_144E2F530` material
+/// lending across all active custom-avatar / body-pack host components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LenderCandidate {
+    pub comp_idx: usize,
+    pub sg: usize,
+    pub diff_sh: u16,
+    pub attr_mask: u64,
+    pub st20: u8,
+    pub pal_len: usize,
+    pub has_skin: bool,
+    pub tex_cnt: usize,
+    pub compat_count: usize,
+    pub visible: bool,
+    pub is_uncovered_head: bool,
+}
+
+/// Ranking key for shader/material lender selection (higher is strictly better).
+///
+/// Key RAGE9 invariant verified against live Jason & Lucia component tables:
+/// - `st20 == 4` + tangent-bearing (`ch9`/`ch10`) ped body/head shaders are clean full-RGB opaque
+///   shaders.
+/// - `st20 == 16` + tangent-less (`mask=0x2f7330011`) garment components (e.g. `comp[1]`,
+///   `tex_cnt=9`, `pal=51`) carry a UV-space alpha-cutout / clip mask in `sub_144E2F530` that
+///   punches `■ □ ■ □ ■` square-grid holes across every borrowing component!
+/// - Among clean `st20 == 4` tangent-bearing candidates with equal compatibility, **uncovered
+///   Head** (`is_uncovered_head`, e.g. Jason `comp[8]` `pal=39` / Lucia `comp[4]` `pal=39`) MUST
+///   outrank `bodyuppers` (`pal=195..199`, e.g. Jason `comp[12]` / Lucia `comp[7]`) and `bodylowers`
+///   (`pal=102..108`), because `bodyuppers` carries the ped's tank-top/shirt `16 × 16` UV-grid
+///   body-cull mask in `*(dh + 0x5C0) + comp * 0x80`!
+pub(crate) fn lender_rank_key(c: &LenderCandidate) -> (bool, bool, usize, bool, bool, usize, usize) {
+    let has_tangent = (c.attr_mask & ((1u64 << 9) | (1u64 << 10))) != 0;
+    (
+        c.st20 == 4,
+        has_tangent,
+        c.compat_count,
+        c.visible,
+        c.is_uncovered_head,
+        usize::MAX - c.tex_cnt,
+        c.pal_len,
+    )
+}
+
+/// Selects the cleanest opaque `DiffuseTex` shader/material lender among `cands`, returning its
+/// slice index.
+pub(crate) fn select_shader_lender(cands: &[LenderCandidate]) -> Option<usize> {
+    cands
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| lender_rank_key(c))
+        .map(|(i, _)| i)
+}
+
+/// Returns `true` when `cand_idx` should borrow `lender`'s shader group, `sub_144E2F530` material
+/// state, and `RD_META_ARRAY` entry so every layout-compatible host renders through the same
+/// uncovered opaque shader without garment/body-cull alpha masks.
+pub(crate) fn should_borrow_lender(
+    cand_idx: usize,
+    cand_mask: u64,
+    lender_idx: usize,
+    lender_mask: u64,
+) -> bool {
+    cand_idx != lender_idx && layout_compatible(lender_mask, cand_mask)
+}
+
+/// Forces every pixel's alpha channel in an RGBA8 diffuse buffer to `255` (opaque) so alpha-tested
+/// ped shaders never discard fragments from VRChat/Unity/Substance Painter PNG alpha channels
+/// (smoothness/AO/clothing-hide masks). Returns the number of pixels whose alpha was raised.
+pub(crate) fn force_opaque_rgba8_alpha(rgba: &mut [u8]) -> usize {
+    let mut raised = 0usize;
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] != 255 {
+            px[3] = 255;
+            raised += 1;
+        }
+    }
+    raised
+}
+
+/// Walks every shader in `sg` and collects all unique texture sampler variable hashes (`ty == 0`).
+pub(crate) fn collect_sg_texture_hashes(sg: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    if !plausible(sg) || !viper::native_vehicle::is_readable(sg, 0x20) {
+        return out;
+    }
+    let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+    let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+    if sh_cnt == 0 || !plausible(sh_arr) || !viper::native_vehicle::is_readable(sh_arr, sh_cnt * 8) {
+        return out;
+    }
+    for si in 0..sh_cnt {
+        let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
+        if !plausible(sh) || !viper::native_vehicle::is_readable(sh, 0x20) {
+            continue;
+        }
+        let tpl = unsafe { rd::<usize>(sh + nm::SHADER_TEMPLATE) };
+        if !plausible(tpl) || !viper::native_vehicle::is_readable(tpl, 8) {
+            continue;
+        }
+        let eff = unsafe { rd::<usize>(tpl) };
+        if !plausible(eff) || !viper::native_vehicle::is_readable(eff, nm::EFFECT_LOCALS + 8) {
+            continue;
+        }
+        let lcnt = (unsafe { rd::<u8>(eff + nm::EFFECT_LOCAL_COUNT) } as usize).min(32);
+        let locals = unsafe { rd::<usize>(eff + nm::EFFECT_LOCALS) };
+        if !plausible(locals) || !viper::native_vehicle::is_readable(locals, lcnt * 16) {
+            continue;
+        }
+        for li in 0..lcnt {
+            if unsafe { rd::<u8>(locals + li * 16 + 12) } == VAR_TYPE_TEXTURE {
+                let h = unsafe { rd::<u32>(locals + li * 16) };
+                if h != 0 && !out.contains(&h) {
+                    out.push(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn inspect_sg_summary(sgs: &[usize]) -> (bool, usize, bool) {
+    const SKIN_MARKERS: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
+    for &sg in sgs {
+        if !plausible(sg) || !viper::native_vehicle::is_readable(sg, 0x20) {
+            continue;
+        }
+        let has_diff = sg_diffuse_shader(sg).is_some();
+        let hashes = collect_sg_texture_hashes(sg);
+        let has_skin = SKIN_MARKERS.iter().any(|h| hashes.contains(h));
+        return (has_diff, hashes.len(), has_skin);
+    }
+    (false, 0, false)
+}
+
+pub(crate) fn host_buffer_room(vcl: usize, gd: &GeometryDesc) -> (usize, usize, usize) {
+    let n0 = (unsafe { rd::<u32>(vcl + nm::VCL_VERT_COUNT) } >> 10) as usize;
+    let mut vb_len = 128usize;
+    for ch in 0..52usize {
+        if (gd.attr_mask & (1u64 << ch)) != 0 {
+            let off = unsafe { rd::<u32>(vcl + nm::VCL_OFFSETS + ch * 4) } as usize;
+            let st = unsafe { rd::<u8>(vcl + nm::VCL_STRIDES + ch) } as usize;
+            vb_len = vb_len.max(off + st * n0);
+        }
+    }
+    let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+    let md_len = unsafe { rd::<u32>(gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) } as usize * 4;
+    (vb_len, md_len, md_cpu)
+}
+
+pub(crate) fn vb_bytes_per_vertex(tpl: &SoaTemplate) -> f32 {
+    let built = |n: usize| {
+        let vs: Vec<[f32; 3]> = (0..n).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
+        build_native_vb(
+            tpl,
+            &vs,
+            &vec![[0.0, 0.0, 1.0]; n],
+            &vec![[0.0, 0.0]; n],
+            &vec![[255; 4]; n],
+            &vec![[0; 4]; n],
+            &vec![[1.0, 0.0, 0.0, 0.0]; n],
+        )
+        .map(|b| b.bytes.len())
+    };
+    match (built(256), built(512)) {
+        (Some(a), Some(b)) if b > a => (b - a) as f32 / 256.0,
+        _ => 100.0,
+    }
+}
+
+/// Binds sampler `0x0149_D3C3`: `shine2_zero` on shaders that already have `DiffuseTex`
+/// (where `0x0149_D3C3` is `SHINE_2` SSS/sheen mask!), and `diffuse_tex` ONLY on shaders without
+/// `DiffuseTex` (where `0x0149_D3C3` is `AltDiffuse`).
+fn bind_alt_diffuse_or_shine2(
+    sg: usize,
+    diffuse_tex: usize,
+    shine2_zero: Option<usize>,
+    backup: &mut ShaderTextureBackup,
+) -> usize {
+    let target = if sg_diffuse_shader(sg).is_some() {
+        match shine2_zero {
+            Some(z) => z,
+            None => return 0,
+        }
+    } else {
+        diffuse_tex
+    };
+    bind_shader_group_texture_hashes(sg, &[HASH_ALT_DIFFUSE], target, backup)
+}
+
+/// User-selectable or automatic facing yaw for external `.glb` / `.vrm` / `.fbx` models.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FacingMode {
+    /// Auto-detects VRM 0.x (`-Z` forward -> 180° Y rotation) and guards against flat-Z mirror flips.
+    #[default]
+    Auto,
+    /// Explicit `+0°` (no extra bind-space yaw rotation).
+    Deg0,
+    /// Explicit `+90°` CCW yaw around GTA VI's `+Z` up axis.
+    Deg90,
+    /// Explicit `+180°` yaw around GTA VI's `+Z` up axis (flips backward-facing models forward).
+    Deg180,
+    /// Explicit `+270°` CCW (`-90°`) yaw around GTA VI's `+Z` up axis.
+    Deg270,
+}
+
+impl FacingMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (VRM 0.x)",
+            Self::Deg180 => "+180° (Flip)",
+            Self::Deg90 => "+90°",
+            Self::Deg270 => "+270°",
+            Self::Deg0 => "+0° (Raw)",
+        }
+    }
+
+    /// Cycles `Auto -> +180° -> +90° -> +270° -> +0° -> Auto` so flipping a backward model is 1 click.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Deg180,
+            Self::Deg180 => Self::Deg90,
+            Self::Deg90 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+            Self::Deg0 => Self::Auto,
+        }
+    }
+
+    pub const fn yaw_deg(self) -> f32 {
+        match self {
+            Self::Auto | Self::Deg0 => 0.0,
+            Self::Deg90 => 90.0,
+            Self::Deg180 => 180.0,
+            Self::Deg270 => 270.0,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "+0" | "0deg" | "raw" => Self::Deg0,
+            "90" | "+90" | "90deg" => Self::Deg90,
+            "180" | "+180" | "180deg" | "flip" => Self::Deg180,
+            "270" | "+270" | "-90" | "270deg" => Self::Deg270,
+            _ => Self::Auto,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn as_config(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Deg0 => "0",
+            Self::Deg90 => "90",
+            Self::Deg180 => "180",
+            Self::Deg270 => "270",
+        }
+    }
+}
+
+/// Guards against `GlbToBind::fit` accidentally picking a mirrored (`det = -1`) forward-axis sign
+/// on flat-Z humanoid/VRM skeletons (where all major joints lie near `z = 0`, so flipping `sign[1]`
+/// changes joint error by only a few mm while turning the whole avatar backward!).
+///
+/// When `map` is upright (`axis == [0, 2, 1]`, `sign[2] > 0`) and `map.mirrors()` is true, tests
+/// flipping `sign[1] = -sign[1]` (restoring right-handed `det = +1`) and accepts it whenever
+/// `force_right_handed` is set (e.g. VRM 0.x whose forward axis is known!) OR the new error stays
+/// within `map.err + 0.06 m`.
+pub(crate) fn fix_flat_z_mirror_map(
+    map: GlbToBind,
+    pairs: &[([f32; 3], [f32; 3])],
+    force_right_handed: bool,
+) -> GlbToBind {
+    if !map.mirrors() || map.axis != [0, 2, 1] || map.sign[2] <= 0.0 || pairs.is_empty() {
+        return map;
+    }
+    let mut cand = map;
+    cand.sign[1] = -cand.sign[1];
+    // Recompute optimal least-squares translation `t[1]` and mean 3D error for the flipped forward sign.
+    let n = pairs.len() as f32;
+    let mut t1 = 0.0f32;
+    for &(g, b) in pairs {
+        t1 += b[1] - cand.scale * cand.sign[1] * g[cand.axis[1]];
+    }
+    cand.t[1] = t1 / n;
+    let mut err = 0.0f32;
+    for &(g, b) in pairs {
+        let m = cand.apply(g);
+        let dx = m[0] - b[0];
+        let dy = m[1] - b[1];
+        let dz = m[2] - b[2];
+        err += crate::fallback_raster::sqrt_f32(dx * dx + dy * dy + dz * dz);
+    }
+    cand.err = err / n;
+    if force_right_handed || cand.err <= map.err + 0.06 {
+        cand
+    } else {
+        map
+    }
+}
+
+/// Rotates bind-space positions, normals, and joint origins around GTA VI's `+Z` up axis centered
+/// at `pivot_xy` by an exact multiple of 90° (`90`, `180`, `270`). Runs AFTER `GlbToBind::fit` so
+/// user-chosen `Facing` overrides can never be undone by the axis-permutation fitter!
+pub(crate) fn apply_bind_yaw_deg(
+    pos_bind: &mut [[f32; 3]],
+    norm_bind: &mut [[f32; 3]],
+    glb_joints_bind: &mut [[f32; 3]],
+    pivot_xy: [f32; 2],
+    yaw_deg: f32,
+) {
+    let q = ((yaw_deg / 90.0) as i32).rem_euclid(4);
+    if q == 0 {
+        return;
+    }
+    let (c, s) = match q {
+        1 => (0.0f32, 1.0f32),  // +90° CCW
+        2 => (-1.0f32, 0.0f32), // +180°
+        _ => (0.0f32, -1.0f32), // +270°
+    };
+    let rot_pt = |p: &mut [f32; 3]| {
+        let dx = p[0] - pivot_xy[0];
+        let dy = p[1] - pivot_xy[1];
+        p[0] = pivot_xy[0] + c * dx - s * dy;
+        p[1] = pivot_xy[1] + s * dx + c * dy;
+    };
+    let rot_dir = |n: &mut [f32; 3]| {
+        let nx = n[0];
+        let ny = n[1];
+        n[0] = c * nx - s * ny;
+        n[1] = s * nx + c * ny;
+    };
+    for p in pos_bind {
+        rot_pt(p);
+    }
+    for n in norm_bind {
+        rot_dir(n);
+    }
+    for j in glb_joints_bind {
+        rot_pt(j);
+    }
+}
+
+impl EnhancedAvatarSwap {
+    /// Installs `raw_asset` onto `ped` with multi-material UV atlas, T-pose->A-pose rest-pose
+    /// retargeting, per-host Rockstar-sorted `own_palette` skinning (`cost = 0.0`), 4-layer
+    /// `sga_flush`, and full 12-sampler ped shader overlay neutralization.
+    ///
+    /// Returns `Err(reason)` if no compatible host components fit so the caller can fall back.
+    pub fn install(
+        g: &Game<'_>,
+        ped: &Ped<'_>,
+        raw_asset: &GlbAsset,
+        tex_name: &str,
+        sidecar_baked: Option<(u32, u32, &[u8])>,
+        blend_hints: &[bool],
+        facing: FacingMode,
+        is_vrm0: bool,
+    ) -> Result<Self, String> {
+        let dh = ped_draw_handler(ped);
+        let skel = ped_skeleton(ped);
+        if !plausible(dh) || !plausible(skel) {
+            return Err(format!("the character has no drawable or skeleton yet (dh={dh:#x} skel={skel:#x})"));
+        }
+
+        // 1. Build multi-material UV atlas (unless caller provided an explicit `<stem>.tex` sidecar).
+        let (atlas_asset, mut baked_diffuse, baked_normal) = if let Some((w, h, px)) = sidecar_baked {
+            (raw_asset.clone(), Some((w, h, px.to_vec())), None)
+        } else {
+            let atlas = tex_atlas::build_material_atlas_with_blend(raw_asset, blend_hints);
+            if atlas.skipped_overlay_materials > 0 {
+                viper::log!(
+                    "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
+                    atlas.skipped_overlay_materials,
+                    atlas.skipped_overlay_tris,
+                    atlas.skipped_overlay_names,
+                );
+            }
+            if atlas.material_count > 1 {
+                if let Some((w, h, _)) = atlas.diffuse {
+                    viper::log!(
+                        "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={})",
+                        atlas.material_count,
+                        atlas.decoded_textures,
+                        atlas.grid_side,
+                        atlas.grid_side,
+                        atlas.split_verts,
+                        atlas.normal.is_some(),
+                    );
+                }
+            } else if let Some((w, h, _)) = atlas.diffuse {
+                viper::log!(
+                    "model-replacement: decoded single-material texture {w}x{h} (normal={})",
+                    atlas.normal.is_some(),
+                );
+            }
+            (atlas.asset, atlas.diffuse, atlas.normal)
+        };
+
+        // 2. Resolve GLB joints -> GTA VI skeleton bone IDs, collapse `FACIAL_*` onto `SKEL_Head`
+        //    (preventing tongue/jaw/eye lever-arm detachment!), and fit rigid `GlbToBind`.
+        let binds = viper::bone_rig::bind_object_positions(skel);
+        let parents = rage9_skeleton_parents(skel);
+        let live_bones = rage9_live_bone_slots(skel);
+        let pelvis_bi = skeleton_bone_index(skel, nm::BONE_PELVIS).map(|i| i as u16);
+        let gjoints = glb_joint_positions(&atlas_asset);
+        let (mut joint_ids, mut recognised) = native_joint_ids(&atlas_asset, skel);
+        let facial_collapsed = collapse_facial_joints_to_head(
+            &mut joint_ids,
+            &mut recognised,
+            &atlas_asset.joint_parents,
+        );
+        if facial_collapsed > 0 {
+            viper::log!(
+                "model-replacement: collapsed {facial_collapsed} facial/accessory joint(s) onto body parent (SKEL_Head)"
+            );
+        }
+        let targets: Vec<Option<usize>> = joint_ids
+            .iter()
+            .map(|id| id.and_then(|id| skeleton_bone_index(skel, id)).map(|i| i as usize))
+            .collect();
+        let glb_fallback_parents =
+            build_glb_fallback_parents(&atlas_asset.joint_parents, &targets, parents.len().max(512));
+
+        let all_pairs: Vec<([f32; 3], [f32; 3])> = targets
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| recognised[*j])
+            .filter_map(|(j, t)| Some((*gjoints.get(j)?, binds.get((*t)?).copied().flatten()?)))
+            .collect();
+        let core_pairs: Vec<([f32; 3], [f32; 3])> = targets
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| {
+                recognised[*j]
+                    && joint_ids[*j].is_some_and(|id| {
+                        id != glb::bones::SKEL_ROOT && glb::body_bone_name(id).is_some()
+                    })
+            })
+            .filter_map(|(j, t)| Some((*gjoints.get(j)?, binds.get((*t)?).copied().flatten()?)))
+            .collect();
+        let pairs = if core_pairs.len() >= 3 { &core_pairs } else { &all_pairs };
+        let Some(raw_map) = GlbToBind::fit(pairs) else {
+            return Err(format!(
+                "only {} of {} joints are humanoid bones the game skeleton has (need 3)",
+                pairs.len(),
+                atlas_asset.joint_names.len()
+            ));
+        };
+        let map = fix_flat_z_mirror_map(raw_map, pairs, is_vrm0);
+        if map.sign != raw_map.sign {
+            viper::log!(
+                "model-replacement: unmirrored flat-Z forward axis sign {:?} -> {:?} (err {:.3}m -> {:.3}m, vrm0={is_vrm0})",
+                raw_map.sign,
+                map.sign,
+                raw_map.err,
+                map.err,
+            );
+        }
+        if !map.scale.is_finite() || map.scale <= 0.0 || map.err > 0.85 {
+            return Err(format!(
+                "skeleton does not line up with the character (fit error {:.2}m, scale {:.4})",
+                map.err, map.scale
+            ));
+        }
+
+        // Exact GTA VI bone ID for each GLB joint (fallback to Pelvis only if unmapped).
+        let nj = atlas_asset.joint_names.len();
+        let asset_bone_ids: Vec<u32> = joint_ids
+            .iter()
+            .map(|id| match id {
+                Some(bid) if skeleton_bone_index(skel, *bid).is_some() => *bid,
+                _ => nm::BONE_PELVIS,
+            })
+            .collect();
+
+        // Collect unique skeleton bones actually weighted by >= 1 vertex!
+        let mut joint_used = vec![false; nj];
+        for vi in 0..atlas_asset.positions.len() {
+            let w = atlas_asset.weights.get(vi).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            let j = atlas_asset.joints.get(vi).copied().unwrap_or([0; 4]);
+            for k in 0..4 {
+                if w[k] > 0.0 && (j[k] as usize) < nj {
+                    joint_used[j[k] as usize] = true;
+                }
+            }
+        }
+        let mut needed_pal: Vec<u32> = asset_bone_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(ji, &bid)| joint_used.get(ji).copied().unwrap_or(false).then_some(bid))
+            .collect();
+        if needed_pal.is_empty() {
+            needed_pal = asset_bone_ids.clone();
+        }
+        needed_pal.sort_unstable();
+        needed_pal.dedup();
+
+        // 3. Inspect every ped component candidate for VB/MD capacity, shaders, and sorted own_palette.
+        let use_own_pal = native_mesh::NATIVE_OWN_PALETTE.load(core::sync::atomic::Ordering::Relaxed);
+        let comp_slot = native_mesh::NATIVE_COMP_SLOT.load(core::sync::atomic::Ordering::Relaxed);
+        let rd_ptr = *render_data_ptrs(dh).first().ok_or_else(|| String::from("no render data"))?;
+        let comp_count =
+            (unsafe { rd::<u32>(rd_ptr + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+        let entries_ptr = unsafe { rd::<usize>(rd_ptr + nm::RD_COMP_ENTRIES) };
+        if !plausible(entries_ptr) {
+            return Err(String::from("unreadable component entries"));
+        }
+
+        struct Cand {
+            idx: usize,
+            drw: usize,
+            model: usize,
+            gd: GeometryDesc,
+            vcl: usize,
+            stock_pal: Vec<u32>,
+            pmaps: Vec<usize>,
+            pal_writable: bool,
+            /// Pre-computed full own-palette merge if `stock_pal.len() >= needed_pal.len()`.
+            full_merged_pal: Option<Vec<u32>>,
+            map: Vec<u16>,
+            cost: Vec<f32>,
+            /// True native stock-palette bone distance cost (used for anatomical host affinity).
+            stock_cost: Vec<f32>,
+            sgs: Vec<usize>,
+            visible: bool,
+            has_diff: bool,
+            has_skin: bool,
+            has_cloth: bool,
+            tex_cnt: usize,
+            st20: u8,
+            room: (usize, usize, usize),
+            vpv: f32,
+        }
+
+        let mut cands: Vec<Cand> = Vec::new();
+        for i in 0..comp_count {
+            let entry = entries_ptr + i * nm::COMP_ENTRY_STRIDE;
+            let flags = unsafe { rd::<u8>(entry + nm::COMP_FLAGS) };
+            let visible = (flags & 1) != 0;
+            let drw = unsafe { rd::<usize>(entry + comp_slot) };
+            if !plausible(drw) {
+                continue;
+            }
+            let lod0 = unsafe { rd::<usize>(drw + nm::DRAWABLE_LODS) };
+            let models = if plausible(lod0) { unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) } } else { 0 };
+            let model = if plausible(models) { unsafe { rd::<usize>(models) } } else { 0 };
+            let geoms = if plausible(model) { unsafe { rd::<usize>(model + nm::MODEL_GEOMS) } } else { 0 };
+            if !plausible(geoms) {
+                continue;
+            }
+            let Some(gd) = inspect_geometry(unsafe { rd::<usize>(geoms) }) else {
+                continue;
+            };
+            let need = (1u64 << 0) | (1u64 << 16) | (1u64 << 20);
+            if !gd.has_meshlets() || !plausible(gd.vb) || !plausible(gd.vdecl) || (gd.attr_mask & need) != need {
+                continue;
+            }
+            let vcl = unsafe { rd::<usize>(gd.vb + nm::VB_CHANNEL_LAYOUT) };
+            if !plausible(vcl) {
+                continue;
+            }
+            let vcount = unsafe { rd::<u32>(vcl + nm::VCL_VERT_COUNT) } >> 10;
+            let st20 = unsafe { rd::<u8>(vcl + nm::VCL_STRIDES + 20) };
+            let pos_stride = unsafe { rd::<u8>(vcl + nm::VCL_STRIDES) };
+            if vcount < 1000 || pos_stride != 8 || (st20 != 16 && st20 != 4) {
+                continue;
+            }
+            let stock_pal = model_palette(model);
+            if stock_pal.is_empty() || (st20 == 4 && stock_pal.len() > 256) {
+                continue;
+            }
+            let orig_pal_u16: Vec<u16> = stock_pal
+                .iter()
+                .map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16)
+                .collect();
+            let pmaps = if use_own_pal {
+                find_exact_palette_maps(dh, &orig_pal_u16)
+            } else {
+                Vec::new()
+            };
+            let orig_pal_ptr = unsafe { rd::<usize>(model + MODEL_BONE_PALETTE) };
+            let pal_writable = pal_mem_writable(orig_pal_ptr, stock_pal.len() * 4)
+                && pmaps
+                    .iter()
+                    .any(|&pm| pal_mem_writable_unaligned(pm, stock_pal.len() * 2));
+            let full_merged_pal = if use_own_pal && !pmaps.is_empty() && pal_writable {
+                patch_host_palette_in_place(&stock_pal, &needed_pal)
+            } else {
+                None
+            };
+
+            let (stock_map, _) = map_to_palette(skel, &stock_pal, &targets, &parents, &binds);
+            let stock_cost: Vec<f32> = targets
+                .iter()
+                .map(|t| map_to_palette(skel, &stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+                .collect();
+            let (map_vec, cost_vec) = if let Some(ref merged) = full_merged_pal {
+                let m: Vec<u16> = asset_bone_ids
+                    .iter()
+                    .map(|&id| merged.iter().position(|&p| p == id).unwrap_or(0) as u16)
+                    .collect();
+                (m, vec![0.0f32; nj])
+            } else {
+                (stock_map, stock_cost.clone())
+            };
+
+            let mut sgs = Vec::new();
+            for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                let sgp = unsafe { rd::<usize>(entry + sg_off) };
+                if plausible(sgp) && !sgs.contains(&sgp) {
+                    sgs.push(sgp);
+                }
+            }
+            let drw_sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
+            if plausible(drw_sg) && !sgs.contains(&drw_sg) {
+                sgs.push(drw_sg);
+            }
+            let (has_diff, tex_cnt, has_skin) = inspect_sg_summary(&sgs);
+            let cloth_ptr = if viper::native_vehicle::is_readable(entry + COMP_ENTRY_CLOTH_PTR, 8) {
+                unsafe { rd::<usize>(entry + COMP_ENTRY_CLOTH_PTR) }
+            } else {
+                0
+            };
+            let room = host_buffer_room(vcl, &gd);
+            let vpv = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }
+                .map_or(100.0, |t| vb_bytes_per_vertex(&t));
+
+            cands.push(Cand {
+                idx: i,
+                drw,
+                model,
+                gd,
+                vcl,
+                stock_pal,
+                pmaps,
+                pal_writable,
+                full_merged_pal,
+                map: map_vec,
+                cost: cost_vec,
+                stock_cost,
+                sgs,
+                visible,
+                has_diff,
+                has_skin,
+                has_cloth: plausible(cloth_ptr),
+                tex_cnt,
+                st20,
+                room,
+                vpv,
+            });
+        }
+        if cands.is_empty() {
+            return Err(String::from("the character has no compatible outfit buffers"));
+        }
+
+        // Rank cleanest non-cloth `own_palette` hosts first (no cloth override, DiffuseTex,
+        // visible, st20==4, double pmaps, non-skin, fewest extra samplers, largest buffer room).
+        cands.sort_by(|a, b| {
+            let a_own = a.full_merged_pal.is_some();
+            let b_own = b.full_merged_pal.is_some();
+            a.has_cloth
+                .cmp(&b.has_cloth)
+                .then(b_own.cmp(&a_own))
+                .then(b.has_diff.cmp(&a.has_diff))
+                .then((a.st20 != 4).cmp(&(b.st20 != 4)))
+                .then(b.visible.cmp(&a.visible))
+                .then((a.pmaps.len() < 2).cmp(&(b.pmaps.len() < 2)))
+                .then(a.has_skin.cmp(&b.has_skin))
+                .then(a.tex_cnt.cmp(&b.tex_cnt))
+                .then(b.room.0.cmp(&a.room.0))
+        });
+
+        let allowed = native_mesh::NATIVE_HOSTS_MASK.load(core::sync::atomic::Ordering::Relaxed);
+        let host_ok = |ci: usize| allowed == 0 || (allowed >> cands[ci].idx) & 1 != 0;
+
+        let md_per_tri = |a: &GlbAsset| -> f32 {
+            let tris = (a.indices.len() / 3).max(1);
+            let pack = NativeMeshPack::from_glb(a, |_| 0);
+            build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
+        };
+        let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
+            (0..cands.len())
+                .map(|ci| {
+                    if !host_ok(ci) {
+                        return 0;
+                    }
+                    let (vb, md, _) = cands[ci].room;
+                    let by_md = md as f32 / mpt.max(0.5);
+                    let by_vb = vb as f32 / (cands[ci].vpv * vpt).max(1.0);
+                    (0.90 * scale[ci] * by_md.min(by_vb)) as usize
+                })
+                .collect()
+        };
+
+        // 4. Simplify only if the avatar exceeds total available room across all host components.
+        let total_tris = atlas_asset.indices.len() / 3;
+        let mpt0 = md_per_tri(&atlas_asset);
+        let vpt0 = atlas_asset.positions.len() as f32 / total_tris.max(1) as f32;
+        let room_tris: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+        let mut install_note = String::new();
+        let simplified_holder;
+        let work_asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
+            let target = (room_tris * 9) / 10;
+            let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
+            simplified_holder = atlas_asset.simplified(target, &follow);
+            install_note = format!(
+                "simplified {}t -> {}t ({}v) to fit outfit buffers",
+                total_tris,
+                simplified_holder.indices.len() / 3,
+                simplified_holder.positions.len()
+            );
+            &simplified_holder
+        } else {
+            &atlas_asset
+        };
+
+        // 5. Transform positions & normals into GTA VI bind space, THEN run LBS T-pose -> A-pose
+        //    limb rest-pose retargeting BEFORE converting to vertex space!
+        let n = work_asset.positions.len();
+        let mut pos_bind: Vec<[f32; 3]> = work_asset
+            .positions
+            .iter()
+            .map(|&p| {
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    map.apply(p)
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
+        let mut nvs: Vec<[f32; 3]> = (0..n)
+            .map(|i| map.apply_dir(work_asset.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])))
+            .collect();
+
+        let mut glb_joints_bind: Vec<[f32; 3]> = gjoints.iter().map(|&p| map.apply(p)).collect();
+        let yaw_deg = facing.yaw_deg();
+        if yaw_deg != 0.0 {
+            let pivot_xy = pelvis_bi
+                .and_then(|bi| binds.get(bi as usize).copied().flatten())
+                .map(|p| [p[0], p[1]])
+                .unwrap_or([0.0, 0.0]);
+            apply_bind_yaw_deg(&mut pos_bind, &mut nvs, &mut glb_joints_bind, pivot_xy, yaw_deg);
+            viper::log!(
+                "model-replacement: applied user Facing override {} around pivot=({:.2},{:.2})",
+                facing.label(),
+                pivot_xy[0],
+                pivot_xy[1],
+            );
+        }
+        // Log key GLB-vs-GTA bind joint origins before retargeting for instant rig verification.
+        {
+            let key_bones: [(&str, u32); 11] = [
+                ("Pelvis", nm::BONE_PELVIS),
+                ("Spine0", nm::BONE_SPINE0),
+                ("Spine2", nm::BONE_SPINE2),
+                ("Head", nm::BONE_HEAD),
+                ("L_Clav", nm::BONE_L_CLAVICLE),
+                ("L_Arm", nm::BONE_L_UPPER_ARM),
+                ("L_Fore", nm::BONE_L_FOREARM),
+                ("L_Hand", nm::BONE_L_HAND),
+                ("L_Thigh", nm::BONE_L_THIGH),
+                ("L_Calf", nm::BONE_L_CALF),
+                ("L_Foot", nm::BONE_L_FOOT),
+            ];
+            let mut jdiag: Vec<String> = Vec::new();
+            for &(label, bid) in &key_bones {
+                let src = (0..glb_joints_bind.len().min(joint_ids.len()))
+                    .find(|&j| recognised.get(j).copied().unwrap_or(false) && joint_ids[j] == Some(bid))
+                    .map(|j| glb_joints_bind[j]);
+                let dst = skeleton_bone_index(skel, bid)
+                    .and_then(|bi| binds.get(bi as usize).copied().flatten());
+                if let (Some(s), Some(d)) = (src, dst) {
+                    jdiag.push(format!(
+                        "{label}=({:.2},{:.2},{:.2})->({:.2},{:.2},{:.2})",
+                        s[0], s[1], s[2], d[0], d[1], d[2]
+                    ));
+                }
+            }
+            viper::log!(
+                "model-replacement: rig_fit scale={:.4} err={:.3}m axis={:?} sign={:?} joints: {}",
+                map.scale,
+                map.err,
+                map.axis,
+                map.sign,
+                jdiag.join(" "),
+            );
+        }
+        let rp_stats = retarget_limbs_to_gta_bind(
+            &mut pos_bind,
+            &mut nvs,
+            &work_asset.weights,
+            &work_asset.joints,
+            &glb_joints_bind,
+            &joint_ids,
+            &recognised,
+            &work_asset.joint_parents,
+            |bone_id| {
+                let bi = skeleton_bone_index(skel, bone_id)? as usize;
+                binds.get(bi).copied().flatten()
+            },
+        );
+        // Convert normals into vertex space right alongside positions!
+        let nvs: Vec<[f32; 3]> = nvs.into_iter().map(bind_to_vertex_space).collect();
+        viper::log!(
+            "model-replacement: rest_pose retargeted {} limb joint(s): L_Arm={:.1}deg(x{:.2}) R_Arm={:.1}deg(x{:.2}) L_Forearm={:.1}deg R_Forearm={:.1}deg MaxLeg={:.1}deg(x{:.2})",
+            rp_stats.rotated_joints,
+            rp_stats.l_arm_deg,
+            rp_stats.l_arm_scale,
+            rp_stats.r_arm_deg,
+            rp_stats.r_arm_scale,
+            rp_stats.l_forearm_deg,
+            rp_stats.r_forearm_deg,
+            rp_stats.max_leg_deg,
+            rp_stats.leg_scale,
+        );
+
+        let mut vs_lo = [f32::MAX; 3];
+        let mut vs_hi = [f32::MIN; 3];
+        let vs: Vec<[f32; 3]> = pos_bind
+            .iter()
+            .map(|&b| {
+                let v = bind_to_vertex_space(b);
+                if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                    for a in 0..3 {
+                        vs_lo[a] = vs_lo[a].min(v[a]);
+                        vs_hi[a] = vs_hi[a].max(v[a]);
+                    }
+                    v
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
+        let vs_ext = [vs_hi[0] - vs_lo[0], vs_hi[1] - vs_lo[1], vs_hi[2] - vs_lo[2]];
+        if !vs_lo[0].is_finite() || !vs_hi[0].is_finite() || vs_ext[0] > 15.0 || vs_ext[1] > 15.0 || vs_ext[2] > 15.0 {
+            return Err(format!(
+                "fitted mesh bounds are too large ({:.1}m x {:.1}m x {:.1}m)",
+                vs_ext[0], vs_ext[1], vs_ext[2]
+            ));
+        }
+
+        let mut wsorted: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(n);
+        for i in 0..n {
+            let w = work_asset.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            let j = work_asset.joints.get(i).copied().unwrap_or([0; 4]);
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| w[b].partial_cmp(&w[a]).unwrap_or(core::cmp::Ordering::Equal));
+            let mut ws = order.map(|k| w[k]);
+            let js = order.map(|k| j[k]);
+            if ws[0] <= 0.0 {
+                ws = [1.0, 0.0, 0.0, 0.0];
+            }
+            wsorted.push((ws, js));
+        }
+
+        let palette = (baked_diffuse.is_none() && !work_asset.colors.is_empty())
+            .then(|| build_color_palette(&work_asset.colors));
+        let uvs: Vec<[f32; 2]> = match palette.as_ref() {
+            Some((_, slots)) => slots.iter().map(|&k| [(k as f32 + 0.5) / 256.0, 0.5]).collect(),
+            None => work_asset.uvs.clone(),
+        };
+        let flip = map.mirrors() != native_mesh::NATIVE_FLIP_WINDING.load(core::sync::atomic::Ordering::Relaxed);
+
+        // 6. Group triangles by dominant bone & assign to lowest-cost (own_palette `cost = 0.0`!) hosts.
+        let tri_count = work_asset.indices.len() / 3;
+        let mut group_of_bone: Vec<(u32, usize)> = Vec::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_cost: Vec<Vec<f32>> = Vec::new();
+        let mut group_stock_cost: Vec<Vec<f32>> = Vec::new();
+        for (ti, t) in work_asset.indices.chunks_exact(3).enumerate() {
+            let key = targets
+                .get(wsorted[t[0] as usize].1[0] as usize)
+                .copied()
+                .flatten()
+                .map_or(u32::MAX, |b| b as u32);
+            let gi = match group_of_bone.iter().find(|(b, _)| *b == key) {
+                Some(&(_, g)) => g,
+                None => {
+                    groups.push(Vec::new());
+                    group_cost.push(vec![0.0; cands.len()]);
+                    group_stock_cost.push(vec![0.0; cands.len()]);
+                    group_of_bone.push((key, groups.len() - 1));
+                    groups.len() - 1
+                }
+            };
+            groups[gi].push(ti);
+            for (ci, c) in cands.iter().enumerate() {
+                let mut worst = group_cost[gi][ci];
+                let mut worst_stk = group_stock_cost[gi][ci];
+                for &v in t {
+                    let (ws, js) = wsorted[v as usize];
+                    for k in 0..4 {
+                        if ws[k] > 0.0 {
+                            worst = worst.max(c.cost.get(js[k] as usize).copied().unwrap_or(1e9));
+                            worst_stk = worst_stk.max(c.stock_cost.get(js[k] as usize).copied().unwrap_or(1e9));
+                        }
+                    }
+                }
+                group_cost[gi][ci] = worst;
+                group_stock_cost[gi][ci] = worst_stk;
+            }
+        }
+
+        // Assign groups greedily: prefer hosts whose native `stock_pal` ALREADY covers the bone
+        // group (minimizing `diff`), then `own_palette` (`cost == 0.0`) hosts in clean-host rank
+        // order, then cheapest related hosts!
+        let assign_groups_priority = |budget: &[usize]| -> Option<Vec<usize>> {
+            let mut left = budget.to_vec();
+            let mut tri_host = vec![usize::MAX; tri_count];
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&g| usize::MAX - groups[g].len());
+
+            for g in order {
+                let tris = &groups[g];
+                let mut by_pref: Vec<usize> = (0..cands.len()).filter(|&h| left[h] > 0).collect();
+                by_pref.sort_by(|&a, &b| {
+                    let ca = group_cost[g][a];
+                    let cb = group_cost[g][b];
+                    let sa = group_stock_cost[g][a];
+                    let sb = group_stock_cost[g][b];
+                    let tier = |x: f32| if x <= 0.01 { 0u8 } else if x < 50.0 { 1u8 } else { 2u8 };
+                    tier(ca)
+                        .cmp(&tier(cb))
+                        .then_with(|| {
+                            if tier(ca) == 0 {
+                                // Among `cost == 0.0` hosts, prefer native stock-palette coverage
+                                // (`sa < sb`) so Head stays on Head, Torso on Torso, Legs on Legs!
+                                let stk_tier = |x: f32| if x <= 0.01 { 0u8 } else if x <= 0.25 { 1u8 } else { 2u8 };
+                                stk_tier(sa)
+                                    .cmp(&stk_tier(sb))
+                                    .then_with(|| sa.partial_cmp(&sb).unwrap_or(core::cmp::Ordering::Equal))
+                                    .then(a.cmp(&b))
+                            } else {
+                                ca.partial_cmp(&cb).unwrap_or(core::cmp::Ordering::Equal).then(a.cmp(&b))
+                            }
+                        })
+                });
+                let plan: Vec<usize> = match by_pref.iter().copied().find(|&h| left[h] >= tris.len()) {
+                    Some(h) => vec![h],
+                    None => by_pref,
+                };
+                let mut pos = 0usize;
+                for h in plan {
+                    let take = (tris.len() - pos).min(left[h]);
+                    for &ti in &tris[pos..pos + take] {
+                        tri_host[ti] = h;
+                    }
+                    left[h] -= take;
+                    pos += take;
+                    if pos == tris.len() {
+                        break;
+                    }
+                }
+                if pos < tris.len() {
+                    return None;
+                }
+            }
+            Some(tri_host)
+        };
+
+        struct BuiltPart {
+            ci: usize,
+            order_len: usize,
+            tris: usize,
+            vb: BuiltSoaVb,
+            md_words: Vec<u32>,
+            md_hdr: u64,
+            part_merged_pal: Option<Vec<u32>>,
+            /// Unique `(palette_slot, crSkeleton_bone_idx)` pairs actually used by this part's
+            /// vertices, fed into `patch_rd_gpu_skin_remap` (`*(rd+0xA8)` + `*(rd+0xB0)`).
+            slot_bones: Vec<(usize, u16)>,
+            worst_cost: f32,
+        }
+
+        let mpt = md_per_tri(work_asset);
+        let vpt = n as f32 / tri_count.max(1) as f32;
+        let mut scale = vec![1.0f32; cands.len()];
+        let mut built_parts: Vec<BuiltPart> = Vec::new();
+        let mut fitted = false;
+
+        for _attempt in 0..8 {
+            let budget = budgets(mpt, vpt, &scale);
+            let Some(tri_host) = assign_groups_priority(&budget) else {
+                break;
+            };
+            built_parts.clear();
+            let mut overflow = false;
+
+            for (ci, cand) in cands.iter().enumerate() {
+                let tris: Vec<[u32; 3]> = work_asset
+                    .indices
+                    .chunks_exact(3)
+                    .zip(&tri_host)
+                    .filter(|(_, &h)| h == ci)
+                    .map(|(t, _)| [t[0], t[1], t[2]])
+                    .collect();
+                if tris.is_empty() {
+                    continue;
+                }
+                let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+                let mut order: Vec<u32> = Vec::new();
+                let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+                for t in &tris {
+                    let tt = if flip { [t[0], t[2], t[1]] } else { *t };
+                    for v in tt {
+                        let id = *remap.entry(v).or_insert_with(|| {
+                            order.push(v);
+                            (order.len() - 1) as u32
+                        });
+                        local_idx.push(id);
+                    }
+                }
+                if order.len() > 65535 {
+                    scale[ci] *= (60000.0 / order.len() as f32).clamp(0.4, 0.85);
+                    overflow = true;
+                    continue;
+                }
+
+                // Per-part minimal in-place `own_palette` patch using ONLY the unique bones
+                // weighted by THIS part's vertices (preserving 100% of existing native stock slots
+                // and patching zero bytes whenever THIS part's bones already sit in `stock_pal`!).
+                let mut part_needed: Vec<u32> = Vec::new();
+                for &ov in &order {
+                    let (ws, js) = wsorted[ov as usize];
+                    for k in 0..4 {
+                        if ws[k] > 0.0 {
+                            if let Some(&bid) = asset_bone_ids.get(js[k] as usize) {
+                                if !part_needed.contains(&bid) {
+                                    part_needed.push(bid);
+                                }
+                            }
+                        }
+                    }
+                }
+                let part_merged_pal = if use_own_pal && !cand.pmaps.is_empty() && cand.pal_writable {
+                    patch_host_palette_in_place(&cand.stock_pal, &part_needed)
+                        .or_else(|| cand.full_merged_pal.clone())
+                } else {
+                    None
+                };
+
+                let (part_joint_map, worst_cost) = if let Some(ref merged) = part_merged_pal {
+                    let m: Vec<u16> = asset_bone_ids
+                        .iter()
+                        .map(|&id| merged.iter().position(|&p| p == id).unwrap_or(0) as u16)
+                        .collect();
+                    (m, 0.0f32)
+                } else {
+                    let mut wc = 0.0f32;
+                    for &ov in &order {
+                        let (ws, js) = wsorted[ov as usize];
+                        for k in 0..4 {
+                            if ws[k] > 0.0 {
+                                wc = wc.max(cand.cost.get(js[k] as usize).copied().unwrap_or(100.0));
+                            }
+                        }
+                    }
+                    (cand.map.clone(), wc)
+                };
+
+                let eff_pal: &[u32] = part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
+                let mut slot_bones: Vec<(usize, u16)> = Vec::new();
+                for &ov in &order {
+                    let (ws, js) = wsorted[ov as usize];
+                    for k in 0..4 {
+                        if ws[k] > 0.0 {
+                            let slot = part_joint_map.get(js[k] as usize).copied().unwrap_or(0) as usize;
+                            if slot < eff_pal.len() && !slot_bones.iter().any(|&(s, _)| s == slot) {
+                                let bi = skeleton_bone_index(skel, eff_pal[slot]).unwrap_or(0) as u16;
+                                slot_bones.push((slot, bi));
+                            }
+                        }
+                    }
+                }
+
+                let sub = |i: &u32| *i as usize;
+                let p_vs: Vec<[f32; 3]> = order.iter().map(|i| vs[sub(i)]).collect();
+                let p_n: Vec<[f32; 3]> = order.iter().map(|i| nvs[sub(i)]).collect();
+                let p_uv: Vec<[f32; 2]> = order
+                    .iter()
+                    .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
+                    .collect();
+                let p_col: Vec<[u8; 4]> = order
+                    .iter()
+                    .map(|i| work_asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
+                    .collect();
+                let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
+                let p_idx: Vec<[u16; 4]> = order
+                    .iter()
+                    .map(|i| wsorted[sub(i)].1.map(|j| part_joint_map.get(j as usize).copied().unwrap_or(0)))
+                    .collect();
+
+                let Some(tpl) = (unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb) }) else {
+                    scale[ci] = 0.0;
+                    overflow = true;
+                    continue;
+                };
+                let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+                    scale[ci] *= 0.75;
+                    overflow = true;
+                    continue;
+                };
+                let mut packed = work_asset.clone();
+                packed.positions = p_vs;
+                packed.indices = local_idx;
+                sort_triangles_spatially(&packed.positions, &mut packed.indices);
+                let pack = NativeMeshPack::from_glb(&packed, |_| 0);
+                let Some((md_words, md_hdr)) = build_rage_meshlet_buf(&pack) else {
+                    scale[ci] *= 0.75;
+                    overflow = true;
+                    continue;
+                };
+
+                let (vb_len, md_len, _) = cand.room;
+                if vb.bytes.len() > vb_len || md_words.len() * 4 > md_len {
+                    let r_vb = vb_len as f32 / vb.bytes.len().max(1) as f32;
+                    let r_md = md_len as f32 / (md_words.len() * 4).max(1) as f32;
+                    scale[ci] *= (r_vb.min(r_md) * 0.90).clamp(0.35, 0.88);
+                    overflow = true;
+                    continue;
+                }
+                built_parts.push(BuiltPart {
+                    ci,
+                    order_len: order.len(),
+                    tris: tris.len(),
+                    vb,
+                    md_words,
+                    md_hdr,
+                    part_merged_pal,
+                    slot_bones,
+                    worst_cost,
+                });
+            }
+            if !overflow && !built_parts.is_empty() {
+                fitted = true;
+                break;
+            }
+        }
+        if !fitted || built_parts.is_empty() {
+            return Err(format!(
+                "the model ({tri_count} triangles, {n} vertices) does not fit the character's outfit buffers"
+            ));
+        }
+
+        // 7. Write patched VBs, meshlets, frustum bounds, AND per-host exact `own_palette` + `pmaps`!
+        let mut parts: Vec<HostPatch> = Vec::new();
+        let mut hosts_used: Vec<usize> = Vec::new();
+        let mut host_drws: Vec<(usize, usize)> = Vec::new();
+        let mut sgs_all: Vec<usize> = Vec::new();
+        let mut saved_palettes: Vec<SavedModelPalette> = Vec::new();
+        let mut gpu_skin_u16_backup: Vec<(usize, u16)> = Vec::new();
+        let mut gpu_skin_u32_backup: Vec<(usize, u32)> = Vec::new();
+        let mut saved_active_bone_bufs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut gpu_skin_specs: Vec<GpuSkinSpec> = Vec::new();
+        let mut saved_drw_bounds: Vec<(usize, [f32; 12])> = Vec::new();
+        let mut saved_model_aabbs: Vec<(usize, Vec<[f32; 8]>)> = Vec::new();
+        let mut claimed_pmaps: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        let mut sga_bufs: Vec<(usize, &'static str)> = Vec::new();
+        let mut part_diag_meta: Vec<(usize, usize, usize, f32, &'static str, usize, usize, usize, usize, bool, usize, Option<usize>)> = Vec::new();
+
+        // Symmetric union bounds covering BOTH `bind` and `vertex` coordinate spaces + 0.75m
+        // animation sway margin (at least [-1.6, -1.6, -1.6]..[1.6, 1.6, 1.6]) so small host
+        // components (e.g. shoes/hands) are NEVER frustum-culled when feet leave the screen!
+        let sym_lo = [
+            vs_lo[0].min(vs_lo[2]).min(-1.6) - 0.75,
+            vs_lo[1].min(-1.6) - 0.75,
+            vs_lo[0].min(vs_lo[2]).min(-1.6) - 0.75,
+        ];
+        let sym_hi = [
+            vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
+            vs_hi[1].max(1.6) + 0.75,
+            vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
+        ];
+
+        for b in &built_parts {
+            let cand = &cands[b.ci];
+            let (vb_len, md_len, md_cpu) = cand.room;
+            if !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
+                for p in parts.drain(..) {
+                    p.restore();
+                }
+                return Err(format!("comp[{}] has no CPU copy of its buffers", cand.idx));
+            }
+            let md_bytes = unsafe {
+                core::slice::from_raw_parts(b.md_words.as_ptr() as *const u8, b.md_words.len() * 4)
+            };
+            let mut vcl_offsets = [0u32; 52];
+            for ch in 0..52 {
+                vcl_offsets[ch] = unsafe { rd::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4) };
+            }
+            let orig_geom_count = if plausible(cand.model) {
+                unsafe { rd::<u16>(cand.model + nm::MODEL_GEOM_COUNT) }
+            } else {
+                0
+            };
+            let mut installed_vb_head = [0u8; 64];
+            let head_n = b.vb.bytes.len().min(64);
+            installed_vb_head[..head_n].copy_from_slice(&b.vb.bytes[..head_n]);
+
+            let patch = HostPatch {
+                vb_cpu: cand.gd.vb_gpu_addr,
+                vb_backup: unsafe {
+                    core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
+                }
+                .to_vec(),
+                md_cpu,
+                md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
+                vcl: cand.vcl,
+                vcl_offsets,
+                vcl_count: unsafe { rd::<u32>(cand.vcl + nm::VCL_VERT_COUNT) },
+                meshlet_data: cand.gd.meshlet_data,
+                md_header: cand.gd.meshlet_header,
+                model: cand.model,
+                orig_geom_count,
+                installed_header: b.md_hdr,
+                installed_vb_head,
+                extra_md_kills: Vec::new(),
+            };
+
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    b.vb.bytes.as_ptr(),
+                    cand.gd.vb_gpu_addr as *mut u8,
+                    b.vb.bytes.len(),
+                );
+                core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
+                for ch in 0..52 {
+                    if b.vb.channel_offsets[ch] != 0 {
+                        wr::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
+                    }
+                }
+                wr::<u32>(
+                    cand.vcl + nm::VCL_VERT_COUNT,
+                    (b.vb.vert_count << 10) | (patch.vcl_count & 0x3FF),
+                );
+                wr::<u64>(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
+                if plausible(cand.model) && orig_geom_count > 1 {
+                    wr::<u16>(cand.model + nm::MODEL_GEOM_COUNT, 1);
+                }
+            }
+            // A garment drawable can carry more than one model in LOD 0; `rmcDrawable` draws them
+            // all, so anything past `models[0]` (where the avatar part now lives) would keep
+            // drawing the original clothing through the avatar.
+            let mut patch = patch;
+            patch.extra_md_kills = kill_extra_lod0_models(cand.drw, cand.gd.meshlet_data);
+            if !patch.extra_md_kills.is_empty() {
+                viper::log!(
+                    "model-replacement: host comp[{}] hid {} leftover garment geometr(y/ies) in its other LOD-0 models",
+                    cand.idx,
+                    patch.extra_md_kills.len(),
+                );
+            }
+
+            // Expand host `rmcDrawable` cull sphere/AABB (`+0x20..+0x50`) & `grmModel::m_AABBs`
+            // (`*(model + 0x18)`) with strict sanity checks so RAGE9 never frustum-culls a
+            // repositioned waist/hand bone group placed inside a small shoe/accessory host!
+            let mut drw_bounds_expanded = false;
+            if pal_mem_writable(cand.drw + DRAWABLE_CULL_SPHERE, 48)
+                && !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw)
+            {
+                let orig_sph = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE) };
+                let orig_min = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN) };
+                let orig_max = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX) };
+                if let Some((new_sph, new_min, new_max)) =
+                    compute_expanded_drawable_bounds(orig_sph, orig_min, orig_max, sym_lo, sym_hi)
+                {
+                    let mut backup = [0.0f32; 12];
+                    backup[0..4].copy_from_slice(&orig_sph);
+                    backup[4..8].copy_from_slice(&orig_min);
+                    backup[8..12].copy_from_slice(&orig_max);
+                    saved_drw_bounds.push((cand.drw, backup));
+                    unsafe {
+                        wr::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE, new_sph);
+                        wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN, new_min);
+                        wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX, new_max);
+                    }
+                    drw_bounds_expanded = true;
+                }
+            }
+            let mut model_aabbs_expanded = 0usize;
+            if plausible(cand.model) && viper::native_vehicle::is_readable(cand.model + MODEL_AABBS, 8) {
+                let aabbs_ptr = unsafe { rd::<usize>(cand.model + MODEL_AABBS) };
+                let n_aabbs = if orig_geom_count > 1 {
+                    (orig_geom_count as usize + 1).min(32)
+                } else {
+                    1
+                };
+                if pal_mem_writable(aabbs_ptr, n_aabbs * 32)
+                    && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr)
+                {
+                    let mut orig_list: Vec<[f32; 8]> = Vec::with_capacity(n_aabbs);
+                    let mut new_list: Vec<([f32; 4], [f32; 4])> = Vec::with_capacity(n_aabbs);
+                    let mut all_valid = true;
+                    for ai in 0..n_aabbs {
+                        let omin = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32) };
+                        let omax = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32 + 16) };
+                        if let Some((nmin, nmax)) =
+                            compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
+                        {
+                            let mut raw = [0.0f32; 8];
+                            raw[0..4].copy_from_slice(&omin);
+                            raw[4..8].copy_from_slice(&omax);
+                            orig_list.push(raw);
+                            new_list.push((nmin, nmax));
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid && !new_list.is_empty() {
+                        saved_model_aabbs.push((aabbs_ptr, orig_list));
+                        for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
+                            unsafe {
+                                wr::<[f32; 4]>(aabbs_ptr + ai * 32, nmin);
+                                wr::<[f32; 4]>(aabbs_ptr + ai * 32 + 16, nmax);
+                            }
+                        }
+                        model_aabbs_expanded = new_list.len();
+                    }
+                }
+            }
+
+            // Patch this host model's `m_BoneIds` + ALL its exact non-colliding `pmaps` in `dh`,
+            // AND patch RAGE9's live GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`) so every
+            // vertex palette slot resolves to its exact live skeleton matrix on Frame 1!
+            let mut pal_tag = "stock";
+            let mut pmaps_written = 0usize;
+            let mut diff_slots = 0usize;
+            if let Some(ref merged) = b.part_merged_pal {
+                diff_slots = cand
+                    .stock_pal
+                    .iter()
+                    .zip(merged.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                if *merged != cand.stock_pal {
+                    // Guard against ANY cross-component `pmap` collision!
+                    let collision = cand.pmaps.iter().any(|pm| {
+                        claimed_pmaps.get(pm).is_some_and(|prev| prev != merged)
+                    });
+                    if collision {
+                        viper::log!(
+                            "model-replacement: WARNING skipped colliding pmap overwrite on comp[{}] (stock_len={})",
+                            cand.idx,
+                            cand.stock_pal.len(),
+                        );
+                        pal_tag = "pmap_conflict";
+                    } else {
+                        let pal_ptr = unsafe { rd::<usize>(cand.model + MODEL_BONE_PALETTE) };
+                        let merged_u16: Vec<u16> = merged
+                            .iter()
+                            .map(|&id| skeleton_bone_index(skel, id).unwrap_or(0) as u16)
+                            .collect();
+                        let mut pmap_backups = Vec::new();
+                        unsafe {
+                            for &pm in &cand.pmaps {
+                                if claimed_pmaps.contains_key(&pm) {
+                                    // Already written identically by a sibling sharing this exact stock_pal.
+                                    pmaps_written += 1;
+                                    continue;
+                                }
+                                if pal_mem_writable_unaligned(pm, merged_u16.len() * 2) {
+                                    let orig: Vec<u16> =
+                                        (0..merged_u16.len()).map(|k| rd::<u16>(pm + k * 2)).collect();
+                                    for (k, &bi) in merged_u16.iter().enumerate() {
+                                        if orig[k] != bi {
+                                            wr::<u16>(pm + k * 2, bi);
+                                        }
+                                    }
+                                    pmap_backups.push((pm, orig));
+                                    claimed_pmaps.insert(pm, merged.clone());
+                                    pmaps_written += 1;
+                                }
+                            }
+                            if pmaps_written > 0 && pal_mem_writable(pal_ptr, merged.len() * 4) {
+                                let orig_ids: Vec<u32> =
+                                    (0..merged.len()).map(|k| rd::<u32>(pal_ptr + k * 4)).collect();
+                                for (k, &id) in merged.iter().enumerate() {
+                                    if orig_ids[k] != id {
+                                        wr::<u32>(pal_ptr + k * 4, id);
+                                    }
+                                }
+                                saved_palettes.push(SavedModelPalette {
+                                    pal_ptr,
+                                    orig_ids,
+                                    pmaps: pmap_backups,
+                                });
+                                pal_tag = "own_pal";
+                            } else if pmaps_written == 0 {
+                                pal_tag = "pmap_skip";
+                            }
+                        }
+                    }
+                } else {
+                    pal_tag = "exact_stock";
+                }
+            }
+
+            let spec_idx = if !b.slot_bones.is_empty() && !matches!(pal_tag, "pmap_conflict" | "pmap_skip") {
+                let idx = gpu_skin_specs.len();
+                gpu_skin_specs.push(GpuSkinSpec {
+                    comp_idx: cand.idx,
+                    pal_len: cand.stock_pal.len(),
+                    slot_bones: b.slot_bones.clone(),
+                });
+                Some(idx)
+            } else {
+                None
+            };
+            part_diag_meta.push((
+                cand.idx,
+                b.order_len,
+                b.tris,
+                b.worst_cost,
+                pal_tag,
+                cand.stock_pal.len(),
+                diff_slots,
+                pmaps_written,
+                cand.pmaps.len(),
+                drw_bounds_expanded,
+                model_aabbs_expanded,
+                spec_idx,
+            ));
+
+            if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
+                sga_bufs.push((cand.gd.vb, "vb"));
+            }
+            if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
+                sga_bufs.push((cand.gd.meshlet_buf, "md"));
+            }
+            parts.push(patch);
+            hosts_used.push(cand.idx);
+            host_drws.push((cand.idx, cand.drw));
+            for &sg in &cand.sgs {
+                if !sgs_all.contains(&sg) {
+                    sgs_all.push(sg);
+                }
+            }
+        }
+
+        // Grow `*(rd + 0xB0)` (`RD_SKIN_ACTIVE_BONES`) ONCE across ALL used hosts via RAGE9's
+        // `GameAlloc` (`0x144F97130`) so every live `SKEL_*` bone (`SKEL_Pelvis`, `SKEL_L/R_UpperArm`,
+        // `SKEL_L/R_Forearm`, `SKEL_L/R_Thigh`, `SKEL_L/R_Calf`, `SKEL_L/R_Foot`, `SKEL_Spine0..2`,
+        // `SKEL_L/R_Clavicle`) gets its own real live GPU skinning matrix slot in `0x14534D620`
+        // instead of snapping to `0` (`SKEL_ROOT`)!
+        if !gpu_skin_specs.is_empty() {
+            for rdp in render_data_ptrs(dh) {
+                if let Some((orig_n, new_n, orig_b0, new_b0)) = unsafe {
+                    grow_rd_active_bones_for_specs(
+                        rdp,
+                        &gpu_skin_specs,
+                        &live_bones,
+                        &parents,
+                        &glb_fallback_parents,
+                        Some(&mut gpu_skin_u32_backup),
+                        &mut saved_active_bone_bufs,
+                    )
+                } {
+                    viper::log!(
+                        "model-replacement: rd_active_bones grown rd={rdp:#x} {orig_n}->{new_n} (+{} live bones) orig={orig_b0:#x} -> new={new_b0:#x}",
+                        new_n - orig_n,
+                    );
+                }
+            }
+        }
+
+        // Now patch EVERY host's remap slices in `*(rd + 0xA8)` against the unified grown
+        // `*(rd + 0xB0)` active-bone table and build the exact per-host diagnostic summary!
+        let mut split_diag: Vec<String> = Vec::with_capacity(part_diag_meta.len());
+        for (
+            comp_idx,
+            order_len,
+            tris_n,
+            worst_cost,
+            pal_tag,
+            pal_len,
+            diff_slots,
+            pmaps_written,
+            pmaps_total,
+            drw_b,
+            maabbs,
+            spec_idx,
+        ) in part_diag_meta
+        {
+            let mut remap_w = 0usize;
+            let mut snapped_w = 0usize;
+            let mut lod_bump_w = 0usize;
+            let mut lod_hits = 0usize;
+            let mut miss_act = 0usize;
+            let mut act_counts_log = [0u32; 4];
+            let mut snap_sample: Vec<(u16, u16)> = Vec::new();
+            if let Some(si) = spec_idx {
+                let spec = &gpu_skin_specs[si];
+                for rdp in render_data_ptrs(dh) {
+                    let st = unsafe {
+                        patch_rd_gpu_skin_remap(
+                            rdp,
+                            spec,
+                            &parents,
+                            &glb_fallback_parents,
+                            pelvis_bi,
+                            Some(&mut gpu_skin_u16_backup),
+                            Some(&mut gpu_skin_u32_backup),
+                        )
+                    };
+                    remap_w += st.remap_writes;
+                    snapped_w += st.snapped_bones;
+                    lod_bump_w += st.lod_count_bumps;
+                    lod_hits += st.lod_hits;
+                    miss_act += st.missing_active;
+                    if st.n_act > 0 {
+                        act_counts_log = st.active_counts;
+                    }
+                    if snap_sample.is_empty() && !st.snap_or_miss_sample.is_empty() {
+                        snap_sample = st.snap_or_miss_sample;
+                    }
+                    if st.remap_writes > 0
+                        && plausible(st.a8_buf)
+                        && !sga_bufs.iter().any(|&(x, _)| x == st.a8_buf)
+                    {
+                        sga_bufs.push((st.a8_buf, "skin_remap"));
+                    }
+                }
+            }
+            let sample_str = if snap_sample.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = snap_sample
+                    .iter()
+                    .map(|&(bi, to)| {
+                        if to == u16::MAX {
+                            format!("{bi}->MISS")
+                        } else {
+                            format!("{bi}->{to}")
+                        }
+                    })
+                    .collect();
+                format!(" s=[{}]", items.join(","))
+            };
+            split_diag.push(format!(
+                "comp[{comp_idx}] {order_len}v/{tris_n}t cost<={worst_cost:.1} ({pal_tag}, pal={pal_len}, diff={diff_slots}, pmaps={pmaps_written}/{pmaps_total}, gpu_remap={remap_w}/{lod_hits}(snap={snapped_w},bump={lod_bump_w},miss={miss_act},ac={act_counts_log:?}{sample_str}), drw_b={drw_b}, maabbs={maabbs})",
+            ));
+        }
+
+        viper::log!(
+            "model-replacement: avatar_swap split over {} outfit parts: {}",
+            built_parts.len(),
+            split_diag.join(", "),
+        );
+
+        // 8. Hide non-host components, select clean full-RGB DiffuseTex shader group (borrowing
+        //    from the cleanest host for any non-DiffuseTex / cloth-knit / skin host component!),
+        //    repoint MID/LOW LODs to HD, and hide strand hair grooms (`smhGroom`) cleanly!
+        let Some(comp_guard) = hide_ped_components_keep(ped, &hosts_used) else {
+            for p in &parts {
+                p.restore();
+            }
+            return Err(String::from("failed to hide superseded ped components"));
+        };
+
+        // Pick the cleanest opaque `st20 == 4`, tangent-bearing `DiffuseTex` shader group among
+        // used hosts (e.g. Jason's uncovered Head `comp[12]`, `pal=195`, `mask=0x2f7330411`) and
+        // lend it + its `sub_144E2F530` material state + its `RD_META_ARRAY` metadata onto ALL
+        // other layout-compatible hosts! Strictly avoids `st20 == 16` tangent-less garment slots
+        // (`comp[1]`, `mask=0x2f7330011`) whose clip mask punches `■ □ ■ □ ■` cutouts across the
+        // entire avatar, AND replaces shirt/pants-covered torso/leg `sub_144E2F530` states so no
+        // waist/wrist body-cull slivers remain.
+        // Scan ALL `0..comp_count` live components (including uncovered Head components even if
+        // their palette > 256 or they were not selected as geometry hosts!) so an uncovered Head
+        // `st20 == 4, skin == true` lender is found on BOTH Jason and Lucia (`head=true`).
+        let mut lender_cands: Vec<LenderCandidate> = Vec::with_capacity(comp_count);
+        for ci_all in 0..comp_count {
+            let entry0 = entries_ptr + ci_all * nm::COMP_ENTRY_STRIDE;
+            let vis_all = (unsafe { rd::<u8>(entry0 + nm::COMP_FLAGS) } & 1) != 0;
+            let drw_all = unsafe { rd::<usize>(entry0 + comp_slot) };
+            if !plausible(drw_all) {
+                continue;
+            }
+            let lod0_all = unsafe { rd::<usize>(drw_all + nm::DRAWABLE_LODS) };
+            let models_all = if plausible(lod0_all) {
+                unsafe { rd::<usize>(lod0_all + nm::LOD_MODELS) }
+            } else {
+                0
+            };
+            let model_all = if plausible(models_all) {
+                unsafe { rd::<usize>(models_all) }
+            } else {
+                0
+            };
+            let geoms_all = if plausible(model_all) {
+                unsafe { rd::<usize>(model_all + nm::MODEL_GEOMS) }
+            } else {
+                0
+            };
+            if !plausible(geoms_all) {
+                continue;
+            }
+            let Some(gd_all) = inspect_geometry(unsafe { rd::<usize>(geoms_all) }) else {
+                continue;
+            };
+            if !plausible(gd_all.vb) {
+                continue;
+            }
+            let vcl_all = unsafe { rd::<usize>(gd_all.vb + nm::VB_CHANNEL_LAYOUT) };
+            if !plausible(vcl_all) {
+                continue;
+            }
+            let vcnt_all = unsafe { rd::<u32>(vcl_all + nm::VCL_VERT_COUNT) } >> 10;
+            let st20_all = unsafe { rd::<u8>(vcl_all + nm::VCL_STRIDES + 20) };
+            if vcnt_all < 1000 || (st20_all != 4 && st20_all != 16) {
+                continue;
+            }
+            let hd_sg = unsafe { rd::<usize>(entry0 + nm::COMP_SG_HD) };
+            let drw_sg = unsafe { rd::<usize>(drw_all + nm::DRAWABLE_SHADER_GROUP) };
+            let sg = if plausible(hd_sg) {
+                hd_sg
+            } else if plausible(drw_sg) {
+                drw_sg
+            } else {
+                continue;
+            };
+            let Some(sh_idx) = sg_diffuse_shader(sg) else {
+                continue;
+            };
+            // CRITICAL: Read the UNMUTATED stock palette from `cands` when available!
+            // `model->palette` was already patched in place above with `BONE_PELVIS` / limb bones
+            // for every used host, so re-reading `model_palette(model_all)` made Jason's uncovered
+            // Head (`comp[2]`, `pal=65`) fail `is_uncovered_head_palette` and fall back to
+            // tank-top-covered `comp[12]` (`head=false`)!
+            let pal_owned;
+            let pal_all: &[u32] = if let Some(c) = cands.iter().find(|c| c.idx == ci_all) {
+                &c.stock_pal
+            } else {
+                pal_owned = model_palette(model_all);
+                &pal_owned
+            };
+            let (_, tex_cnt_all, has_skin_all) = inspect_sg_summary(&[sg]);
+            let compat_count = built_parts
+                .iter()
+                .filter(|ob| layout_compatible(gd_all.attr_mask, cands[ob.ci].gd.attr_mask))
+                .count();
+            if compat_count == 0 {
+                continue;
+            }
+            lender_cands.push(LenderCandidate {
+                comp_idx: ci_all,
+                sg,
+                diff_sh: sh_idx,
+                attr_mask: gd_all.attr_mask,
+                st20: st20_all,
+                pal_len: pal_all.len(),
+                has_skin: has_skin_all,
+                tex_cnt: tex_cnt_all,
+                compat_count,
+                visible: vis_all,
+                is_uncovered_head: is_uncovered_head_palette(pal_all),
+            });
+        }
+        let lender = select_shader_lender(&lender_cands).map(|idx| lender_cands[idx]);
+        if let Some(l) = lender {
+            let has_tan = (l.attr_mask & ((1u64 << 9) | (1u64 << 10))) != 0;
+            viper::log!(
+                "model-replacement:   shader lender comp[{}] sg={:#x} sh={} st20={} tan={} head={} pal={} skin={} tex_cnt={} compat={}/{} mask={:#x}",
+                l.comp_idx,
+                l.sg,
+                l.diff_sh,
+                l.st20,
+                has_tan,
+                l.is_uncovered_head,
+                l.pal_len,
+                l.has_skin,
+                l.tex_cnt,
+                l.compat_count,
+                built_parts.len(),
+                l.attr_mask,
+            );
+        }
+
+        // Upgrade patched `*(rd + 0xA8)` (`RD_SKIN_REMAP_BUF`) to a genuine native RAGE9
+        // `sga::CreateBuffer` (`0x140AD0AD0`) GPU buffer so Vodka & Darner both upload 100% of
+        // patched remap entries natively without relying on `for_existing` piece reuse!
+        let mut saved_skin_remap_bufs: Vec<(usize, usize, usize)> = Vec::new();
+        if !gpu_skin_u16_backup.is_empty() {
+            for rdp in render_data_ptrs(dh) {
+                if let Some((orig_a8, new_a8, byte_len)) = unsafe {
+                    install_native_skin_remap_buffer(
+                        dh,
+                        rdp,
+                        &mut gpu_skin_u16_backup,
+                        &mut saved_skin_remap_bufs,
+                    )
+                } {
+                    sga_bufs.retain(|&(b, tag)| !(tag == "skin_remap" && b == orig_a8));
+                    viper::log!(
+                        "model-replacement: sga_flush[avatar_skin_remap_native] rd={rdp:#x} orig={orig_a8:#x} -> new={new_a8:#x} len={byte_len} (0x140ad0ad0)"
+                    );
+                }
+            }
+        }
+
+        let mut saved_geom_shaders: Vec<(usize, u16)> = Vec::new();
+        let mut saved_bucket_masks: Vec<(usize, [u32; 4])> = Vec::new();
+        let lender_bmask: Option<[u32; 4]> = lender.and_then(|l| {
+            let le = entries_ptr + l.comp_idx * nm::COMP_ENTRY_STRIDE;
+            let ldrw = [nm::COMP_DRW_HD, nm::COMP_DRW_MID, nm::COMP_DRW_LOW]
+                .into_iter()
+                .map(|off| unsafe { rd::<usize>(le + off) })
+                .find(|&p| plausible(p))?;
+            viper::native_vehicle::is_readable(ldrw + nm::DRAWABLE_BUCKET_MASKS, 16)
+                .then(|| unsafe { rd::<[u32; 4]>(ldrw + nm::DRAWABLE_BUCKET_MASKS) })
+        });
+        // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` for render-thread LOD-0 pinning +
+        // borrowed-SG substitution inside `ped_tex::get_comp_hook` (ZERO `CPedRenderData` SG mutation!).
+        let mut pack_sg_overrides: Vec<(usize, usize, usize)> = Vec::new();
+        // `(dh, comp_idx, borrow_lender_mat)` for render-thread `ped_tex::mat_hook` (every swapped
+        // host clears global `0x822F6C34` via `sub_144E2F670(NULL)`!).
+        let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
+        // Per-built-part effective shader group (`Some(lender_sg)` if borrowed, else `None`).
+        let mut borrowed_sg_for_comp: Vec<(usize, usize)> = Vec::new();
+
+        for b in &built_parts {
+            let cand = &cands[b.ci];
+            let entry0 = entries_ptr + cand.idx * nm::COMP_ENTRY_STRIDE;
+            let hd_sg = unsafe { rd::<usize>(entry0 + nm::COMP_SG_HD) };
+            let cloth_ptr = if viper::native_vehicle::is_readable(entry0 + COMP_ENTRY_CLOTH_PTR, 8) {
+                unsafe { rd::<usize>(entry0 + COMP_ENTRY_CLOTH_PTR) }
+            } else {
+                0
+            };
+            let own_bmask = if viper::native_vehicle::is_readable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
+                unsafe { rd::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS) }
+            } else {
+                [0; 4]
+            };
+            let own_sg = if plausible(hd_sg) {
+                hd_sg
+            } else {
+                cand.sgs.first().copied().unwrap_or(0)
+            };
+            let own_diff_sh = sg_diffuse_shader(own_sg);
+            let orig_sh = drawable_first_shader_index(cand.drw);
+            let own_samps = collect_sg_texture_hashes(own_sg);
+
+            let mut borrowed = false;
+            if let Some(l) = lender {
+                if should_borrow_lender(cand.idx, cand.gd.attr_mask, l.comp_idx, l.attr_mask) {
+                    let old_idxs = set_all_geometry_shaders(cand.drw, l.diff_sh);
+                    saved_geom_shaders.extend(old_idxs);
+                    // Sync opaque + shadow `DRAWABLE_BUCKET_MASKS` (`cand.drw + 0x80`) from lender
+                    // so `tex_cnt=3` / non-opaque borrowed hosts (e.g. Jason `comp[15]`/`comp[18]`)
+                    // pass `PedDraw`'s `0x1427A5D34` bucket gate in BOTH GBuffer and Shadow passes!
+                    if let Some(lbm) = lender_bmask {
+                        if own_bmask != lbm
+                            && pal_mem_writable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16)
+                            && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw)
+                        {
+                            saved_bucket_masks.push((cand.drw, own_bmask));
+                            unsafe { wr::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lbm) };
+                        }
+                    }
+                    borrowed_sg_for_comp.push((cand.idx, l.sg));
+                    if plausible(hd_sg) {
+                        pack_sg_overrides.push((cand.drw, hd_sg, l.sg));
+                    }
+                    pack_mat_targets.push((dh, cand.idx, true));
+                    if !sgs_all.contains(&l.sg) {
+                        sgs_all.push(l.sg);
+                    }
+                    borrowed = true;
+                }
+            }
+            if !borrowed {
+                if plausible(hd_sg) {
+                    // Pin LOD 0 via `get_comp_hook` without mutating `CPedRenderData`!
+                    pack_sg_overrides.push((cand.drw, hd_sg, 0));
+                }
+                pack_mat_targets.push((dh, cand.idx, false));
+                if let Some(sh_idx) = own_diff_sh {
+                    if orig_sh != Some(sh_idx) {
+                        let old_idxs = set_all_geometry_shaders(cand.drw, sh_idx);
+                        saved_geom_shaders.extend(old_idxs);
+                    }
+                }
+            }
+            let meta_raw = if viper::native_vehicle::is_readable(rd_ptr + nm::RD_META_ARRAY, 8) {
+                let ma = unsafe { rd::<usize>(rd_ptr + nm::RD_META_ARRAY) };
+                if plausible(ma) && viper::native_vehicle::is_readable(ma + cand.idx * 16, 16) {
+                    unsafe { rd::<[u8; 16]>(ma + cand.idx * 16) }
+                } else {
+                    [0u8; 16]
+                }
+            } else {
+                [0u8; 16]
+            };
+            viper::log!(
+                "model-replacement:   host comp[{}] hd_sg={:#x} diff_sh={:?} orig_sh={:?} st20={} pal={} skin={} vis={} bmask={:#x} cloth={:#x} meta_ab=[{:#04x},{:#04x}] mask={:#x} tex_cnt={} borrowed={} samps={:08x?}",
+                cand.idx,
+                own_sg,
+                own_diff_sh,
+                orig_sh,
+                cand.st20,
+                cand.stock_pal.len(),
+                cand.has_skin,
+                cand.visible,
+                own_bmask[0],
+                cloth_ptr,
+                meta_raw[0x0A],
+                meta_raw[0x0B],
+                cand.gd.attr_mask,
+                own_samps.len(),
+                borrowed,
+                own_samps,
+            );
+        }
+
+        let mut saved_meta: Vec<(usize, [u8; 16])> = Vec::new();
+        let mut saved_hidden_masks: Vec<(usize, [u32; 2])> = Vec::new();
+        let mut saved_comp_flags: Vec<(usize, u8)> = Vec::new();
+        let mut saved_hair_masks: Vec<(usize, [u32; 2])> = Vec::new();
+        for rdp in render_data_ptrs(dh) {
+            // Hide strand hair grooms (`smhGroom`) cleanly without touching `RD_HAS_HAIR_FLAG` (+0x3AC)!
+            if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+                unsafe {
+                    let orig_mask = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
+                    saved_hair_masks.push((rdp, orig_mask));
+                    if orig_mask != [0, 0] {
+                        wr::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK, [0, 0]);
+                    }
+                }
+            }
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            // Sanitize `RD_META_ARRAY[comp]` (`*(rd + 0x10) + comp * 16`) across EVERY active host:
+            // - Copies lender's `m01` (`+0x00..+0x08`) onto borrowing hosts.
+            // - Clears `PedDraw` skip bits (`0x01 | 0x02`) in byte `+0x0A` and ensures LOD0 visibility
+            //   bit (`0x02`) in byte `+0x0B` whenever a non-zero LOD mask is set!
+            if viper::native_vehicle::is_readable(rdp + nm::RD_META_ARRAY, 8) {
+                let meta_arr = unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) };
+                if plausible(meta_arr) && viper::native_vehicle::is_readable(meta_arr, cc * 16) {
+                    let l_m01: Option<[u8; 8]> = lender.and_then(|l| {
+                        (l.comp_idx < cc).then(|| unsafe { rd::<[u8; 8]>(meta_arr + l.comp_idx * 16) })
+                    });
+                    for ci in 0..cc {
+                        let dst = meta_arr + ci * 16;
+                        let cur = unsafe { rd::<[u8; 16]>(dst) };
+                        let next = if hosts_used.contains(&ci) {
+                            let is_borrowed = borrowed_sg_for_comp.iter().any(|&(bc, _)| bc == ci);
+                            sanitize_ped_meta_entry(cur, if is_borrowed { l_m01 } else { None })
+                        } else {
+                            // Set `PedDraw` skip bit `0x01` in byte `+0x0A` on every hidden non-host
+                            // component so cloth-simulated shirts/accessories never render over the swap!
+                            let mut h = cur;
+                            h[0x0A] |= 0x01;
+                            h
+                        };
+                        if next != cur {
+                            if !saved_meta.iter().any(|&(a, _)| a == dst) {
+                                saved_meta.push((dst, cur));
+                            }
+                            unsafe { wr::<[u8; 16]>(dst, next) };
+                        }
+                    }
+                }
+            }
+            // Explicitly unhide every active host component in `RD_HIDDEN_MASK` (+0x38C) so
+            // body parts previously hidden under clothing are guaranteed visible.
+            if viper::native_vehicle::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+                let orig_hm = unsafe { rd::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK) };
+                let mut next_hm = orig_hm;
+                for &h in &hosts_used {
+                    if h < cc {
+                        next_hm[h >> 5] &= !(1u32 << (h & 31));
+                    }
+                }
+                if next_hm != orig_hm {
+                    saved_hidden_masks.push((rdp, orig_hm));
+                    unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, next_hm) };
+                }
+            }
+            // Update `COMP_FLAGS` visibility ONLY on `RD_COMP_ENTRIES_MAIN` (+0x30) and
+            // `RD_COMP_ENTRIES` (+0x48). NEVER duplicate or overwrite `COMP_SG_HD/MID/LOW` or
+            // `COMP_DRW_MID/LOW` inside `CPedRenderData` — doing so causes RAGE9's deferred-delete
+            // worker (`0x053F_AEF9` -> `grmShaderGroup::~grmShaderGroup`) to double-free the same
+            // `grmShaderGroup*` on hairstyle previews or outfit rebuilds! Both LOD-0 pinning and
+            // borrowed-SG substitution are handled cleanly at draw time in `ped_tex::get_comp_hook`.
+            for (table_off, stride) in [
+                (RD_COMP_ENTRIES_MAIN, COMP_MAIN_STRIDE),
+                (nm::RD_COMP_ENTRIES, nm::COMP_ENTRY_STRIDE),
+            ] {
+                if !viper::native_vehicle::is_readable(rdp + table_off, 8) {
+                    continue;
+                }
+                let ep = unsafe { rd::<usize>(rdp + table_off) };
+                if cc == 0 || !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * stride) {
+                    continue;
+                }
+                for i in 0..cc {
+                    let entry_addr = ep + i * stride;
+                    let orig_f = unsafe { rd::<u8>(entry_addr + nm::COMP_FLAGS) };
+                    let want_f = if hosts_used.contains(&i) {
+                        orig_f | 1u8
+                    } else {
+                        orig_f & !1u8
+                    };
+                    if want_f != orig_f {
+                        saved_comp_flags.push((entry_addr + nm::COMP_FLAGS, orig_f));
+                        unsafe { wr::<u8>(entry_addr + nm::COMP_FLAGS, want_f) };
+                    }
+                }
+            }
+        }
+        if !saved_meta.is_empty() {
+            viper::log!(
+                "model-replacement: synced RD_META_ARRAY from lender across {} component slot(s)",
+                saved_meta.len(),
+            );
+        }
+        if !saved_hair_masks.is_empty() {
+            viper::log!(
+                "model-replacement: hid strand hair grooms across {} render-data slot(s) (orig={:08x?})",
+                saved_hair_masks.len(),
+                saved_hair_masks.iter().map(|&(_, m)| m).collect::<Vec<_>>(),
+            );
+        }
+
+        // Install per-draw `ped_tex` hooks so `CPedDrawHandler`'s `0x0029_3C10` texture setter,
+        // `sub_144E2F530` material/mask binder (`0x822F6C34`), and `sub_1402A8970` LOD-0/SG lookup
+        // protect our custom avatar with ZERO `CPedRenderData` SG ownership mutation!
+        let used_ped_tex_hooks = match crate::ped_tex::install() {
+            Ok(()) => {
+                crate::ped_tex::set_pack_sg_map(&pack_sg_overrides);
+                let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
+                crate::ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
+                crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
+                crate::ped_tex::set_alt_suppress(&render_data_ptrs(dh), host_mask_of(&hosts_used));
+                viper::log!(
+                    "model-replacement: hosts {:?} always draw the custom model (game's alternate drawables suppressed: {})",
+                    hosts_used,
+                    if crate::ped_tex::alt_hook_active() { "hook active" } else { "HOOK NOT INSTALLED" },
+                );
+                true
+            }
+            Err(e) => {
+                viper::log!("model-replacement: ped_tex hook note (continuing): {e}");
+                false
+            }
+        };
+
+        // 9. Flush EVERY patched VB + meshlet buffer through our 4-layer GPU sync!
+        let flush_summary = sga_flush::flush_buffers(&sga_bufs, "avatar_install");
+
+        // 10. Discover & capture ALL texture sampler slots (known 12 + any unknown cloth/weave
+        //     samplers on host shader groups) BEFORE queuing custom textures!
+        let mut all_hashes: Vec<u32> = PED_SAMPLER_HASHES.to_vec();
+        let mut extra_hashes: Vec<u32> = Vec::new();
+        for &sg in &sgs_all {
+            for h in collect_sg_texture_hashes(sg) {
+                if !all_hashes.contains(&h) {
+                    all_hashes.push(h);
+                    extra_hashes.push(h);
+                }
+            }
+        }
+        let mut shader_guard = ShaderSlotGuard::default();
+        shader_guard.capture_groups(&sgs_all, &all_hashes);
+
+        // 11. Queue diffuse atlas, clean flat normal (avoids tangent-mismatch streaks since
+        //     `build_native_vb` at `a7e1e1e9` writes orthonormal non-UV tangents), neutral spec,
+        //     and 3 overlay-neutralizing maps!
+        let _ = baked_normal;
+        let solid = |name: &str, px: [u8; 4]| -> Option<RuntimeTexture> {
+            let mut v = Vec::with_capacity(64);
+            for _ in 0..16 {
+                v.extend_from_slice(&px);
+            }
+            g.create_texture(name, 4, 4, &v).ok()
+        };
+        let pending_diffuse = if let Some((w, h, ref mut px)) = baked_diffuse {
+            let raised = force_opaque_rgba8_alpha(px);
+            if raised > 0 {
+                viper::log!("model-replacement: forced opaque diffuse alpha on {raised} pixel(s) ({w}x{h})");
+            }
+            g.create_texture(tex_name, w, h, px).ok()
+        } else if let Some((ref pal, _)) = palette {
+            let mut px = Vec::with_capacity(256 * 2 * 4);
+            for _row in 0..2 {
+                for k in 0..256 {
+                    let c = pal.get(k).copied().unwrap_or([255, 255, 255, 255]);
+                    px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            }
+            g.create_texture(tex_name, 256, 2, &px).ok()
+        } else {
+            solid(tex_name, [255, 255, 255, 255])
+        };
+        let pending_bump = solid(&format!("{tex_name}_n"), [128, 128, 255, 255]);
+        let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
+        let pending_neutral = [
+            solid(&format!("{tex_name}_nd"), [128, 128, 128, 255]), // 0x7C0055B9 DetailTex + unknown extra
+            solid(&format!("{tex_name}_nb"), [128, 128, 255, 255]), // 0x0CD27763 DetailBump
+            solid(&format!("{tex_name}_nz"), [0, 0, 0, 255]),       // SHINE_2 + 6 skin/wrinkle/dirt masks
+        ];
+
+        Ok(Self {
+            hosts: hosts_used,
+            host_sgs: sgs_all,
+            sga_bufs,
+            flush_summary,
+            install_note,
+            dh,
+            rd_ptr,
+            entries_ptr,
+            parts,
+            saved_meta,
+            saved_bucket_masks,
+            saved_hidden_masks,
+            saved_comp_flags,
+            saved_geom_shaders,
+            saved_hair_masks,
+            saved_drw_bounds,
+            saved_model_aabbs,
+            saved_palettes,
+            gpu_skin_u16_backup,
+            gpu_skin_u32_backup,
+            saved_skin_remap_bufs,
+            saved_active_bone_bufs,
+            gpu_skin_specs,
+            live_bones,
+            skel_parents: parents,
+            glb_fallback_parents,
+            pelvis_bi,
+            extra_hashes,
+            comp_guard,
+            host_drws,
+            comp_slot,
+            keep_hidden: HideOriginal::new(false),
+            hide_logged: false,
+            alt_logged: 0,
+            shader_guard,
+            tex_backup: ShaderTextureBackup::default(),
+            pending_diffuse,
+            pending_bump,
+            pending_spec,
+            pending_neutral,
+            tex_bound: false,
+            held_dicts: false,
+            used_ped_tex_hooks,
+        })
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+    }
+
+    /// `true` while some render data of the ped behind `dh` still points every host component at
+    /// the drawable the avatar was written into. `false` after an outfit change (the new pieces
+    /// are original clothing, and the avatar is gone from them): build the swap again.
+    pub fn hosts_still_worn(&self, dh: usize) -> bool {
+        if self.host_drws.is_empty() || !plausible(dh) {
+            return true;
+        }
+        let rds = render_data_ptrs(dh);
+        if rds.is_empty() {
+            return true;
+        }
+        rds.iter().any(|&rdp| {
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+            plausible(ep)
+                && viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE)
+                && self.host_drws.iter().all(|&(ci, drw)| {
+                    // A null slot is a LOD state (`CPedRenderData_BuildCompDrawEntries` clears the
+                    // HD slot while only the low drawable is in), not a new outfit.
+                    ci < cc && {
+                        let cur = unsafe { rd::<usize>(ep + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) };
+                        cur == 0 || cur == drw
+                    }
+                })
+        })
+    }
+
+    fn bind_all_on_sg(
+        &mut self,
+        sg: usize,
+        diff_ptr: usize,
+        bump_ptr: Option<usize>,
+        spec_ptr: Option<usize>,
+        n_detail: Option<usize>,
+        n_bump: Option<usize>,
+        n_zero: Option<usize>,
+    ) -> usize {
+        let bindings = TextureBindings {
+            diffuse: Some(diff_ptr),
+            bump: bump_ptr,
+            spec: spec_ptr,
+        };
+        let mut total = 0usize;
+        total += bind_shader_group_textures(sg, bindings, &mut self.tex_backup);
+        total += bind_alt_diffuse_or_shine2(sg, diff_ptr, n_zero, &mut self.tex_backup);
+        if let Some(p) = n_detail {
+            total += bind_shader_group_texture_hashes(sg, &[HASH_DETAIL_TEX], p, &mut self.tex_backup);
+        }
+        if let Some(p) = n_bump {
+            total += bind_shader_group_texture_hashes(sg, &[HASH_DETAIL_BUMP], p, &mut self.tex_backup);
+        }
+        if let Some(p) = n_zero {
+            total += bind_shader_group_texture_hashes(sg, &HASH_ZERO_OVERLAYS, p, &mut self.tex_backup);
+        }
+        if let Some(p) = n_detail {
+            if !self.extra_hashes.is_empty() {
+                total += bind_shader_group_texture_hashes(
+                    sg,
+                    &self.extra_hashes,
+                    p,
+                    &mut self.tex_backup,
+                );
+            }
+        }
+        if self.used_ped_tex_hooks {
+            let alt_ptr = if sg_diffuse_shader(sg).is_some() {
+                n_zero.unwrap_or(0)
+            } else {
+                diff_ptr
+            };
+            crate::ped_tex::set_pack_sg_full(
+                sg,
+                diff_ptr,
+                bump_ptr.unwrap_or(0),
+                spec_ptr.unwrap_or(0),
+                alt_ptr,
+                n_detail.unwrap_or(0),
+                n_bump.unwrap_or(0),
+                n_zero.unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    /// Polls custom texture readiness, holds dicts, binds all samplers + per-draw `ped_tex`
+    /// protection (neutralizing Jason's fabric weave, micro-bump, SHINE_2, and skin/dirt overlays),
+    /// keeps strand hair (`smhGroom`) hidden, and maintains bindings against RAGE9's HD streamer!
+    pub fn tick_textures(&mut self, g: &Game<'_>, ped: &Ped<'_>) {
+        unsafe {
+            sga_flush::tick_deferred_active_bone_frees();
+        }
+        // Keep strand hair (`smhGroom`) hidden if RAGE9 flips any active mask bit back on,
+        // and compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`)
+        // so any drawable/remap rebuild immediately re-syncs without frame-by-frame writes!
+        let dh_now = ped_draw_handler(ped);
+        if plausible(dh_now) {
+            // Every frame: the original clothes, body parts and accessories stay hidden even when
+            // the game re-shows a component (outfit/streaming rebuilds, a fresh render data).
+            let rewrites = self.keep_hidden.enforce(dh_now, &self.hosts);
+            let rds = render_data_ptrs(dh_now);
+            if !self.hide_logged {
+                self.hide_logged = true;
+                let cc = rds
+                    .first()
+                    .map(|&r| (unsafe { rd::<u32>(r + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS))
+                    .unwrap_or(0);
+                let hidden: Vec<usize> = (0..cc).filter(|i| !self.hosts.contains(i)).collect();
+                viper::log!(
+                    "model-replacement: hide original: keeping {} original piece(s) hidden every frame {:?} (custom model on {:?}, {} field(s) re-hidden now)",
+                    hidden.len(),
+                    hidden,
+                    self.hosts,
+                    rewrites,
+                );
+            } else if rewrites > 0 {
+                viper::log!("model-replacement: hide original: re-hid {rewrites} field(s) the game showed again");
+            }
+            if self.used_ped_tex_hooks {
+                crate::ped_tex::set_alt_suppress(&rds, host_mask_of(&self.hosts));
+                let hit = crate::ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
+                if hit & !self.alt_logged != 0 {
+                    self.alt_logged |= hit;
+                    let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
+                    viper::log!(
+                        "model-replacement: hide original: host comp{:?} drew the original garment's alternate drawable; suppressed so the custom model draws there ({} time(s) so far)",
+                        comps,
+                        crate::ped_tex::ALT_HITS.load(core::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+            }
+            let same_rd_now = dh_now == self.dh
+                && rds.contains(&self.rd_ptr)
+                && viper::native_vehicle::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
+                && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+            let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
+            for &rdp in &rds {
+                if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+                    unsafe {
+                        let cur = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
+                        if cur != [0, 0] {
+                            if !self.saved_hair_masks.iter().any(|&(r, _)| r == rdp) {
+                                self.saved_hair_masks.push((rdp, cur));
+                            }
+                            wr::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK, [0, 0]);
+                        }
+                    }
+                }
+                if same_rd_now && !self.gpu_skin_specs.is_empty() {
+                    let _ = unsafe {
+                        grow_rd_active_bones_for_specs(
+                            rdp,
+                            &self.gpu_skin_specs,
+                            &self.live_bones,
+                            &self.skel_parents,
+                            &self.glb_fallback_parents,
+                            Some(&mut self.gpu_skin_u32_backup),
+                            &mut self.saved_active_bone_bufs,
+                        )
+                    };
+                    for spec in &self.gpu_skin_specs {
+                        let st = unsafe {
+                            patch_rd_gpu_skin_remap(
+                                rdp,
+                                spec,
+                                &self.skel_parents,
+                                &self.glb_fallback_parents,
+                                self.pelvis_bi,
+                                Some(&mut self.gpu_skin_u16_backup),
+                                Some(&mut self.gpu_skin_u32_backup),
+                            )
+                        };
+                        if st.remap_writes > 0
+                            && plausible(st.a8_buf)
+                            && !remap_flush.iter().any(|&(x, _)| x == st.a8_buf)
+                        {
+                            remap_flush.push((st.a8_buf, "skin_remap"));
+                        }
+                    }
+                }
+            }
+            if !remap_flush.is_empty() {
+                let _ = sga_flush::flush_buffers(&remap_flush, "avatar_remap_resync");
+            }
+        }
+
+        let Some(rt) = self.pending_diffuse else {
+            self.tex_bound = true;
+            return;
+        };
+        if !self.tex_bound {
+            let ready = rt.is_ready(g)
+                && self.pending_bump.is_none_or(|t| t.is_ready(g))
+                && self.pending_spec.is_none_or(|t| t.is_ready(g))
+                && self.pending_neutral.iter().flatten().all(|t| t.is_ready(g));
+            if !ready {
+                return;
+            }
+            let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
+                return;
+            };
+            if !self.held_dicts {
+                if let Some(d) = rt.dict(g) {
+                    d.hold(g, true);
+                }
+                for t in self
+                    .pending_bump
+                    .into_iter()
+                    .chain(self.pending_spec)
+                    .chain(self.pending_neutral.into_iter().flatten())
+                {
+                    if let Some(d) = t.dict(g) {
+                        d.hold(g, true);
+                    }
+                }
+                self.held_dicts = true;
+            }
+            let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
+            let bump_ptr = aux(self.pending_bump);
+            let spec_ptr = aux(self.pending_spec);
+            let n_detail = aux(self.pending_neutral[0]);
+            let n_bump = aux(self.pending_neutral[1]);
+            let n_zero = aux(self.pending_neutral[2]);
+
+            let sgs = self.host_sgs.clone();
+            let mut total = 0usize;
+            for sg in sgs {
+                total += self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
+            }
+            self.shader_guard.snapshot_bound();
+            self.tex_bound = true;
+            viper::log!(
+                "model-replacement: avatar_swap bound diffuse={diff_ptr:#x} bump={bump_ptr:?} spec={spec_ptr:?} neutral=({},{},{}) extra_samps={} ped_tex_hooks={} across {total} shader slots",
+                n_detail.is_some(),
+                n_bump.is_some(),
+                n_zero.is_some(),
+                self.extra_hashes.len(),
+                self.used_ped_tex_hooks,
+            );
+            return;
+        }
+
+        // Maintain bindings if RAGE9's HD texture streamer overwrote any live host shader slot!
+        if !self.is_live() {
+            return;
+        }
+        let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
+            return;
+        };
+        let dh = ped_draw_handler(ped);
+        if !plausible(dh) {
+            return;
+        }
+        let mut live_sgs: Vec<usize> = self.host_sgs.clone();
+        for rdp in render_data_ptrs(dh) {
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+            if !plausible(ep) {
+                continue;
+            }
+            for &h in &self.hosts {
+                if h >= cc {
+                    continue;
+                }
+                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
+                for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                    let sg = unsafe { rd::<usize>(entry + sg_off) };
+                    if plausible(sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
+                    }
+                }
+            }
+        }
+
+        let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
+        let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
+
+        for sg in live_sgs {
+            if !viper::native_vehicle::is_readable(sg, 0x20) {
+                continue;
+            }
+            let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+            let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+            if sh_cnt == 0 || !plausible(sh_arr) || !viper::native_vehicle::is_readable(sh_arr, sh_cnt * 8) {
+                continue;
+            }
+            let mut drifted = false;
+            for si in 0..sh_cnt {
+                let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
+                if !plausible(sh) || !viper::native_vehicle::is_readable(sh, 0x20) {
+                    continue;
+                }
+                let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
+                if !plausible(data) {
+                    continue;
+                }
+                for &var_hash in &PED_SAMPLER_HASHES {
+                    if let Some(slot) = shader_var_slot(sh, var_hash, VAR_TYPE_TEXTURE) {
+                        let cur_view = instance_get_texture_view(data, slot);
+                        if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
+                            drifted = true;
+                            break;
+                        }
+                    }
+                }
+                if drifted {
+                    break;
+                }
+            }
+            if drifted {
+                let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
+                    (
+                        aux(self.pending_bump),
+                        aux(self.pending_spec),
+                        aux(self.pending_neutral[0]),
+                        aux(self.pending_neutral[1]),
+                        aux(self.pending_neutral[2]),
+                    )
+                });
+                if !self.host_sgs.contains(&sg) {
+                    let mut all_h: Vec<u32> = PED_SAMPLER_HASHES.to_vec();
+                    for h in collect_sg_texture_hashes(sg) {
+                        if !all_h.contains(&h) {
+                            all_h.push(h);
+                        }
+                        if !PED_SAMPLER_HASHES.contains(&h) && !self.extra_hashes.contains(&h) {
+                            self.extra_hashes.push(h);
+                        }
+                    }
+                    self.shader_guard.capture_groups(&[sg], &all_h);
+                    self.host_sgs.push(sg);
+                }
+                let _ = self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
+                self.shader_guard.snapshot_bound();
+            }
+        }
+    }
+
+    /// Cleanly clears render-thread `ped_tex` overrides, restores ALL shader slots (via
+    /// `ShaderSlotGuard` with balanced streaming refs), restores strand hair masks, geometry shader
+    /// indices, bone palettes + cached `pmaps`, VB/MD buffers + LODs + visibility mask, flushes
+    /// GPU VRAM, and releases custom textures!
+    pub fn restore(&mut self, g: &Game<'_>) {
+        // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
+        if self.used_ped_tex_hooks {
+            crate::ped_tex::set_alt_suppress(&[], 0);
+            crate::ped_tex::set_pack_sg_map(&[]);
+            crate::ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
+            for &sg in &self.host_sgs {
+                crate::ped_tex::clear_pack_sg(sg);
+            }
+            self.used_ped_tex_hooks = false;
+        }
+
+        // Undo the per-frame re-hides first (only the bits they changed), so the install-time
+        // saves below put the true originals back last.
+        self.keep_hidden.restore(self.dh);
+
+        // Check whether the original `CPedRenderData` is still live & un-rebuilt before touching
+        // any per-`CPedRenderData` or `grmShaderGroup*` pointers (prevents use-after-free when a
+        // ped's outfit was rebuilt before restore!).
+        let same_rd = plausible(self.dh)
+            && render_data_ptrs(self.dh).contains(&self.rd_ptr)
+            && viper::native_vehicle::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
+            && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+
+        // 1. Restore all captured shader slots BEFORE releasing custom runtime textures (only if
+        //    `CPedRenderData` is still intact; otherwise discard to release streaming refs safely).
+        self.tex_backup.slots.clear();
+        if same_rd {
+            self.shader_guard.restore();
+        } else {
+            self.shader_guard.discard();
+        }
+
+        // 1b. Restore strand hair masks only when `CPedRenderData` is still live.
+        if same_rd {
+            for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
+                if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+                    unsafe {
+                        wr::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+                    }
+                }
+            }
+        } else {
+            self.saved_hair_masks.clear();
+        }
+
+        // 2. Restore patched geometry shader indices, frustum bounds, bone palettes + cached
+        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and visibility mask.
+        let all_live = self.is_live();
+        if all_live {
+            for (drw, orig) in self.saved_drw_bounds.drain(..) {
+                if pal_mem_writable(drw + DRAWABLE_CULL_SPHERE, 48) {
+                    unsafe {
+                        wr::<[f32; 4]>(drw + DRAWABLE_CULL_SPHERE, [orig[0], orig[1], orig[2], orig[3]]);
+                        wr::<[f32; 4]>(drw + DRAWABLE_BOX_MIN, [orig[4], orig[5], orig[6], orig[7]]);
+                        wr::<[f32; 4]>(drw + DRAWABLE_BOX_MAX, [orig[8], orig[9], orig[10], orig[11]]);
+                    }
+                }
+            }
+            for (aabbs_ptr, orig_list) in self.saved_model_aabbs.drain(..) {
+                if pal_mem_writable(aabbs_ptr, orig_list.len() * 32) {
+                    for (ai, raw) in orig_list.iter().enumerate() {
+                        unsafe {
+                            wr::<[f32; 4]>(aabbs_ptr + ai * 32, [raw[0], raw[1], raw[2], raw[3]]);
+                            wr::<[f32; 4]>(aabbs_ptr + ai * 32 + 16, [raw[4], raw[5], raw[6], raw[7]]);
+                        }
+                    }
+                }
+            }
+            for (addr, orig_sh) in self.saved_geom_shaders.drain(..) {
+                if viper::native_vehicle::is_readable(addr, 2) {
+                    unsafe {
+                        wr::<u16>(addr, orig_sh);
+                    }
+                }
+            }
+            for sp in self.saved_palettes.drain(..) {
+                unsafe {
+                    if same_rd {
+                        for (pm, orig) in sp.pmaps {
+                            if viper::native_vehicle::is_readable(pm, orig.len() * 2) {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    wr::<u16>(pm + k * 2, bi);
+                                }
+                            }
+                        }
+                    }
+                    if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
+                        for (k, &id) in sp.orig_ids.iter().enumerate() {
+                            wr::<u32>(sp.pal_ptr + k * 4, id);
+                        }
+                    }
+                }
+            }
+            // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
+            // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
+            if same_rd {
+                unsafe {
+                    restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
+                    restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
+                }
+            } else {
+                self.gpu_skin_u16_backup.clear();
+                self.gpu_skin_u32_backup.clear();
+            }
+            unsafe {
+                restore_native_skin_remap_buffers(self.dh, same_rd, &mut self.saved_skin_remap_bufs);
+                restore_active_bone_buffers(same_rd, &mut self.saved_active_bone_bufs);
+            }
+            for (drw, orig_bm) in self.saved_bucket_masks.drain(..) {
+                if pal_mem_writable(drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
+                    unsafe { wr::<[u32; 4]>(drw + nm::DRAWABLE_BUCKET_MASKS, orig_bm) };
+                }
+            }
+            for p in &self.parts {
+                p.restore();
+            }
+            if same_rd {
+                for (dst, orig) in self.saved_meta.drain(..) {
+                    if viper::native_vehicle::is_readable(dst, 16) {
+                        unsafe {
+                            wr::<[u8; 16]>(dst, orig);
+                        }
+                    }
+                }
+                for (addr, orig_f) in self.saved_comp_flags.drain(..) {
+                    if valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, 1) {
+                        unsafe { wr::<u8>(addr, orig_f) };
+                    }
+                }
+                for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
+                    if viper::native_vehicle::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+                        unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
+                    }
+                }
+                restore_ped_components(&self.comp_guard);
+            }
+            let mut bufs = core::mem::take(&mut self.sga_bufs);
+            if !same_rd {
+                // Never flush a freed `CPedRenderData`'s `RD_SKIN_REMAP_BUF` after an outfit rebuild!
+                bufs.retain(|&(_, tag)| tag != "skin_remap");
+            }
+            if !bufs.is_empty() {
+                let _ = sga_flush::flush_buffers(&bufs, "avatar_restore");
+            }
+        }
+        self.parts.clear();
+        self.saved_geom_shaders.clear();
+        self.saved_drw_bounds.clear();
+        self.saved_model_aabbs.clear();
+        self.saved_palettes.clear();
+        self.gpu_skin_u16_backup.clear();
+        self.gpu_skin_u32_backup.clear();
+        self.saved_skin_remap_bufs.clear();
+        self.saved_active_bone_bufs.clear();
+        self.gpu_skin_specs.clear();
+        self.live_bones.clear();
+        self.skel_parents.clear();
+        self.glb_fallback_parents.clear();
+        self.saved_meta.clear();
+        self.saved_bucket_masks.clear();
+        self.saved_hidden_masks.clear();
+        self.saved_comp_flags.clear();
+        self.sga_bufs.clear();
+
+        // 3. Unhold & release custom runtime textures.
+        for slot in [
+            &mut self.pending_diffuse,
+            &mut self.pending_bump,
+            &mut self.pending_spec,
+        ]
+        .into_iter()
+        .chain(self.pending_neutral.iter_mut())
+        {
+            if let Some(rt) = slot.take() {
+                if self.held_dicts {
+                    if let Some(d) = rt.dict(g) {
+                        d.hold(g, false);
+                    }
+                }
+                rt.release(g);
+            }
+        }
+        self.held_dicts = false;
+        self.tex_bound = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COMP_MAIN_STRIDE, FacingMode, GlbToBind, LenderCandidate, RD_COMP_ENTRIES_MAIN,
+        RD_HAIR_ACTIVE_MASK, apply_bind_yaw_deg, build_glb_fallback_parents, can_apply_own_palette,
+        collapse_facial_joints_to_head, compute_expanded_drawable_bounds,
+        compute_expanded_model_aabb, fix_flat_z_mirror_map, force_opaque_rgba8_alpha,
+        is_uncovered_head_palette, layout_compatible, nm, pmap_slice_matches_exact,
+        resolve_active_bone_slot, sanitize_ped_meta_entry, select_shader_lender,
+        should_borrow_lender, valid_user_addr,
+    };
+    use viper::glb::bones;
+
+    #[test]
+    fn collapse_facial_joints_binds_tongue_jaw_eyes_and_cheekfluff_to_head() {
+        // 0=Pelvis, 1=Head, 2=Jaw, 3=Tongue1, 4=Tongue2, 5=L_Eye, 6=CheekFluff1_L, 7=L_UpperArm
+        let mut joint_ids = [
+            Some(nm::BONE_PELVIS),
+            Some(nm::BONE_HEAD),
+            Some(bones::FACIAL_JAW),
+            Some(bones::FACIAL_TONGUE),
+            Some(bones::FACIAL_TONGUE),
+            Some(bones::FACIAL_L_EYE),
+            Some(0x6A44_77D3), // CheekFluff1_L facial bone
+            Some(nm::BONE_L_UPPER_ARM),
+        ];
+        let mut recognised = [true, true, true, true, false, true, true, true];
+        let parents = [None, Some(0), Some(1), Some(2), Some(3), Some(1), Some(1), Some(0)];
+        let count = collapse_facial_joints_to_head(&mut joint_ids, &mut recognised, &parents);
+        assert_eq!(count, 5);
+        assert_eq!(joint_ids[0], Some(nm::BONE_PELVIS));
+        assert_eq!(joint_ids[1], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[2], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[3], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[4], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[5], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[6], Some(nm::BONE_HEAD));
+        assert_eq!(joint_ids[7], Some(nm::BONE_L_UPPER_ARM));
+        assert!(!recognised[2] && !recognised[3] && !recognised[5] && !recognised[6]);
+        assert!(recognised[1] && recognised[7]);
+    }
+
+    #[test]
+    fn layout_compatible_ignores_tangent_bits_and_enforces_required_channels() {
+        // Position (0), weights (16), indices (20), UV0 (28) + tangent (9) vs tangent (10).
+        let lender = (1u64 << 0) | (1u64 << 9) | (1u64 << 16) | (1u64 << 20) | (1u64 << 28);
+        let target_ok = (1u64 << 0) | (1u64 << 10) | (1u64 << 16) | (1u64 << 20) | (1u64 << 28) | (1u64 << 29);
+        let target_missing_uv0 = (1u64 << 0) | (1u64 << 10) | (1u64 << 16) | (1u64 << 20);
+        assert!(layout_compatible(lender, target_ok));
+        assert!(!layout_compatible(lender, target_missing_uv0));
+    }
+
+    #[test]
+    fn hair_active_mask_matches_gta6_1021_layout() {
+        // Verified against crates/viper-layout/src/game.rs RD_HAIR_ACTIVE_MASK (0x384),
+        // distinct from RD_HAS_HAIR_FLAG (0x3AC) used by CleanupHair, and RD_COMP_ENTRIES_MAIN.
+        assert_eq!(RD_HAIR_ACTIVE_MASK, 0x384);
+        assert_ne!(RD_HAIR_ACTIVE_MASK, 0x3AC);
+        assert_eq!(RD_COMP_ENTRIES_MAIN, 0x30);
+        assert_eq!(COMP_MAIN_STRIDE, 0x50);
+        assert!(nm::COMP_SG_HD + 8 <= COMP_MAIN_STRIDE);
+    }
+
+    #[test]
+    fn exact_pmap_matcher_prevents_8_bone_prefix_collision_between_components() {
+        // Simulates comp[12] and comp[16] sharing the exact same first 8 bones [0..8] while
+        // diverging at index 8..11. A `take(8)` matcher falsely matched BOTH and clobbered comp[12]!
+        let comp12_want = [0u16, 1, 2, 3, 4, 5, 6, 7, 109, 111, 117, 119];
+        let comp16_got = [0u16, 1, 2, 3, 4, 5, 6, 7, 109, 111, 325, 327];
+        assert!(pmap_slice_matches_exact(&comp12_want, &comp12_want));
+        assert!(!pmap_slice_matches_exact(&comp16_got, &comp12_want));
+        assert!(!pmap_slice_matches_exact(&comp16_got[..10], &comp12_want));
+    }
+
+    #[test]
+    fn drawable_and_model_bounds_expansion_covers_full_avatar_and_rejects_corrupt_mem() {
+        // Small shoe host component at Z = -0.95..-0.75 (frustum-culled when feet leave screen!).
+        let shoe_sph = [0.0f32, 0.0, -0.85, 0.25];
+        let shoe_min = [-0.20, -0.20, -0.95, 0.0];
+        let shoe_max = [0.20, 0.20, -0.75, 0.0];
+        let sym_lo = [-2.35f32, -2.35, -2.35];
+        let sym_hi = [2.35f32, 2.35, 2.35];
+
+        let (new_sph, new_min, new_max) =
+            compute_expanded_drawable_bounds(shoe_sph, shoe_min, shoe_max, sym_lo, sym_hi)
+                .expect("valid shoe drawable bounds");
+        assert!(new_sph[3] >= 2.5, "cull sphere radius too small: {}", new_sph[3]);
+        for k in 0..3 {
+            assert!(new_min[k] <= -2.0 && new_max[k] >= 2.0, "axis {k}: {}..{}", new_min[k], new_max[k]);
+        }
+
+        // Model AABB expansion covers waist/hand/head while preserving `w` untouched.
+        let (ma_min, ma_max) =
+            compute_expanded_model_aabb([-0.2, -0.2, -0.95, 1.0], [0.2, 0.2, -0.75, 2.0], sym_lo, sym_hi)
+                .expect("valid model AABB");
+        assert_eq!(ma_min[3], 1.0);
+        assert_eq!(ma_max[3], 2.0);
+        assert!(ma_min[2] <= -2.0 && ma_max[2] >= 2.0);
+
+        // Corrupt / inverted / NaN memory is rejected safely (never written).
+        assert!(compute_expanded_drawable_bounds([0.0, 0.0, 0.0, f32::NAN], shoe_min, shoe_max, sym_lo, sym_hi).is_none());
+        assert!(compute_expanded_drawable_bounds(shoe_sph, shoe_max, shoe_min, sym_lo, sym_hi).is_none());
+        assert!(compute_expanded_model_aabb(shoe_max, shoe_min, sym_lo, sym_hi).is_none());
+    }
+
+    #[test]
+    fn shader_lender_rejects_st20_16_and_clothed_bodyuppers_to_select_uncovered_head_comp8() {
+        // Verify palette classification distinguishes real uncovered Head (pal=39, Head + neck/facial
+        // bones, NO hands/thighs/pelvis) from tiny 1-bone dummy slots and shirt-covered bodyuppers!
+        let head_pal = [
+            nm::BONE_HEAD, nm::BONE_NECK0, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007,
+        ];
+        let bodyuppers_pal = [
+            nm::BONE_SPINE2, nm::BONE_SPINE3, nm::BONE_NECK0, nm::BONE_HEAD,
+            nm::BONE_L_HAND, nm::BONE_R_HAND, 0x2001, 0x2002, 0x2003,
+        ];
+        let bodylowers_pal = [
+            nm::BONE_PELVIS, nm::BONE_L_THIGH, nm::BONE_R_THIGH, 0x3001, 0x3002, 0x3003, 0x3004, 0x3005,
+        ];
+        let face_engine_head_pal = [
+            0x067C_5ECA, 0x89EA_2ED6, nm::BONE_NECK0, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005,
+        ];
+        let tiny_eye_pal = [nm::BONE_HEAD];
+        assert!(is_uncovered_head_palette(&head_pal));
+        assert!(is_uncovered_head_palette(&face_engine_head_pal));
+        assert!(!is_uncovered_head_palette(&bodyuppers_pal));
+        assert!(!is_uncovered_head_palette(&bodylowers_pal));
+        assert!(!is_uncovered_head_palette(&tiny_eye_pal));
+
+        // Exact live Jason 6-host layout from CrAcKy's beta.14 log:
+        // comp[12] (bodyuppers — covered by Jason's tank top! pal=195, st20=4, ch10 tangent, skin=true)
+        // comp[4]  (bodylowers — covered by shorts! pal=108, st20=4, ch10 tangent, skin=true)
+        // comp[2]  (bodyfeet, pal=65, st20=4, ch10 tangent, skin=true)
+        // comp[8]  (UNCOVERED HEAD, pal=39, st20=4, ch10 tangent, skin=true)
+        // comp[1]  (Garment cutout, pal=51, st20=16, NO tangent, skin=false)
+        // (comp[16] has diff_sh=None so it is not a lender candidate)
+        let jason_cands = [
+            LenderCandidate { comp_idx: 12, sg: 0x13482_c400, diff_sh: 0, attr_mask: 0x2f733_0411, st20: 4, pal_len: 195, has_skin: true, tex_cnt: 12, compat_count: 6, visible: true, is_uncovered_head: false },
+            LenderCandidate { comp_idx: 4,  sg: 0x134cc_7f80, diff_sh: 0, attr_mask: 0x2f733_0411, st20: 4, pal_len: 108, has_skin: true, tex_cnt: 12, compat_count: 6, visible: true, is_uncovered_head: false },
+            LenderCandidate { comp_idx: 2,  sg: 0x13640_3f80, diff_sh: 0, attr_mask: 0x2f733_0411, st20: 4, pal_len: 65,  has_skin: true, tex_cnt: 12, compat_count: 6, visible: true, is_uncovered_head: false },
+            LenderCandidate { comp_idx: 8,  sg: 0x134cc_73c0, diff_sh: 0, attr_mask: 0x2f733_0411, st20: 4, pal_len: 39,  has_skin: true, tex_cnt: 12, compat_count: 6, visible: true, is_uncovered_head: true },
+            LenderCandidate { comp_idx: 1,  sg: 0x13640_3e00, diff_sh: 0, attr_mask: 0x2f733_0011, st20: 16, pal_len: 51, has_skin: false, tex_cnt: 9, compat_count: 6, visible: true, is_uncovered_head: false },
+        ];
+        let picked = select_shader_lender(&jason_cands).expect("must pick a lender");
+        let lender = jason_cands[picked];
+        assert_eq!(
+            lender.comp_idx, 8,
+            "must pick uncovered Head comp[8] (zero body-cull mask), never clothed bodyuppers comp[12] or st20=16 comp[1]",
+        );
+
+        // Every other host (including comp[12], comp[4], comp[2], comp[1], and comp[16]) must borrow comp[8].
+        for &(ci, mask) in &[
+            (12usize, 0x2f733_0411u64),
+            (4, 0x2f733_0411),
+            (2, 0x2f733_0411),
+            (1, 0x2f733_0011),
+            (16, 0x2f733_0211),
+        ] {
+            assert!(
+                should_borrow_lender(ci, mask, lender.comp_idx, lender.attr_mask),
+                "comp[{ci}] must borrow clean uncovered Head lender comp[8]",
+            );
+        }
+        assert!(!should_borrow_lender(8, 0x2f733_0411, lender.comp_idx, lender.attr_mask));
+
+        // Hybrid body-pack mode excludes Head (comp[8]): must pick comp[12] (st20=4, tangent,
+        // largest clean body slot), still rejecting st20=16 tangent-less comp[1].
+        let hybrid_cands = [jason_cands[0], jason_cands[1], jason_cands[2], jason_cands[4]];
+        let hybrid_picked = select_shader_lender(&hybrid_cands).expect("hybrid lender");
+        assert_eq!(hybrid_cands[hybrid_picked].comp_idx, 12);
+    }
+
+    #[test]
+    fn force_opaque_rgba8_alpha_raises_only_alpha_and_preserves_rgb() {
+        let mut rgba = [
+            10u8, 20, 30, 0,
+            40, 50, 60, 128,
+            70, 80, 90, 255,
+            100, 110, 120, 1,
+        ];
+        let raised = force_opaque_rgba8_alpha(&mut rgba);
+        assert_eq!(raised, 3);
+        assert_eq!(
+            rgba,
+            [
+                10, 20, 30, 255,
+                40, 50, 60, 255,
+                70, 80, 90, 255,
+                100, 110, 120, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn ped_tex_zero_overlay_hashes_match_shader_restore() {
+        assert_eq!(
+            crate::ped_tex::HASH_ZERO_OVERLAYS,
+            crate::shader_restore::HASH_ZERO_OVERLAYS,
+        );
+    }
+
+    #[test]
+    fn own_palette_safety_gate_blocks_pmaps_zero_and_valid_user_addr_allows_unaligned_u8_u16() {
+        // `pm = y + 2` (2-byte aligned) and `entry + 0x4B` (1-byte aligned COMP_FLAGS) MUST pass!
+        assert!(valid_user_addr(0x1_3400_0002));
+        assert!(valid_user_addr(0x1_3400_004B));
+        assert!(!valid_user_addr(0));
+        assert!(!valid_user_addr(0x100));
+        assert!(!valid_user_addr(0xFFFF_8000_0000_0000));
+
+        let stock = [10u32, 20, 30];
+        let merged = [10u32, 25, 30];
+        // Critical invariant: pmaps == 0 MUST NEVER allow overwriting model->palette!
+        assert!(!can_apply_own_palette(&stock, &merged, 0, false));
+        assert!(!can_apply_own_palette(&stock, &merged, 1, true));
+        assert!(!can_apply_own_palette(&stock, &stock, 1, false));
+        assert!(can_apply_own_palette(&stock, &merged, 1, false));
+    }
+
+    #[test]
+    fn clamped_scan_len_never_reads_past_region_end_or_overflows() {
+        use super::clamped_scan_len;
+        // Normal region smaller than 0x8000 cap -> strictly clamped & 8-byte aligned.
+        assert_eq!(clamped_scan_len(0x1000_0100, 0x1000_0000, 0x1000, 0x8000), 0x0F00);
+        // Unaligned tail < 8 bytes -> rounds down to 0 so `off + 8` never crosses region end.
+        assert_eq!(clamped_scan_len(0x1000_0FFC, 0x1000_0000, 0x1000, 0x8000), 0);
+        // Region larger than cap -> stops at cap.
+        assert_eq!(clamped_scan_len(0x1000_0000, 0x1000_0000, 0x20000, 0x8000), 0x8000);
+        // Pointer outside region or overflowing region size -> 0.
+        assert_eq!(clamped_scan_len(0x0FFF_FFF8, 0x1000_0000, 0x1000, 0x8000), 0);
+        assert_eq!(clamped_scan_len(0x1000_1000, 0x1000_0000, 0x1000, 0x8000), 0);
+        assert_eq!(clamped_scan_len(usize::MAX - 16, usize::MAX - 32, 64, 0x8000), 0);
+    }
+
+    #[test]
+    fn nardoragon_144_joints_six_jason_hosts_in_place_palette_patch_never_panics_or_shifts_stock() {
+        use crate::rest_pose::patch_host_palette_in_place;
+        // Exact CrAcKy Nardoragon 3.1 Base.glb profile: 144 joints collapsing onto 21 canonical
+        // GTA VI body bones, tested across all 6 Jason host palette sizes (195, 108, 65, 39, 51, 61).
+        let core_body: [u32; 21] = [
+            nm::BONE_PELVIS,
+            nm::BONE_SPINE0,
+            nm::BONE_SPINE1,
+            nm::BONE_SPINE2,
+            nm::BONE_SPINE3,
+            nm::BONE_NECK0,
+            nm::BONE_HEAD,
+            nm::BONE_L_CLAVICLE,
+            nm::BONE_L_UPPER_ARM,
+            nm::BONE_L_FOREARM,
+            nm::BONE_L_HAND,
+            nm::BONE_R_CLAVICLE,
+            nm::BONE_R_UPPER_ARM,
+            nm::BONE_R_FOREARM,
+            nm::BONE_R_HAND,
+            nm::BONE_L_THIGH,
+            nm::BONE_L_CALF,
+            nm::BONE_L_FOOT,
+            nm::BONE_R_THIGH,
+            nm::BONE_R_CALF,
+            nm::BONE_R_FOOT,
+        ];
+        let mut asset_bone_ids = alloc::vec::Vec::with_capacity(144);
+        for j in 0..144usize {
+            asset_bone_ids.push(core_body[j % core_body.len()]);
+        }
+        let mut needed = asset_bone_ids.clone();
+        needed.sort_unstable();
+        needed.dedup();
+        assert_eq!(needed.len(), 21);
+
+        for (host_idx, pal_len) in [(12usize, 195usize), (4, 108), (2, 65), (8, 39), (1, 51), (16, 61)] {
+            // Simulate Jason's stock palette (ordered by skeleton index, partially overlapping `needed`).
+            let overlap = (host_idx % 12).min(needed.len());
+            let mut stock: alloc::vec::Vec<u32> = alloc::vec::Vec::with_capacity(pal_len);
+            for k in 0..pal_len {
+                if k < overlap {
+                    stock.push(core_body[k]);
+                } else {
+                    stock.push(0x9000_0000u32 + (host_idx as u32) * 1000 + (k as u32));
+                }
+            }
+            let merged = patch_host_palette_in_place(&stock, &needed)
+                .expect("every Jason host has >= 39 slots for 21 Nardoragon bones");
+            assert_eq!(merged.len(), pal_len);
+            // Every pre-existing stock bone stays at its exact original slot index!
+            for k in 0..overlap {
+                assert_eq!(merged[k], stock[k], "host comp[{host_idx}] shifted stock slot {k}");
+            }
+            // Every one of the 144 joints maps cleanly into `0..pal_len`!
+            for &bid in &asset_bone_ids {
+                let pos = merged.iter().position(|&p| p == bid);
+                assert!(pos.is_some_and(|i| i < pal_len));
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_skin_remap_uses_full_lod0_active_count_snaps_helpers_and_restores_cleanly() {
+        use super::{
+            GpuSkinSpec, RD_SKIN_ACTIVE_BONES, RD_SKIN_ACTIVE_COUNTS, RD_SKIN_REMAP_BUF,
+            RD_SKIN_REMAP_OFFSETS, patch_rd_gpu_skin_remap, restore_gpu_skin_u16_backup,
+            restore_gpu_skin_u32_backup, rd, wr,
+        };
+        // Synthetic `CPedRenderData` + `sgaBuffer` matching real RAGE9 `BuildSkinRemap` (`0x027B_AC00`):
+        // - `active_counts = [8, 4, 2, 1]` (`active_counts[0] = 8` LOD0 bones, `active_counts[1] = 4` LOD1 bones!)
+        // - Bones 60 & 70 sit in `active[4..8]` (LOD0-only slots that the old `min(+0xB8, +0xBC)` bug
+        //   completely missed and destructively evicted live LOD1 slots to replace!)
+        // - Bone 77 is an exotic unskinned VaM helper bone whose skeleton parent is bone 60 (active[5]).
+        let mut rd_mem = [0u8; 0x100];
+        let mut sga_mem = [0u8; 0x60];
+        let mut active_bones: [u16; 8] = [10, 20, 30, 40, 50, 60, 70, 500];
+        let orig_active = active_bones;
+        let orig_counts: [u32; 4] = [8, 4, 2, 1];
+        let mut a0_offs: [[u16; 4]; 3] = [
+            [0, 0xFFFF, 0xFFFF, 0xFFFF], // comp[0]: 0..4 (kept Hybrid Head -> active_idx 7 = bone 500)
+            [4, 8, 12, 0xFFFF],          // comp[1]: LOD0=4..8 (len 4), LOD1=8..12 (len 4), LOD2=12..14 (len 2 < 4)
+            [14, 0xFFFF, 0xFFFF, 0xFFFF], // comp[2]: LOD0=14..18 (len 4)
+        ];
+        let mut gpu_remap: [u16; 18] = [
+            7, 7, 7, 7, // comp[0] Head
+            0, 1, 2, 3, // comp[1] LOD0
+            0, 1, 2, 3, // comp[1] LOD1
+            0, 1,       // comp[1] LOD2 (smaller than pal_len=4, skipped!)
+            0, 1, 2, 3, // comp[2] LOD0
+        ];
+        let orig_remap = gpu_remap;
+
+        // Skeleton parent chain: bone 77 -> parent 75 -> parent 60 (which IS active at index 5!).
+        let mut skel_parents: alloc::vec::Vec<Option<usize>> = alloc::vec![None; 80];
+        skel_parents[75] = Some(60);
+        skel_parents[77] = Some(75);
+
+        let rdp = rd_mem.as_mut_ptr() as usize;
+        let sga_p = sga_mem.as_mut_ptr() as usize;
+        unsafe {
+            wr::<u32>(rdp + nm::RD_COMP_COUNT, 3);
+            wr::<usize>(rdp + RD_SKIN_REMAP_OFFSETS, a0_offs.as_mut_ptr() as usize);
+            wr::<usize>(rdp + RD_SKIN_REMAP_BUF, sga_p);
+            wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, active_bones.as_mut_ptr() as usize);
+            wr::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS, orig_counts);
+            wr::<u32>(sga_p + nm::SGA_BUF_ELEM_COUNT, gpu_remap.len() as u32);
+            wr::<u16>(sga_p + nm::SGA_BUF_STRIDE, 2);
+            wr::<usize>(sga_p + nm::SGA_BUF_CPU_PTR, gpu_remap.as_mut_ptr() as usize);
+        }
+
+        // comp[1] needs LOD0-only bone 70 (`active_idx = 6`) at slot 1 and unskinned helper bone 77
+        // (snaps -> parent 60 -> `active_idx = 5`) at slot 3!
+        let spec1 = GpuSkinSpec {
+            comp_idx: 1,
+            pal_len: 4,
+            slot_bones: alloc::vec![(1, 70), (3, 77)],
+        };
+        let spec2 = GpuSkinSpec {
+            comp_idx: 2,
+            pal_len: 4,
+            slot_bones: alloc::vec![(0, 10), (2, 60)],
+        };
+        let mut u16_backup: alloc::vec::Vec<(usize, u16)> = alloc::vec::Vec::new();
+        let mut u32_backup: alloc::vec::Vec<(usize, u32)> = alloc::vec::Vec::new();
+
+        let empty_fb: [Option<usize>; 0] = [];
+        let st1 = unsafe {
+            patch_rd_gpu_skin_remap(
+                rdp,
+                &spec1,
+                &skel_parents,
+                &empty_fb,
+                Some(10),
+                Some(&mut u16_backup),
+                Some(&mut u32_backup),
+            )
+        };
+        assert_eq!(st1.n_act, 8, "must read FULL active_counts[0]=8, NOT truncated active_counts[1]=4!");
+        assert_eq!(st1.lod_hits, 2, "must patch LOD0 & LOD1 and skip tiny LOD2");
+        assert_eq!(st1.snapped_bones, 1, "only exotic helper bone 77 snaps to active parent 60");
+        assert_eq!(st1.lod_count_bumps, 1, "LOD1 active count must be raised to cover active_idx 6");
+        assert_eq!(st1.remap_writes, 4, "2 slots x 2 LODs updated");
+        assert_eq!(st1.missing_active, 0);
+        // CRITICAL: `active_bones` is NEVER mutated or evicted — 100% untouched!
+        assert_eq!(active_bones, orig_active, "must NEVER evict or mutate RD_SKIN_ACTIVE_BONES");
+        // Verify LOD0 & LOD1 updated cleanly, LOD2 untouched, comp[0] untouched!
+        assert_eq!(gpu_remap[4 + 1], 6); // bone 70 -> active_idx 6 (LOD0-only bone found directly!)
+        assert_eq!(gpu_remap[4 + 3], 5); // bone 77 -> snapped to ancestor 60 -> active_idx 5!
+        assert_eq!(gpu_remap[8 + 1], 6);
+        assert_eq!(gpu_remap[8 + 3], 5);
+        assert_eq!(&gpu_remap[12..14], &[0, 1], "tiny LOD2 slice must stay untouched");
+        assert_eq!(&gpu_remap[0..4], &[7, 7, 7, 7], "Hybrid Head slice must stay untouched");
+        // Verify LOD1 active count raised from 4 -> 7 (clamped <= active_counts[0]=8)!
+        let bumped_counts = unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) };
+        assert_eq!(bumped_counts, [8, 7, 2, 1]);
+
+        let st2 = unsafe {
+            patch_rd_gpu_skin_remap(
+                rdp,
+                &spec2,
+                &skel_parents,
+                &empty_fb,
+                Some(10),
+                Some(&mut u16_backup),
+                Some(&mut u32_backup),
+            )
+        };
+        assert_eq!(st2.snapped_bones, 0);
+        assert_eq!(st2.remap_writes, 1);
+        assert_eq!(gpu_remap[14 + 2], 5);
+
+        // Compare-before-write idempotency: re-running produces ZERO writes!
+        let st1_again = unsafe {
+            patch_rd_gpu_skin_remap(
+                rdp,
+                &spec1,
+                &skel_parents,
+                &empty_fb,
+                Some(10),
+                Some(&mut u16_backup),
+                Some(&mut u32_backup),
+            )
+        };
+        assert_eq!(st1_again.remap_writes, 0);
+        assert_eq!(st1_again.lod_count_bumps, 0);
+
+        // Verify orphan sub-skeleton bone snaps cleanly through GLB fallback parents (miss == 0!)
+        let glb_parents = [None, Some(0u16), Some(1u16)];
+        let targets = [Some(10usize), Some(60usize), Some(79usize)];
+        let fb = build_glb_fallback_parents(&glb_parents, &targets, 80);
+        assert_eq!(fb[79], Some(60));
+        let (slot_fb, snapped_fb, resolved_fb) =
+            resolve_active_bone_slot(79, &active_bones, &skel_parents, &fb, Some((0, 10)))
+                .expect("orphan bone must snap via GLB fallback parents");
+        assert!(snapped_fb);
+        assert_eq!(resolved_fb, 60);
+        assert_eq!(slot_fb, 5);
+
+        // Verify `sanitize_ped_meta_entry` clears PedDraw skip bits and preserves LOD0 visibility!
+        let mut raw_meta = [0u8; 16];
+        raw_meta[0x0A] = 0x07; // bits 0 and 1 would skip component in PedDraw 0x1427A5BA3/BB3!
+        raw_meta[0x0B] = 0x08; // LOD2-only mask `(b11>>1)&7 == 4` (LOD0 bit 1 missing!)
+        let clean = sanitize_ped_meta_entry(raw_meta, Some([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(&clean[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(clean[0x0A], 0x04);
+        assert_eq!(clean[0x0B], 0x0A); // LOD0 bit 1 (`0x02`) now set alongside existing bits!
+
+        // Reverse restore brings BOTH `gpu_remap` AND `active_counts` back bit-for-bit!
+        unsafe {
+            restore_gpu_skin_u16_backup(&mut u16_backup);
+            restore_gpu_skin_u32_backup(&mut u32_backup);
+        }
+        assert_eq!(active_bones, orig_active);
+        assert_eq!(gpu_remap, orig_remap);
+        assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, orig_counts);
+        assert!(u16_backup.is_empty());
+        assert!(u32_backup.is_empty());
+    }
+
+    #[test]
+    fn grow_rd_active_bones_maps_core_skel_bones_without_snapping_to_root() {
+        use super::{
+            GpuSkinSpec, RD_SKIN_ACTIVE_BONES, RD_SKIN_ACTIVE_COUNTS, RD_SKIN_REMAP_BUF,
+            RD_SKIN_REMAP_OFFSETS, grow_rd_active_bones_for_specs, patch_rd_gpu_skin_remap,
+            rd, restore_active_bone_buffers, restore_gpu_skin_u16_backup,
+            restore_gpu_skin_u32_backup, wr,
+        };
+
+        // Reproduces CrAcKy's beta.17 Jason & bobinson's Lucia scenario:
+        // Vanilla outfit `*(rd + 0xB0)` contains `SKEL_ROOT (0)` + helper/hand bones (`119, 327`),
+        // while core `SKEL_*` bones (`1, 2, 3, 4, 109, 111, 116, 117, 118, 324`) are LIVE in
+        // `crSkeleton` (`live_bones[bi] == true`) yet absent from vanilla `*(rd + 0xB0)`!
+        let mut orig_active: [u16; 4] = [0, 119, 218, 327];
+        let mut a0_offs: [[u16; 4]; 2] = [[0, 0xFFFF, 0xFFFF, 0xFFFF], [12, 0xFFFF, 0xFFFF, 0xFFFF]];
+        let mut gpu_remap: [u16; 24] = [0u16; 24];
+        let mut a8_buf = [0u8; 0x60];
+        let mut rd_mem = [0u8; 0x100];
+
+        let rdp = rd_mem.as_mut_ptr() as usize;
+        let a8p = a8_buf.as_mut_ptr() as usize;
+        let orig_b0 = orig_active.as_mut_ptr() as usize;
+        let orig_counts = [4u32, 4, 2, 2];
+
+        unsafe {
+            wr::<u32>(a8p + nm::SGA_BUF_ELEM_COUNT, gpu_remap.len() as u32);
+            wr::<u16>(a8p + nm::SGA_BUF_STRIDE, 2u16);
+            wr::<usize>(a8p + nm::SGA_BUF_CPU_PTR, gpu_remap.as_mut_ptr() as usize);
+
+            wr::<u32>(rdp + nm::RD_COMP_COUNT, 2u32);
+            wr::<usize>(rdp + RD_SKIN_REMAP_OFFSETS, a0_offs.as_mut_ptr() as usize);
+            wr::<usize>(rdp + RD_SKIN_REMAP_BUF, a8p);
+            wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
+            wr::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS, orig_counts);
+        }
+
+        let core_bones: [u16; 10] = [1, 2, 3, 4, 109, 111, 116, 117, 118, 324];
+        let mut live_bones = vec![false; 400];
+        for &b in &orig_active {
+            live_bones[b as usize] = true;
+        }
+        for &b in &core_bones {
+            live_bones[b as usize] = true;
+        }
+        // Inactive bone `350` (e.g. male `MH_C_Penis*` on Lucia) has parent `SKEL_Pelvis (1)`.
+        let mut skel_parents: Vec<Option<usize>> = vec![None; 400];
+        skel_parents[1] = Some(0);
+        skel_parents[350] = Some(1);
+        let empty_fb: Vec<Option<usize>> = vec![None; 400];
+
+        let spec0 = GpuSkinSpec {
+            comp_idx: 0,
+            pal_len: 12,
+            slot_bones: core_bones.iter().enumerate().map(|(i, &b)| (i, b)).collect(),
+        };
+        let spec1 = GpuSkinSpec {
+            comp_idx: 1,
+            pal_len: 12,
+            slot_bones: vec![(0, 117), (1, 118), (2, 350)],
+        };
+
+        let mut u16_backup = Vec::new();
+        let mut u32_backup = Vec::new();
+        let mut saved_b0 = Vec::new();
+
+        // 1. Grow `*(rd + 0xB0)` ONCE across all specs!
+        let (old_n, new_n, got_orig_b0, new_b0) = unsafe {
+            grow_rd_active_bones_for_specs(
+                rdp,
+                &[spec0.clone(), spec1.clone()],
+                &live_bones,
+                &skel_parents,
+                &empty_fb,
+                Some(&mut u32_backup),
+                &mut saved_b0,
+            )
+            .expect("must grow *(rd + 0xB0) for missing live SKEL_* bones")
+        };
+        assert_eq!(old_n, 4);
+        assert_eq!(new_n, 14);
+        assert_eq!(got_orig_b0, orig_b0);
+        assert_ne!(new_b0, orig_b0);
+        assert_eq!(unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) }, new_b0);
+        assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, [14, 14, 14, 14]);
+
+        // 2. Patch both components: ALL 10 core `SKEL_*` bones hit DIRECTLY (`snap=0, miss=0`) and
+        //    NONE map to `0` (`SKEL_ROOT`), while inactive `350` snaps to `SKEL_Pelvis (1)` -> slot 4!
+        let st0 = unsafe {
+            patch_rd_gpu_skin_remap(
+                rdp,
+                &spec0,
+                &skel_parents,
+                &empty_fb,
+                Some(1),
+                Some(&mut u16_backup),
+                Some(&mut u32_backup),
+            )
+        };
+        assert_eq!(st0.snapped_bones, 0, "no live SKEL_* bone may snap to SKEL_ROOT!");
+        assert_eq!(st0.missing_active, 0);
+        assert_eq!(st0.remap_writes, 10);
+        for slot in 0..10 {
+            assert_eq!(gpu_remap[slot], (4 + slot) as u16);
+        }
+
+        let st1 = unsafe {
+            patch_rd_gpu_skin_remap(
+                rdp,
+                &spec1,
+                &skel_parents,
+                &empty_fb,
+                Some(1),
+                Some(&mut u16_backup),
+                Some(&mut u32_backup),
+            )
+        };
+        assert_eq!(st1.snapped_bones, 1, "only inactive bone 350 should snap");
+        assert_eq!(st1.missing_active, 0);
+        // `350` snapped to `SKEL_Pelvis (1)` (slot 4), NOT `SKEL_ROOT (0)`!
+        assert_eq!(gpu_remap[12 + 2], 4);
+        assert_eq!(st1.snap_or_miss_sample, vec![(350, 1)]);
+
+        // 3. Clean restore: `u32_backup` shrinks counts FIRST, then `*(rd + 0xB0)` returns to `orig_b0`!
+        unsafe {
+            restore_gpu_skin_u32_backup(&mut u32_backup);
+            restore_gpu_skin_u16_backup(&mut u16_backup);
+            restore_active_bone_buffers(true, &mut saved_b0);
+        }
+        assert_eq!(unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) }, orig_b0);
+        assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, orig_counts);
+        assert_eq!(gpu_remap, [0u16; 24]);
+        assert!(saved_b0.is_empty());
+    }
+
+    #[test]
+    fn host_mask_sets_one_bit_per_host_below_64() {
+        assert_eq!(super::host_mask_of(&[7, 6, 4, 3, 16, 15, 14]), 0b1_1100_0000_1101_1000);
+        assert_eq!(super::host_mask_of(&[0, 63, 64, 200]), 1 | (1u64 << 63));
+    }
+
+    #[test]
+    fn facing_mode_cycles_parses_and_rotates_bind_space_180_and_90() {
+        assert_eq!(FacingMode::Auto.next(), FacingMode::Deg180);
+        assert_eq!(FacingMode::Deg180.next(), FacingMode::Deg90);
+        assert_eq!(FacingMode::Deg90.next(), FacingMode::Deg270);
+        assert_eq!(FacingMode::Deg270.next(), FacingMode::Deg0);
+        assert_eq!(FacingMode::Deg0.next(), FacingMode::Auto);
+        assert_eq!(FacingMode::parse("180"), FacingMode::Deg180);
+        assert_eq!(FacingMode::parse("auto"), FacingMode::Auto);
+
+        let mut pos = vec![[1.0, -0.5, 1.2]];
+        let mut nrm = vec![[0.0, -1.0, 0.0]];
+        let mut jts = vec![[0.5, -0.5, 1.0]];
+        apply_bind_yaw_deg(&mut pos, &mut nrm, &mut jts, [0.0, 0.0], 180.0);
+        assert!((pos[0][0] - (-1.0)).abs() < 1e-5 && (pos[0][1] - 0.5).abs() < 1e-5);
+        assert!((nrm[0][1] - 1.0).abs() < 1e-5);
+        assert!((jts[0][0] - (-0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fix_flat_z_mirror_map_restores_right_handed_forward_axis_on_flat_skeleton() {
+        // Flat-Z skeleton (all glTF joints at z=0) where GlbToBind::fit could mirror sign[1] = +1.
+        let pairs = [
+            ([0.0, 0.9, 0.0], [0.0, 0.0, 0.0]),
+            ([0.16, 1.4, 0.0], [0.16, 0.0, 0.5]),
+            ([-0.16, 1.4, 0.0], [-0.16, 0.0, 0.5]),
+            ([0.0, 1.6, 0.0], [0.0, 0.0, 0.7]),
+        ];
+        let mirrored = GlbToBind {
+            axis: [0, 2, 1],
+            sign: [1.0, 1.0, 1.0], // det = -1 (mirrored backward!)
+            scale: 1.0,
+            t: [0.0, 0.0, -0.9],
+            err: 0.0,
+        };
+        assert!(mirrored.mirrors());
+        let fixed = fix_flat_z_mirror_map(mirrored, &pairs, false);
+        assert!(!fixed.mirrors(), "must restore right-handed det = +1 forward axis");
+        assert_eq!(fixed.sign, [1.0, -1.0, 1.0]);
+    }
+}

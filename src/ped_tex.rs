@@ -25,10 +25,30 @@ const MAT_CALL_SITES: [u32; 2] = [0x027A_5F8E, 0x027A_6630];
 const GET_COMP_RVA: u32 = 0x002A_8970;
 const GET_COMP_CALL_SITES: [u32; 2] = [0x027A_5C41, 0x027A_6443];
 
+/// Global texture `0x822F6C34` binder (`sub_144E2F670(grcTexture* tex)`): called with
+/// `*(dh + 0x5C0) + comp * 0x80 + 0x08` inside `sub_144E2F530`, and explicitly cleared with `0`
+/// (`NULL`) at the end of every non-shadow GBuffer draw in `PedDraw` (`0x027A_61A4`).
+const BIND_GLOBAL_822F6C34_RVA: usize = 0x04E2_F670;
+
 const HASH_DIFFUSE: u32 = 0xC8E8_C282;
 const HASH_BUMP: u32 = 0xD7C3_8241;
 const HASH_SPEC: u32 = 0xC1C0_1CC4;
 const HASH_ALT: u32 = 0x0149_D3C3;
+const HASH_DETAIL: u32 = 0x7C00_55B9;
+const HASH_DETAIL_BUMP: u32 = 0x0CD2_7763;
+/// Overlay / mask samplers re-enforced to `n_zero` right after `CPedDrawHandler`'s `0x0029_3C10`
+/// texture setter runs (matches `shader_restore::HASH_ZERO_OVERLAYS` so Jason/Lucia's
+/// `INDEX_PICTURE` `0xCDB6_A6B5`, `bloodflowMask` `0x0814_A7FC`, `0x127E_25E2`, `0x12F4_EBEB`,
+/// and skin overlays can never bleed back onto custom avatars across frames).
+pub(crate) const HASH_ZERO_OVERLAYS: [u32; 7] = [
+    0x12F4_EBEB,
+    0x0814_A7FC,
+    0x127E_25E2,
+    0x5078_6037,
+    0xF758_9342,
+    0x7190_CD19,
+    0xCDB6_A6B5,
+];
 
 const SLOTS: usize = 1024;
 const PACK_SLOTS: usize = 64;
@@ -36,16 +56,283 @@ const PACK_SLOTS: usize = 64;
 static MAP: [[AtomicUsize; 5]; SLOTS] = [const { [const { AtomicUsize::new(0) }; 5] }; SLOTS];
 /// Used slots of `MAP` (the render-thread hook scans only these).
 static MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Independent body-pack shader-group table `(sg, diffuse, bump, spec)` so `set_map` from NPC
-/// scans never overwrites active body-pack PBR atlas bindings.
-static PACK_MAP: [[AtomicUsize; 4]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS];
+/// Independent body-pack / avatar-swap shader-group table:
+/// `(sg, diffuse, bump, spec, alt_or_zero, detail_gray, detail_bump, zero_overlay)` so `set_map`
+/// from NPC scans never overwrites active body-pack / avatar-swap bindings.
+static PACK_MAP: [[AtomicUsize; 8]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 8] }; PACK_SLOTS];
 static PACK_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Original 5 bytes of each call site (restored on unload).
 static SAVED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static MAT_SAVED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GET_COMP_SAVED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Upstream call targets invoked by our hooks (either stock `game_base + *_RVA` or an earlier
+/// mod's hook handler decoded from an already-patched `0xE8 rel32` call site, e.g.
+/// `viper_soft_tissue`).
+static SETTER_NEXT: AtomicUsize = AtomicUsize::new(0);
+static MAT_NEXT: AtomicUsize = AtomicUsize::new(0);
+static GET_COMP_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Bitmask of hook groups owned by this module (restored independently on unload so we never
+/// clobber another mod's hook).
+const FLAG_SETTER: usize = 1 << 0;
+const FLAG_MAT: usize = 1 << 1;
+const FLAG_GET_COMP: usize = 1 << 2;
+const FLAG_ALT_DRW: usize = 1 << 3;
+const ALL_FLAGS: usize = FLAG_SETTER | FLAG_MAT | FLAG_GET_COMP | FLAG_ALT_DRW;
+
+/// Per-component alternate-drawable lookup in `CPedMesh_DrawComponent` (`0x1427A5B30`):
+/// `sub_1427A6230(node_list = *(*(rd + 0x48) + comp * 0x60 + 0x50), pass, lod) -> node*`.
+/// When it returns a node, the component is drawn from `*(node + 0x10)` (another drawable, at
+/// LOD `*(node + 0x18)`, via `sub_144E3FAB0`) INSTEAD of the component's own drawable. An avatar
+/// host's own drawable holds the custom model, so for a host this draws the original garment
+/// (Anna's white clothing under `Beast_classic.glb`, host `comp[3]`) and loses the avatar part.
+/// Called only from `0x1427A5CE1`.
+const ALT_DRW_RVA: u32 = 0x027A_6230;
+const ALT_DRW_CALL_SITES: [u32; 1] = [0x027A_5CE1];
+static ALT_DRW_SAVED: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Render data whose host components must never take the alternate drawable, and the host mask.
+static ALT_RDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
+/// Hosts whose alternate drawable was suppressed (bit per component), and how many times.
+pub static ALT_HIT_MASK: AtomicUsize = AtomicUsize::new(0);
+pub static ALT_HITS: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Decodes a 5-byte x64 `CALL rel32` (`0xE8`) instruction at `site_addr` to its target VA.
+#[inline]
+pub fn decode_e8_target(site_addr: usize, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 5 || bytes[0] != 0xE8 {
+        return None;
+    }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    Some(site_addr.wrapping_add(5).wrapping_add_signed(rel as isize))
+}
+
+/// Decodes a 14-byte x64 indirect jump relay (`FF 25 00 00 00 00 <abs64>`) to its absolute target.
+#[inline]
+pub fn decode_ff25_target(stub: &[u8]) -> Option<usize> {
+    if stub.len() < 14 || stub[0] != 0xFF || stub[1] != 0x25 || stub[2..6] != [0, 0, 0, 0] {
+        return None;
+    }
+    let target = u64::from_le_bytes([
+        stub[6], stub[7], stub[8], stub[9], stub[10], stub[11], stub[12], stub[13],
+    ]) as usize;
+    (target >= 0x1_0000 && target < 0x0000_7FFF_FFFF_0000).then_some(target)
+}
+
+/// Encodes a 5-byte x64 `CALL rel32` (`0xE8`) from `from` to `to` if within `+/-2 GiB`.
+#[inline]
+pub fn encode_e8(from: usize, to: usize) -> Option<[u8; 5]> {
+    let diff = (to as i128) - ((from + 5) as i128);
+    let rel = i32::try_from(diff).ok()?;
+    let b = rel.to_le_bytes();
+    Some([0xE8, b[0], b[1], b[2], b[3]])
+}
+
+/// Encodes a 14-byte x64 absolute indirect jump relay (`jmp qword ptr [rip+0]; dq target`).
+#[inline]
+pub fn encode_ff25(target: usize) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[0] = 0xFF;
+    out[1] = 0x25;
+    out[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    out
+}
+
+/// Classification of an inspected 5-byte call site before installing or chaining a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallSiteState {
+    /// Untouched stock `CALL` targeting `expected_target`.
+    Stock,
+    /// Already patched with `0xE8` targeting another mod's relay/handler `dest`.
+    Chained(usize),
+    /// Unexpected opcode or unreadable bytes.
+    Unexpected,
+}
+
+/// Classifies a 5-byte call site at `site_addr` against `expected_target`.
+#[inline]
+pub fn classify_call_site(site_addr: usize, bytes: &[u8], expected_target: usize) -> CallSiteState {
+    let Some(dest) = decode_e8_target(site_addr, bytes) else {
+        return CallSiteState::Unexpected;
+    };
+    if dest == expected_target {
+        CallSiteState::Stock
+    } else if dest >= 0x1_0000 && dest < 0x0000_7FFF_FFFF_0000 {
+        CallSiteState::Chained(dest)
+    } else {
+        CallSiteState::Unexpected
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod chain_win64 {
+    use super::*;
+    use core::ffi::c_void;
+    use viper_rt::win32;
+
+    const PAGE_LEN: usize = 0x1000;
+    const SLOT_LEN: usize = 32;
+    const MAX_SLOTS: usize = PAGE_LEN / SLOT_LEN;
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    static RELAY_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static RELAY_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn alloc_relay_slot(near: usize) -> Option<(usize, usize)> {
+        let mut page = RELAY_PAGE.load(Ordering::Acquire);
+        if page == 0 || (near as i128 - page as i128).abs() > 0x7000_0000 {
+            let api = win32::api()?;
+            let step: usize = 0x10000;
+            let base_aligned = near & !(step - 1);
+            let mut allocated = 0usize;
+            for k in 1..4096usize {
+                for dir in [1isize, -1isize] {
+                    let cand = base_aligned.wrapping_add_signed(dir * (k as isize) * (step as isize));
+                    if cand < 0x1000_0000 || (near as i128 - cand as i128).abs() > 0x7000_0000 {
+                        continue;
+                    }
+                    let p = (api.virtual_alloc)(
+                        cand as *const c_void,
+                        PAGE_LEN,
+                        MEM_COMMIT_RESERVE,
+                        PAGE_READWRITE,
+                    ) as usize;
+                    if p != 0 && (near as i128 - p as i128).abs() <= 0x7FFF_0000 {
+                        allocated = p;
+                        break;
+                    }
+                }
+                if allocated != 0 {
+                    break;
+                }
+            }
+            if allocated == 0 {
+                return None;
+            }
+            RELAY_PAGE.store(allocated, Ordering::Release);
+            RELAY_NEXT.store(0, Ordering::Release);
+            page = allocated;
+        }
+        let slot_idx = RELAY_NEXT.fetch_add(1, Ordering::AcqRel);
+        if slot_idx >= MAX_SLOTS {
+            return None;
+        }
+        Some((page, page + slot_idx * SLOT_LEN))
+    }
+
+    /// Resolves an existing `0xE8` call target through a 14-byte `FF 25` tail-jump relay if present
+    /// (e.g. `viper_rt::hooks::redirect_with_tail_jumps` used by `viper_soft_tissue`).
+    fn resolve_upstream_handler(raw_dest: usize) -> usize {
+        if viper::native_vehicle::is_readable(raw_dest, 14) {
+            let mut stub = [0u8; 14];
+            unsafe { core::ptr::copy_nonoverlapping(raw_dest as *const u8, stub.as_mut_ptr(), 14) };
+            if let Some(real) = decode_ff25_target(&stub) {
+                return real;
+            }
+        }
+        raw_dest
+    }
+
+    /// Chains `replacement` onto a group of already-patched `0xE8 rel32` call sites so both the
+    /// earlier mod's handler (stored in `next_out`) and ours execute in sequence.
+    pub unsafe fn chain_call_sites(
+        base: usize,
+        size: usize,
+        sites: &[u32],
+        original_rva: u32,
+        replacement: usize,
+        next_out: &AtomicUsize,
+    ) -> Result<usize, alloc::string::String> {
+        let api = win32::api().ok_or_else(|| alloc::string::String::from("Win32 API unavailable"))?;
+        let stock_target = base + original_rva as usize;
+        let mut upstream = 0usize;
+        for &rva in sites {
+            if (rva as usize).saturating_add(5) > size {
+                return Err(alloc::format!("site {rva:#x} outside image"));
+            }
+            let from = base + rva as usize;
+            let mut cur = [0u8; 5];
+            core::ptr::copy_nonoverlapping(from as *const u8, cur.as_mut_ptr(), 5);
+            let raw_dest = match classify_call_site(from, &cur, stock_target) {
+                CallSiteState::Chained(d) => d,
+                CallSiteState::Stock => stock_target,
+                CallSiteState::Unexpected => {
+                    return Err(alloc::format!("site {rva:#x} is not an E8 call ({cur:02x?})"));
+                }
+            };
+            let resolved = resolve_upstream_handler(raw_dest);
+            if resolved == replacement {
+                return Err(alloc::string::String::from("site already targets our hook"));
+            }
+            if upstream == 0 {
+                upstream = resolved;
+            } else if upstream != resolved {
+                return Err(alloc::format!(
+                    "site {rva:#x} upstream {resolved:#x} differs from {upstream:#x}"
+                ));
+            }
+        }
+        if upstream < 0x1_0000 {
+            return Err(alloc::string::String::from("invalid upstream call target"));
+        }
+
+        let first_from = base + sites[0] as usize;
+        let (page, relay) = alloc_relay_slot(first_from)
+            .ok_or_else(|| alloc::string::String::from("no +/-2GB relay page available"))?;
+        let relay_stub = encode_ff25(replacement);
+
+        let mut patches = alloc::vec::Vec::with_capacity(sites.len());
+        for &rva in sites {
+            let from = base + rva as usize;
+            let encoded = encode_e8(from, relay)
+                .ok_or_else(|| alloc::format!("relay {relay:#x} out of rel32 reach from {from:#x}"))?;
+            patches.push((from, encoded));
+        }
+
+        let mut old_p = 0u32;
+        if (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READWRITE, &mut old_p) == 0 {
+            return Err(alloc::string::String::from("VirtualProtect(RWX relay) failed"));
+        }
+        core::ptr::copy_nonoverlapping(relay_stub.as_ptr(), relay as *mut u8, relay_stub.len());
+        let mut unused = 0u32;
+        (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READ, &mut unused);
+        (api.flush_instruction_cache)((api.get_current_process)(), relay as *const c_void, relay_stub.len());
+
+        // Publish upstream target BEFORE redirecting any call site!
+        next_out.store(upstream, Ordering::Release);
+
+        for (from, encoded) in patches {
+            let mut old_t = 0u32;
+            if (api.virtual_protect)(from as *const c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                return Err(alloc::format!("VirtualProtect(RWX site {from:#x}) failed"));
+            }
+            core::ptr::copy_nonoverlapping(encoded.as_ptr(), from as *mut u8, 5);
+            (api.virtual_protect)(from as *const c_void, 5, old_t, &mut unused);
+            (api.flush_instruction_cache)((api.get_current_process)(), from as *const c_void, 5);
+        }
+        Ok(upstream)
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod chain_win64 {
+    use super::*;
+    pub unsafe fn chain_call_sites(
+        _base: usize,
+        _size: usize,
+        _sites: &[u32],
+        _original_rva: u32,
+        _replacement: usize,
+        _next_out: &AtomicUsize,
+    ) -> Result<usize, alloc::string::String> {
+        Err(alloc::string::String::from("win64 only"))
+    }
+}
 pub static CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static HITS: AtomicUsize = AtomicUsize::new(0);
 /// Last few (tbl, comp) seen, for diagnostics.
@@ -69,10 +356,128 @@ static SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static SG_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
 
+/// Independent avatar-swap / body-pack LOD-0 pin & borrowed-SG table in `sub_1402A8970`:
+/// `[drw_hd, expected_orig_sg_hd, target_sg_or_zero]`.
+///
+/// Keying by BOTH `drw_hd` (`*(entry + 0x30)`) AND `expected_orig_sg_hd` (`*(entry + 0x38)`) gives
+/// 100% Frame-0 rebuild safety:
+/// - We NEVER overwrite `COMP_SG_HD/MID/LOW` or `COMP_DRW_MID/LOW` inside `CPedRenderData`, so
+///   RAGE9 never double-frees a duplicated `grmShaderGroup*` (`game+0x53faef9`) on hairstyle
+///   previews or outfit rebuilds!
+/// - The instant `CPedRenderData` is rebuilt with fresh `grmShaderGroup*` allocations,
+///   `*(entry + 0x38) != expected_orig_sg_hd`, immediately disabling stale LOD pinning and SG
+///   borrowing before the next watchdog tick even runs!
+static PACK_SG_MAP: [[AtomicUsize; 3]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; PACK_SLOTS];
+static PACK_SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Independent avatar-swap / body-pack same-ped material lender `(CPedDrawHandler*, expected_rd*,
+/// lender_comp)` + targets `[dh, comp, borrow_flag (0 = own mat + clear 0x822F6C34, 1 = borrow lender + clear 0x822F6C34)]`.
+static PACK_LENDER_DH: AtomicUsize = AtomicUsize::new(0);
+static PACK_LENDER_RD: AtomicUsize = AtomicUsize::new(0);
+static PACK_LENDER_COMP: AtomicUsize = AtomicUsize::new(0);
+static PACK_LENDER_FLAG: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PACK_MAT_TARGETS: [[AtomicUsize; 3]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; PACK_SLOTS];
+static PACK_MAT_TARGET_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// `CPedDrawHandler::m_RenderDataRender` (`*(dh + 0x158)`) for Frame-0 rebuild validation.
+const DH_RENDER_DATA_RENDER: usize = 0x158;
+/// `CompDrawEntry::m_DrwHd` (`+0x30`) and `CompDrawEntry::m_SgHd` (`+0x38`).
+const COMP_ENTRY_DRW_HD: usize = 0x30;
+const COMP_ENTRY_SG_HD: usize = 0x38;
+
 type Setter = unsafe extern "C" fn(usize, usize, u32, u32) -> usize;
 type SetTex = unsafe extern "C" fn(usize, usize, u64) -> usize;
 type MatSetup = unsafe extern "C" fn(usize, usize, usize, u32, u8) -> usize;
 type GetComp = unsafe extern "C" fn(usize, u8, *mut usize, *mut usize, *mut u8, *mut u8) -> usize;
+type BindGlobalTex = unsafe extern "C" fn(usize) -> usize;
+
+/// Pure decision helper for `get_comp_hook`'s pack LOD-0 pinning & borrowed-SG override:
+/// returns `Some(target_sg_or_zero)` iff `entry`'s live `(hd_drw, hd_sg)` matches an active entry.
+/// When `hd_sg` changes on an outfit/hairstyle rebuild, this returns `None` on Frame 0!
+#[cfg(test)]
+#[inline]
+pub fn match_pack_comp_override(
+    hd_drw: usize,
+    hd_sg: usize,
+    entries: &[(usize, usize, usize)],
+) -> Option<usize> {
+    if hd_drw == 0 || hd_sg == 0 {
+        return None;
+    }
+    for &(drw, orig_sg, target_sg) in entries {
+        if drw == hd_drw && orig_sg == hd_sg {
+            return Some(target_sg);
+        }
+    }
+    None
+}
+
+type AltDrw = unsafe extern "C" fn(usize, i32, u32) -> usize;
+
+/// `true` when `list` is the alternate-drawable list of a host component on one of `rds`.
+/// Returns the host component index.
+fn alt_list_host(list: usize, rds: [usize; 2], mask: u64) -> Option<usize> {
+    if list < 0x1_0000 || mask == 0 {
+        return None;
+    }
+    for rd in rds {
+        if rd < 0x1_0000 {
+            continue;
+        }
+        let entries = unsafe { *((rd + RD_RENDER_ENTRIES) as *const usize) };
+        if entries < 0x1_0000 {
+            continue;
+        }
+        let mut m = mask;
+        while m != 0 {
+            let h = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let head = unsafe { *((entries + h * RENDER_ENTRY_STRIDE + RENDER_ENTRY_ALT_LIST) as *const usize) };
+            if head == list {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+const RD_RENDER_ENTRIES: usize = 0x48;
+const RENDER_ENTRY_STRIDE: usize = 0x60;
+const RENDER_ENTRY_ALT_LIST: usize = 0x50;
+
+unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
+    let base = GAME_BASE.load(Relaxed);
+    let next = ALT_DRW_NEXT.load(Ordering::Acquire);
+    let orig: AltDrw = unsafe { core::mem::transmute(if next != 0 { next } else { base + ALT_DRW_RVA as usize }) };
+    let r = unsafe { orig(list, pass, lod) };
+    if r == 0 {
+        return 0;
+    }
+    let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
+    if mask == 0 {
+        return r;
+    }
+    let rds = [ALT_RDS[0].load(Relaxed), ALT_RDS[1].load(Relaxed)];
+    if let Some(h) = alt_list_host(list, rds, mask) {
+        ALT_HIT_MASK.fetch_or(1usize << h, Relaxed);
+        ALT_HITS.fetch_add(1, Relaxed);
+        return 0;
+    }
+    r
+}
+
+/// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
+/// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
+pub fn set_alt_suppress(rds: &[usize], host_mask: u64) {
+    ALT_RDS[0].store(rds.first().copied().unwrap_or(0), Relaxed);
+    ALT_RDS[1].store(rds.get(1).copied().unwrap_or(0), Relaxed);
+    ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
+}
+
+/// `true` once the alternate-drawable hook is in place.
+pub fn alt_hook_active() -> bool {
+    (INSTALLED.load(Relaxed) & FLAG_ALT_DRW) != 0
+}
 
 unsafe extern "C" fn get_comp_hook(
     entry: usize,
@@ -83,11 +488,37 @@ unsafe extern "C" fn get_comp_hook(
     out_flag: *mut u8,
 ) -> usize {
     let base = GAME_BASE.load(Relaxed);
-    let orig: GetComp = unsafe { core::mem::transmute(base + GET_COMP_RVA as usize) };
-    let r = unsafe { orig(entry, lod, out_drw, out_sg, out_lod, out_flag) };
+    let next = GET_COMP_NEXT.load(Ordering::Acquire);
+    let orig: GetComp = unsafe { core::mem::transmute(if next != 0 { next } else { base + GET_COMP_RVA as usize }) };
     if viper::debug::enabled() {
         SG_CALLS.fetch_add(1, Relaxed);
     }
+
+    // Check pack LOD-0 pin & borrowed-SG table BEFORE calling `orig` so `lod > 0` (MID/LOW/shadow)
+    // transparently resolves through `COMP_DRW_HD`/`COMP_SG_HD` (`lod = 0`) without ever mutating
+    // `CPedRenderData`'s owned shader-group pointers (eliminates double-free at `game+0x53faef9`).
+    let pn = PACK_SG_MAP_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+    if pn != 0 && entry >= 0x1_0000 {
+        let hd_drw = unsafe { *((entry + COMP_ENTRY_DRW_HD) as *const usize) };
+        let hd_sg = unsafe { *((entry + COMP_ENTRY_SG_HD) as *const usize) };
+        if hd_drw != 0 && hd_sg != 0 {
+            for slot in &PACK_SG_MAP[..pn] {
+                if slot[0].load(Relaxed) == hd_drw && slot[1].load(Relaxed) == hd_sg {
+                    let target_sg = slot[2].load(Relaxed);
+                    let r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
+                    if target_sg != 0 && !out_sg.is_null() {
+                        unsafe { *out_sg = target_sg };
+                        if viper::debug::enabled() {
+                            SG_HITS.fetch_add(1, Relaxed);
+                        }
+                    }
+                    return r;
+                }
+            }
+        }
+    }
+
+    let r = unsafe { orig(entry, lod, out_drw, out_sg, out_lod, out_flag) };
     let n = SG_MAP_COUNT.load(Ordering::Acquire).min(SLOTS);
     if n != 0 && !out_drw.is_null() && !out_sg.is_null() {
         let drw = unsafe { *out_drw };
@@ -111,7 +542,8 @@ unsafe extern "C" fn get_comp_hook(
 
 unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, flag: u8) -> usize {
     let base = GAME_BASE.load(Relaxed);
-    let orig: MatSetup = unsafe { core::mem::transmute(base + MAT_SETUP_RVA as usize) };
+    let next = MAT_NEXT.load(Ordering::Acquire);
+    let orig: MatSetup = unsafe { core::mem::transmute(if next != 0 { next } else { base + MAT_SETUP_RVA as usize }) };
     if viper::debug::enabled() {
         MAT_CALLS.fetch_add(1, Relaxed);
     }
@@ -134,13 +566,55 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
             }
         }
     }
+    let pack_lender_dh = PACK_LENDER_DH.load(Ordering::Acquire);
+    if pack_lender_dh != 0 && dh == pack_lender_dh {
+        // Frame-0 rebuild safety: verify `*(dh + 0x158)` still matches the installed `CPedRenderData`.
+        let expected_rd = PACK_LENDER_RD.load(Relaxed);
+        let rd_ok = expected_rd == 0
+            || (dh >= 0x1_0000
+                && unsafe { *((dh + DH_RENDER_DATA_RENDER) as *const usize) } == expected_rd);
+        if rd_ok {
+            let pack_lender_comp = PACK_LENDER_COMP.load(Relaxed) as u32;
+            if comp == pack_lender_comp {
+                PACK_LENDER_FLAG.store(flag as usize, Relaxed);
+            }
+            let pn = PACK_MAT_TARGET_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+            let comp_u = comp as usize;
+            for slot in &PACK_MAT_TARGETS[..pn] {
+                if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
+                    let borrow = slot[2].load(Relaxed) != 0;
+                    let r = if borrow && comp != pack_lender_comp {
+                        if viper::debug::enabled() {
+                            MAT_HITS.fetch_add(1, Relaxed);
+                        }
+                        let raw_flag = PACK_LENDER_FLAG.load(Relaxed);
+                        let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
+                        unsafe { orig(pack_lender_dh, drw, pass, pack_lender_comp, lflag) }
+                    } else {
+                        unsafe { orig(dh, drw, pass, comp, flag) }
+                    };
+                    // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
+                    // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
+                    // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing
+                    // masks never punch cutouts into swapped custom avatars or body packs!
+                    if base != 0 {
+                        let clear_global_mask: BindGlobalTex =
+                            unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
+                        let _ = unsafe { clear_global_mask(0) };
+                    }
+                    return r;
+                }
+            }
+        }
+    }
     unsafe { orig(dh, drw, pass, comp, flag) }
 }
 
 unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) -> usize {
     let base = viper_rt::hooks::game_base();
     GAME_BASE.store(base, Relaxed);
-    let orig: Setter = unsafe { core::mem::transmute(base + SETTER_RVA as usize) };
+    let next = SETTER_NEXT.load(Ordering::Acquire);
+    let orig: Setter = unsafe { core::mem::transmute(if next != 0 { next } else { base + SETTER_RVA as usize }) };
     let r = unsafe { orig(tbl, sg, comp, flag) };
     // Debug-only bookkeeping (shared counters are contended across render threads).
     if viper::debug::enabled() {
@@ -183,19 +657,36 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
             if m[0].load(Relaxed) == sg {
                 let set: SetTex = unsafe { core::mem::transmute(base + SET_TEX_RVA) };
                 let d = m[1].load(Relaxed);
-                if d != 0 {
-                    unsafe {
-                        set(d, sg, HASH_DIFFUSE as u64);
-                        set(d, sg, HASH_ALT as u64);
-                    }
-                }
                 let b = m[2].load(Relaxed);
-                if b != 0 {
-                    unsafe { set(b, sg, HASH_BUMP as u64) };
-                }
                 let sp = m[3].load(Relaxed);
-                if sp != 0 {
-                    unsafe { set(sp, sg, HASH_SPEC as u64) };
+                let alt = m[4].load(Relaxed);
+                let det = m[5].load(Relaxed);
+                let db = m[6].load(Relaxed);
+                let zero = m[7].load(Relaxed);
+                unsafe {
+                    if d != 0 {
+                        set(d, sg, HASH_DIFFUSE as u64);
+                    }
+                    if alt != 0 {
+                        set(alt, sg, HASH_ALT as u64);
+                    }
+                    if b != 0 {
+                        set(b, sg, HASH_BUMP as u64);
+                    }
+                    if sp != 0 {
+                        set(sp, sg, HASH_SPEC as u64);
+                    }
+                    if det != 0 {
+                        set(det, sg, HASH_DETAIL as u64);
+                    }
+                    if db != 0 {
+                        set(db, sg, HASH_DETAIL_BUMP as u64);
+                    }
+                    if zero != 0 {
+                        for &h in &HASH_ZERO_OVERLAYS {
+                            set(zero, sg, h as u64);
+                        }
+                    }
                 }
                 if viper::debug::enabled() {
                     HITS.fetch_add(1, Relaxed);
@@ -224,70 +715,235 @@ pub fn apply(sg: usize, d: usize, b: usize, sp: usize) {
     }
 }
 
-/// Redirects the draw handler's texture-setter and material-setup calls (once).
+/// Redirects the draw handler's texture-setter, material-setup, and component-lookup calls.
+/// Each of the 3 hook groups is installed independently so another mod hooking `CALL_SITES`
+/// (e.g. `soft-tissue-companion`) never prevents `MAT_CALL_SITES` (`sub_144E2F530`) or
+/// `GET_COMP_CALL_SITES` (`sub_1402A8970`) from activating.
 pub fn install() -> Result<(), alloc::string::String> {
-    if INSTALLED.load(Relaxed) != 0 {
+    let mut flags = INSTALLED.load(Relaxed);
+    if flags == ALL_FLAGS {
         return Ok(());
     }
     let base = viper_rt::hooks::game_base();
+    let size = viper_rt::hooks::game_size();
     GAME_BASE.store(base, Relaxed);
-    for (i, &rva) in CALL_SITES.iter().enumerate() {
-        let a = base + rva as usize;
-        let mut b = [0u8; 8];
-        unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
-        SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+
+    let mut skipped_setter = false;
+    let mut chained_setter: Option<usize> = None;
+
+    if (flags & FLAG_SETTER) == 0 {
+        for (i, &rva) in CALL_SITES.iter().enumerate() {
+            let a = base + rva as usize;
+            let mut b = [0u8; 8];
+            unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
+            SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+        }
+        SETTER_NEXT.store(base + SETTER_RVA as usize, Ordering::Release);
+        let calls: alloc::vec::Vec<viper_rt::hooks::CallSite> = CALL_SITES
+            .iter()
+            .map(|&call_rva| viper_rt::hooks::CallSite {
+                call_rva,
+                original_rva: SETTER_RVA,
+                replacement: setter_hook as *const core::ffi::c_void,
+            })
+            .collect();
+        match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &calls, &[]) } {
+            Ok(viper_rt::hooks::HookStatus::Installed) => flags |= FLAG_SETTER,
+            Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                match unsafe {
+                    chain_win64::chain_call_sites(
+                        base,
+                        size,
+                        &CALL_SITES,
+                        SETTER_RVA,
+                        setter_hook as *const () as usize,
+                        &SETTER_NEXT,
+                    )
+                } {
+                    Ok(upstream) => {
+                        flags |= FLAG_SETTER;
+                        chained_setter = Some(upstream);
+                    }
+                    Err(e) => {
+                        viper::log!("ped_tex: setter chain fallback note: {e}");
+                        skipped_setter = true;
+                    }
+                }
+            }
+            Err(e) => viper::log!("ped_tex: setter hook note: {e}"),
+        }
     }
-    for (i, &rva) in MAT_CALL_SITES.iter().enumerate() {
-        let a = base + rva as usize;
-        let mut b = [0u8; 8];
-        unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
-        MAT_SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+
+    if (flags & FLAG_MAT) == 0 {
+        for (i, &rva) in MAT_CALL_SITES.iter().enumerate() {
+            let a = base + rva as usize;
+            let mut b = [0u8; 8];
+            unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
+            MAT_SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+        }
+        MAT_NEXT.store(base + MAT_SETUP_RVA as usize, Ordering::Release);
+        let calls: alloc::vec::Vec<viper_rt::hooks::CallSite> = MAT_CALL_SITES
+            .iter()
+            .map(|&call_rva| viper_rt::hooks::CallSite {
+                call_rva,
+                original_rva: MAT_SETUP_RVA,
+                replacement: mat_hook as *const core::ffi::c_void,
+            })
+            .collect();
+        match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &calls, &[]) } {
+            Ok(viper_rt::hooks::HookStatus::Installed) => flags |= FLAG_MAT,
+            Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                match unsafe {
+                    chain_win64::chain_call_sites(
+                        base,
+                        size,
+                        &MAT_CALL_SITES,
+                        MAT_SETUP_RVA,
+                        mat_hook as *const () as usize,
+                        &MAT_NEXT,
+                    )
+                } {
+                    Ok(upstream) => {
+                        flags |= FLAG_MAT;
+                        viper::log!("ped_tex: chained mat_setup hook onto {upstream:#x}");
+                    }
+                    Err(e) => viper::log!("ped_tex: mat_setup sites already patched ({e})"),
+                }
+            }
+            Err(e) => viper::log!("ped_tex: mat_setup hook note: {e}"),
+        }
     }
-    for (i, &rva) in GET_COMP_CALL_SITES.iter().enumerate() {
-        let a = base + rva as usize;
-        let mut b = [0u8; 8];
-        unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
-        GET_COMP_SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+
+    if (flags & FLAG_GET_COMP) == 0 {
+        for (i, &rva) in GET_COMP_CALL_SITES.iter().enumerate() {
+            let a = base + rva as usize;
+            let mut b = [0u8; 8];
+            unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
+            GET_COMP_SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+        }
+        GET_COMP_NEXT.store(base + GET_COMP_RVA as usize, Ordering::Release);
+        let calls: alloc::vec::Vec<viper_rt::hooks::CallSite> = GET_COMP_CALL_SITES
+            .iter()
+            .map(|&call_rva| viper_rt::hooks::CallSite {
+                call_rva,
+                original_rva: GET_COMP_RVA,
+                replacement: get_comp_hook as *const core::ffi::c_void,
+            })
+            .collect();
+        match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &calls, &[]) } {
+            Ok(viper_rt::hooks::HookStatus::Installed) => flags |= FLAG_GET_COMP,
+            Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                match unsafe {
+                    chain_win64::chain_call_sites(
+                        base,
+                        size,
+                        &GET_COMP_CALL_SITES,
+                        GET_COMP_RVA,
+                        get_comp_hook as *const () as usize,
+                        &GET_COMP_NEXT,
+                    )
+                } {
+                    Ok(upstream) => {
+                        flags |= FLAG_GET_COMP;
+                        viper::log!("ped_tex: chained get_comp hook onto {upstream:#x}");
+                    }
+                    Err(e) => viper::log!("ped_tex: get_comp sites already patched ({e})"),
+                }
+            }
+            Err(e) => viper::log!("ped_tex: get_comp hook note: {e}"),
+        }
     }
-    let mut calls: alloc::vec::Vec<viper_rt::hooks::CallSite> = CALL_SITES
-        .iter()
-        .map(|&call_rva| viper_rt::hooks::CallSite {
-            call_rva,
-            original_rva: SETTER_RVA,
-            replacement: setter_hook as *const core::ffi::c_void,
-        })
-        .collect();
-    calls.extend(MAT_CALL_SITES.iter().map(|&call_rva| viper_rt::hooks::CallSite {
-        call_rva,
-        original_rva: MAT_SETUP_RVA,
-        replacement: mat_hook as *const core::ffi::c_void,
-    }));
-    calls.extend(GET_COMP_CALL_SITES.iter().map(|&call_rva| viper_rt::hooks::CallSite {
-        call_rva,
-        original_rva: GET_COMP_RVA,
-        replacement: get_comp_hook as *const core::ffi::c_void,
-    }));
-    let st = unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, viper_rt::hooks::game_size(), &calls, &[]) }?;
-    if st == viper_rt::hooks::HookStatus::AlreadyPatched {
-        return Err(alloc::string::String::from("texture setter calls already redirected"));
+
+    if (flags & FLAG_ALT_DRW) == 0 {
+        for (i, &rva) in ALT_DRW_CALL_SITES.iter().enumerate() {
+            let a = base + rva as usize;
+            let mut b = [0u8; 8];
+            unsafe { core::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), 5) };
+            ALT_DRW_SAVED[i].store(usize::from_le_bytes(b), Relaxed);
+        }
+        ALT_DRW_NEXT.store(base + ALT_DRW_RVA as usize, Ordering::Release);
+        let calls: alloc::vec::Vec<viper_rt::hooks::CallSite> = ALT_DRW_CALL_SITES
+            .iter()
+            .map(|&call_rva| viper_rt::hooks::CallSite {
+                call_rva,
+                original_rva: ALT_DRW_RVA,
+                replacement: alt_drw_hook as *const core::ffi::c_void,
+            })
+            .collect();
+        match unsafe { viper_rt::hooks::redirect_with_tail_jumps(base, size, &calls, &[]) } {
+            Ok(viper_rt::hooks::HookStatus::Installed) => {
+                flags |= FLAG_ALT_DRW;
+                viper::log!("ped_tex: alternate-drawable hook installed at {:#x}", ALT_DRW_CALL_SITES[0]);
+            }
+            Ok(viper_rt::hooks::HookStatus::AlreadyPatched) => {
+                match unsafe {
+                    chain_win64::chain_call_sites(
+                        base,
+                        size,
+                        &ALT_DRW_CALL_SITES,
+                        ALT_DRW_RVA,
+                        alt_drw_hook as *const () as usize,
+                        &ALT_DRW_NEXT,
+                    )
+                } {
+                    Ok(upstream) => {
+                        flags |= FLAG_ALT_DRW;
+                        viper::log!("ped_tex: chained alternate-drawable hook onto {upstream:#x}");
+                    }
+                    Err(e) => viper::log!("ped_tex: alternate-drawable site already patched ({e})"),
+                }
+            }
+            Err(e) => viper::log!("ped_tex: alternate-drawable hook note: {e}"),
+        }
     }
-    INSTALLED.store(1, Relaxed);
+
+    INSTALLED.store(flags, Relaxed);
+    if flags == 0 {
+        return Err(alloc::string::String::from("all ped_tex hook sites already redirected"));
+    }
+    if let Some(upstream) = chained_setter {
+        viper::log!(
+            "ped_tex: chained setter hook onto existing mod handler {upstream:#x} (flags={flags:#x})"
+        );
+    } else if skipped_setter {
+        viper::log!(
+            "ped_tex: setter sites already hooked by another mod; mat+get_comp hooks active (flags={flags:#x})"
+        );
+    }
     Ok(())
 }
 
-/// Puts the original call bytes back.
+/// Puts the original call bytes back for every hook group owned by this module.
 pub fn uninstall() {
-    if INSTALLED.swap(0, Relaxed) == 0 {
+    let prev = INSTALLED.swap(0, Relaxed);
+    if prev == 0 {
         return;
     }
     LENDER_DH.store(0, Ordering::Release);
     MAT_TARGET_COUNT.store(0, Ordering::Release);
     SG_MAP_COUNT.store(0, Ordering::Release);
     PACK_MAP_COUNT.store(0, Ordering::Release);
+    PACK_SG_MAP_COUNT.store(0, Ordering::Release);
+    PACK_LENDER_DH.store(0, Ordering::Release);
+    PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
+    PACK_MAT_TARGET_COUNT.store(0, Ordering::Release);
+    SETTER_NEXT.store(0, Ordering::Release);
+    MAT_NEXT.store(0, Ordering::Release);
+    GET_COMP_NEXT.store(0, Ordering::Release);
+    ALT_HOST_MASK.store(0, Ordering::Release);
+    for r in &ALT_RDS {
+        r.store(0, Relaxed);
+    }
     for m in &MAP {
         m[0].store(0, Relaxed);
     }
     for m in &PACK_MAP {
+        m[0].store(0, Relaxed);
+    }
+    for m in &PACK_SG_MAP {
+        m[0].store(0, Relaxed);
+    }
+    for m in &PACK_MAT_TARGETS {
         m[0].store(0, Relaxed);
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -308,14 +964,25 @@ pub fn uninstall() {
                 }
             }
         };
-        for (i, &rva) in CALL_SITES.iter().enumerate() {
-            restore_site(rva, SAVED[i].load(Relaxed));
+        if (prev & FLAG_SETTER) != 0 {
+            for (i, &rva) in CALL_SITES.iter().enumerate() {
+                restore_site(rva, SAVED[i].load(Relaxed));
+            }
         }
-        for (i, &rva) in MAT_CALL_SITES.iter().enumerate() {
-            restore_site(rva, MAT_SAVED[i].load(Relaxed));
+        if (prev & FLAG_MAT) != 0 {
+            for (i, &rva) in MAT_CALL_SITES.iter().enumerate() {
+                restore_site(rva, MAT_SAVED[i].load(Relaxed));
+            }
         }
-        for (i, &rva) in GET_COMP_CALL_SITES.iter().enumerate() {
-            restore_site(rva, GET_COMP_SAVED[i].load(Relaxed));
+        if (prev & FLAG_GET_COMP) != 0 {
+            for (i, &rva) in GET_COMP_CALL_SITES.iter().enumerate() {
+                restore_site(rva, GET_COMP_SAVED[i].load(Relaxed));
+            }
+        }
+        if (prev & FLAG_ALT_DRW) != 0 {
+            for (i, &rva) in ALT_DRW_CALL_SITES.iter().enumerate() {
+                restore_site(rva, ALT_DRW_SAVED[i].load(Relaxed));
+            }
         }
     }
 }
@@ -375,7 +1042,25 @@ pub fn set_map(entries: &[(usize, usize, usize, usize, usize)]) {
 }
 
 /// Registers (or updates) one body-pack PBR shader-group binding independently of `set_map`.
+#[allow(dead_code)]
 pub fn set_pack_sg(sg: usize, diffuse: usize, bump: usize, spec: usize) {
+    set_pack_sg_full(sg, diffuse, bump, spec, diffuse, 0, 0, 0);
+}
+
+/// Registers (or updates) a full 12-sampler shader-group binding (`DiffuseTex`, `BumpTex`,
+/// `SpecTex`, `0x0149_D3C3` alt/SHINE_2, `0x7C00_55B9` DetailTex, `0x0CD2_7763` DetailBump, and
+/// all 6 `HASH_ZERO_OVERLAYS` masks) enforced on the render thread right after `CPedDrawHandler`'s
+/// `0x0029_3C10` texture setter.
+pub fn set_pack_sg_full(
+    sg: usize,
+    diffuse: usize,
+    bump: usize,
+    spec: usize,
+    alt_or_zero: usize,
+    detail: usize,
+    detail_bump: usize,
+    zero_overlay: usize,
+) {
     if sg == 0 || diffuse == 0 {
         return;
     }
@@ -385,6 +1070,10 @@ pub fn set_pack_sg(sg: usize, diffuse: usize, bump: usize, spec: usize) {
             slot[1].store(diffuse, Relaxed);
             slot[2].store(bump, Relaxed);
             slot[3].store(spec, Relaxed);
+            slot[4].store(alt_or_zero, Relaxed);
+            slot[5].store(detail, Relaxed);
+            slot[6].store(detail_bump, Relaxed);
+            slot[7].store(zero_overlay, Relaxed);
             return;
         }
     }
@@ -393,6 +1082,10 @@ pub fn set_pack_sg(sg: usize, diffuse: usize, bump: usize, spec: usize) {
             slot[1].store(diffuse, Relaxed);
             slot[2].store(bump, Relaxed);
             slot[3].store(spec, Relaxed);
+            slot[4].store(alt_or_zero, Relaxed);
+            slot[5].store(detail, Relaxed);
+            slot[6].store(detail_bump, Relaxed);
+            slot[7].store(zero_overlay, Relaxed);
             slot[0].store(sg, Ordering::Release);
             if idx + 1 > n {
                 PACK_MAP_COUNT.store(idx + 1, Ordering::Release);
@@ -402,7 +1095,7 @@ pub fn set_pack_sg(sg: usize, diffuse: usize, bump: usize, spec: usize) {
     }
 }
 
-/// Removes one body-pack shader-group binding.
+/// Removes one body-pack / avatar-swap shader-group binding.
 pub fn clear_pack_sg(sg: usize) {
     if sg == 0 {
         return;
@@ -411,9 +1104,115 @@ pub fn clear_pack_sg(sg: usize) {
     for slot in &PACK_MAP[..n] {
         if slot[0].load(Relaxed) == sg {
             slot[0].store(0, Ordering::Release);
-            slot[1].store(0, Relaxed);
-            slot[2].store(0, Relaxed);
-            slot[3].store(0, Relaxed);
+            for k in 1..8 {
+                slot[k].store(0, Relaxed);
+            }
         }
+    }
+}
+
+/// Replaces avatar-swap / body-pack `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` entries in
+/// `sub_1402A8970`. Every matched entry forces `lod = 0` cleanly at render time without mutating
+/// `CPedRenderData`, and substitutes `*out_sg = target_sg` when `target_sg != 0`.
+pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
+    let n = entries.len().min(PACK_SLOTS);
+    for (i, &(drw, orig_sg, target_sg)) in entries.iter().take(n).enumerate() {
+        PACK_SG_MAP[i][0].store(drw, Relaxed);
+        PACK_SG_MAP[i][1].store(orig_sg, Relaxed);
+        PACK_SG_MAP[i][2].store(target_sg, Relaxed);
+    }
+    PACK_SG_MAP_COUNT.store(n, Ordering::Release);
+}
+
+/// Configures avatar-swap / body-pack same-ped material lending & global `0x822F6C34` mask clearing
+/// in `sub_144E2F530`:
+/// - `expected_rd` pins the hook to the live `CPedRenderData` (`*(dh + 0x158)`) for Frame-0 rebuild safety.
+/// - Each `(dh, comp, borrow)` target gets `sub_144E2F670(NULL)` after `sub_144E2F530`, and also
+///   borrows `lender_comp`'s material state when `borrow == true`.
+pub fn set_pack_mat_lender(
+    lender_dh: usize,
+    expected_rd: usize,
+    lender_comp: usize,
+    targets: &[(usize, usize, bool)],
+) {
+    if lender_dh == 0 || targets.is_empty() {
+        PACK_LENDER_DH.store(0, Ordering::Release);
+        PACK_LENDER_RD.store(0, Relaxed);
+        PACK_MAT_TARGET_COUNT.store(0, Ordering::Release);
+        PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
+        return;
+    }
+    let n = targets.len().min(PACK_SLOTS);
+    for (i, &(dh, comp, borrow)) in targets.iter().take(n).enumerate() {
+        PACK_MAT_TARGETS[i][0].store(dh, Relaxed);
+        PACK_MAT_TARGETS[i][1].store(comp, Relaxed);
+        PACK_MAT_TARGETS[i][2].store(borrow as usize, Relaxed);
+    }
+    PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
+    PACK_LENDER_COMP.store(lender_comp, Relaxed);
+    PACK_LENDER_RD.store(expected_rd, Relaxed);
+    PACK_MAT_TARGET_COUNT.store(n, Ordering::Release);
+    PACK_LENDER_DH.store(lender_dh, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e8_call_site_encode_decode_and_classify_handles_stock_and_chained_soft_tissue() {
+        let base: usize = 0x7FFC_8510_0000;
+        let site = base + CALL_SITES[0] as usize;
+        let stock_target = base + SETTER_RVA as usize;
+
+        // 1. Stock `call SETTER_RVA` (negative rel32 displacement)
+        let stock_bytes = encode_e8(site, stock_target).expect("stock rel32 fits");
+        assert_eq!(stock_bytes[0], 0xE8);
+        assert_eq!(decode_e8_target(site, &stock_bytes), Some(stock_target));
+        assert_eq!(classify_call_site(site, &stock_bytes, stock_target), CallSiteState::Stock);
+
+        // 2. Already patched by `viper_soft_tissue` to a +/-2GB relay stub
+        let soft_relay = base - 0x0010_0000;
+        let chained_bytes = encode_e8(site, soft_relay).expect("relay rel32 fits");
+        assert_eq!(decode_e8_target(site, &chained_bytes), Some(soft_relay));
+        assert_eq!(
+            classify_call_site(site, &chained_bytes, stock_target),
+            CallSiteState::Chained(soft_relay)
+        );
+
+        // 3. Unwrapping `viper_soft_tissue`'s 14-byte `FF 25 [rip+0]; dq handler` relay stub
+        let soft_handler: usize = 0x7FFC_F1C8_4210;
+        let stub = encode_ff25(soft_handler);
+        assert_eq!(decode_ff25_target(&stub), Some(soft_handler));
+        assert_eq!(decode_ff25_target(&[0x90; 14]), None);
+
+        // 4. Non-E8 bytes rejected cleanly
+        assert_eq!(classify_call_site(site, &[0x90, 0x90, 0x90, 0x90, 0x90], stock_target), CallSiteState::Unexpected);
+        // 5. Out-of-range >2GiB target rejected by encode_e8
+        assert!(encode_e8(site, site + 0x1_0000_0000).is_none());
+    }
+
+    #[test]
+    fn match_pack_comp_override_pins_lod0_substitutes_sg_and_disarms_on_rebuild() {
+        let entries = [
+            // Non-borrowed host: LOD-0 pin only (`target_sg == 0`)
+            (0x1000_1000, 0x2000_1000, 0),
+            // Borrowed host: LOD-0 pin + borrowed lender SG
+            (0x1000_2000, 0x2000_2000, 0x3000_9999),
+        ];
+        // Live match -> LOD-0 pin with original SG
+        assert_eq!(match_pack_comp_override(0x1000_1000, 0x2000_1000, &entries), Some(0));
+        // Live match -> LOD-0 pin + borrowed SG
+        assert_eq!(
+            match_pack_comp_override(0x1000_2000, 0x2000_2000, &entries),
+            Some(0x3000_9999)
+        );
+        // Frame-0 rebuild safety: if RAGE9 rebuilds `CPedRenderData` and allocates a fresh `hd_sg`,
+        // the stale override immediately disarms (`None`) instead of substituting a freed pointer!
+        assert_eq!(match_pack_comp_override(0x1000_2000, 0x2000_BEEF, &entries), None);
+        assert_eq!(match_pack_comp_override(0, 0x2000_1000, &entries), None);
+        assert_eq!(match_pack_comp_override(0x1000_1000, 0, &entries), None);
+        // Secondary `0x127E_25E2` overlay/mask hash from `SETTER_RVA` (`0x140293ce4`) must be zeroed.
+        assert!(HASH_ZERO_OVERLAYS.contains(&0x127E_25E2));
     }
 }

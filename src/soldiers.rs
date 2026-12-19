@@ -114,7 +114,7 @@ pub struct Npcs {
 fn load_level(file: &str) -> Option<(viper::glb::GlbAsset, Option<(u32, u32, Vec<u8>)>)> {
     let full = replace::resolve_glb_path(file);
     let bytes = crate::model_file::read(&full, "npc model").ok()?;
-    let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+    let mut asset = match crate::model_file::load_mesh_asset(&full, &bytes) {
         Ok(a) => a,
         Err(e) => {
             viper::log!("model-replacement: npc model {full}: {e}");

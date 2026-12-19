@@ -44,40 +44,45 @@ use saved::SavedSwap;
 use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHandle, Vec3};
 
 mod activity;
+mod avatar_swap;
 mod body_packs;
 mod body_shape;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
+mod hide_original;
 mod fallback_d3d12;
 mod fallback_raster;
+mod fbx;
 mod lipsync;
 mod model_file;
 mod ped_names;
 mod ped_tex;
 mod protagonist_swap;
+mod rest_pose;
 mod saved;
 mod sga_flush;
 mod shader_restore;
 mod soldiers;
+mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.1";
+pub const MOD_VERSION: &str = "0.4.2-beta.22";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
 fn glb_error_reason(e: viper::glb::GlbError) -> &'static str {
     use viper::glb::GlbError;
     match e {
-        GlbError::TooShort => "file is truncated or incomplete (.glb/.vrm)",
-        GlbError::BadMagic => "not a binary .glb/.vrm file (re-export as .glb, not .fbx/.gltf)",
+        GlbError::TooShort => "file is truncated or incomplete (.glb/.vrm/.fbx)",
+        GlbError::BadMagic => "not a valid .glb/.vrm/.fbx file (expected glTF 2.0 GLB/VRM or Binary/ASCII FBX)",
         GlbError::UnsupportedVersion => "unsupported GLB version (needs glTF 2.0)",
         GlbError::MissingJsonChunk => "GLB is missing its JSON header chunk",
         GlbError::InvalidJson => "GLB JSON metadata is corrupt or invalid UTF-8",
         GlbError::MissingBinChunk => "GLB is missing its binary geometry buffer (re-export embedded .glb)",
         GlbError::UnsupportedCompression => "GLB uses Draco or meshopt compression (re-export uncompressed)",
-        GlbError::InvalidAccessor => "GLB has an unreadable mesh attribute or bufferView",
-        GlbError::EmptyMesh => "GLB contains no triangle geometry",
+        GlbError::InvalidAccessor => "mesh has an unreadable attribute, bufferView, or FBX array",
+        GlbError::EmptyMesh => "mesh file contains no triangle geometry",
     }
 }
 
@@ -215,12 +220,13 @@ fn jason_preset_items() -> Vec<Item> {
         .collect()
 }
 
-/// Configurable external `.glb` mesh options parsed from `viper.toml` or edited in the F8 menu.
+/// Configurable external `.glb` / `.vrm` / `.fbx` mesh options parsed from `viper.toml` or edited in the F8 menu.
 #[derive(Clone, Debug)]
 struct GlbDefaults {
     scale: f32,
     z_offset: f32,
     rig: AnimRig,
+    facing: avatar_swap::FacingMode,
     shadow_radius: Option<f32>,
     hide_original: bool,
     skip_in_vehicle: bool,
@@ -247,6 +253,7 @@ impl Default for GlbDefaults {
             scale: 1.0,
             z_offset: -1.0,
             rig: AnimRig::Humanoid6Bone,
+            facing: avatar_swap::FacingMode::Auto,
             shadow_radius: Some(0.62),
             hide_original: true,
             skip_in_vehicle: true,
@@ -532,6 +539,9 @@ struct VehicleTest {
 /// Consecutive settled in-game frames required before auto-applying external `.glb` / `.vrm`
 /// rules at launch (prevents premature buffer writes and D3D12 overlay submissions while loading).
 const LAUNCH_SETTLE_FRAMES: u32 = 15;
+/// Frames between an outfit change taking the in-game swap off and building it again (the new
+/// pieces stream in over a few frames).
+const NATIVE_REBUILD_WAIT_FRAMES: u32 = 30;
 
 /// Launch-readiness gate for external `.glb` / `.vrm` auto-application and overlay rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -592,11 +602,20 @@ struct FrontendState {
     /// toml `no_ragdoll`: the player never ragdolls (kept applied to whichever ped is the player).
     no_ragdoll: bool,
     keep_timer: u32,
+    avatar_swap: Option<avatar_swap::EnhancedAvatarSwap>,
     native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
     native_swap_bufs: Vec<(usize, &'static str)>,
     native_shader_guard: shader_restore::ShaderSlotGuard,
     native_swap_key: Option<(usize, String)>,
     native_swap_failed_ped: Option<usize>,
+    /// Frames to wait before building the in-game swap again after an outfit change took it off.
+    native_rebuild_wait: u32,
+    /// "Hide original entity" for a mesh drawn by the overlay renderer (or while the in-game build
+    /// is still pending): every body/clothing/hair piece of the player's ped is kept from drawing,
+    /// on top of the entity alpha (which left clothing pieces drawn).
+    overlay_hide: hide_original::HideOriginal,
+    /// The draw handler `overlay_hide` was applied on.
+    overlay_hide_dh: usize,
     native_tex_seq: u32,
     launch_gate: LaunchGate,
     facial: FacialController,
@@ -1202,10 +1221,10 @@ impl FrontendState {
                 v.glb = None;
                 return;
             };
-            let asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+            let asset = match model_file::load_mesh_asset(&full, &bytes) {
                 Ok(a) => a,
                 Err(e) => {
-                    viper::log!("model-replacement: vehicle glb parse failed: {e}");
+                    viper::log!("model-replacement: vehicle mesh parse failed: {e}");
                     v.glb = None;
                     return;
                 }
@@ -1437,7 +1456,7 @@ impl FrontendState {
                 let name = if self.primary_glb_label.is_empty() {
                     TR.f("label.glb_slot", &[("slot", &format!("{}", spec.slot))])
                 } else {
-                    self.primary_glb_label.clone()
+                    display_mesh_label(&self.primary_glb_label)
                 };
                 (
                     from_lbl,
@@ -1505,9 +1524,19 @@ impl FrontendState {
         })?;
 
         let slot = self.fallback_next_slot;
-        let (verts, tris, textures) = fallback_d3d12::register_glb_bytes(slot, &bytes).map_err(|e| {
+        let mut parsed = model_file::load_mesh_asset(&key, &bytes).map_err(|e| {
             viper::log!(
                 "model-replacement: failed to parse '{path}' ({} bytes) for D3D12 fallback: {e}",
+                bytes.len()
+            );
+            viper::Error::InvalidArgument(glb_error_reason(e))
+        })?;
+        if self.glb_opts.facing == avatar_swap::FacingMode::Auto && model_file::detect_vrm0_forward(&bytes) {
+            model_file::rotate_asset_y_180(&mut parsed);
+        }
+        let (verts, tris, textures) = fallback_d3d12::register_asset(slot, &parsed).map_err(|e| {
+            viper::log!(
+                "model-replacement: failed to register '{path}' ({} bytes) for D3D12 fallback: {e}",
                 bytes.len()
             );
             viper::Error::InvalidArgument(glb_error_reason(e))
@@ -1657,6 +1686,9 @@ impl FrontendState {
     }
 
     fn restore_native_swap(&mut self, g: &Game<'_>) {
+        if let Some(mut swap) = self.avatar_swap.take() {
+            swap.restore(g);
+        }
         if let Some(mut swap) = self.native_swap.take() {
             // Bypass viper::native_mesh's legacy ShaderTextureBackup::restore() and restore all
             // captured shader slots (with pinned streaming refs) BEFORE swap.restore() releases
@@ -1696,13 +1728,13 @@ impl FrontendState {
 
     fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
         if !self.prefer_native_mesh || !self.replacer.is_enabled() {
-            if self.native_swap.is_some() {
+            if self.avatar_swap.is_some() || self.native_swap.is_some() {
                 self.restore_native_swap(g);
             }
             return false;
         }
         if g.cutscene_active() {
-            return self.native_swap.is_some();
+            return self.avatar_swap.is_some() || self.native_swap.is_some();
         }
 
         let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
@@ -1712,7 +1744,7 @@ impl FrontendState {
                 (target.clone(), paths[0].clone(), opts.scale, opts.z_offset)
             }
             _ => {
-                if self.native_swap.is_some() {
+                if self.avatar_swap.is_some() || self.native_swap.is_some() {
                     self.restore_native_swap(g);
                 }
                 return false;
@@ -1726,7 +1758,7 @@ impl FrontendState {
             return false;
         };
         if !target.matches_model(cur_model, viper::EntityKind::Ped, None) {
-            if self.native_swap.is_some() {
+            if self.avatar_swap.is_some() || self.native_swap.is_some() {
                 self.restore_native_swap(g);
             }
             return false;
@@ -1737,6 +1769,27 @@ impl FrontendState {
         }
         let ped_ptr = dh;
 
+        if let Some(ref mut swap) = self.avatar_swap {
+            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
+                if swap.hosts_still_worn(dh) {
+                    swap.tick_textures(g, &me);
+                    return true;
+                }
+                // The outfit was rebuilt under the swap (a clothing change, a reload): the hosts
+                // now hold original clothing. Take the old swap off and build it again on the new
+                // outfit once it has streamed in.
+                viper::log!(
+                    "model-replacement: the character's outfit changed under '{}'; building the custom model again",
+                    display_mesh_label(&glb_path),
+                );
+                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+            }
+            self.restore_native_swap(g);
+        }
+        if self.native_rebuild_wait > 0 {
+            self.native_rebuild_wait -= 1;
+            return false;
+        }
         if let Some(ref mut swap) = self.native_swap {
             if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
                 swap.tick_texture(g);
@@ -1755,7 +1808,7 @@ impl FrontendState {
             self.native_swap_failed_ped = Some(ped_ptr);
             return false;
         };
-        let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+        let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
             Ok(a) => a,
             Err(e) => {
                 self.note_overlay(g, &glb_path, glb_error_reason(e));
@@ -1763,6 +1816,16 @@ impl FrontendState {
                 return false;
             }
         };
+        let blend_hints = model_file::extract_blend_hints(&full, &bytes);
+        let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
+        let facing = self.glb_opts.facing;
+        if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
+            model_file::rotate_asset_y_180(&mut asset);
+            viper::log!(
+                "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                display_mesh_label(&glb_path),
+            );
+        }
         let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
         viper::log!(
             "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
@@ -1795,49 +1858,62 @@ impl FrontendState {
             let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
             (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
         });
+        let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
+        // The swap install saves the ped's visibility as "original" and hides what it must
+        // itself: give it the real originals, not our pending-swap hide.
+        self.release_overlay_hide();
+        if use_multi {
+            match avatar_swap::EnhancedAvatarSwap::install(
+                g,
+                &me,
+                &asset,
+                &tex_name,
+                sidecar_baked,
+                &blend_hints,
+                facing,
+                is_vrm0,
+            ) {
+                Ok(swap) => {
+                    let _ = me.reset_alpha();
+                    scene3d::clear();
+                    let note = &swap.install_note;
+                    let fs = swap.flush_summary;
+                    viper::log!(
+                        "model-replacement: '{glb_path}' is built into the character's own mesh and follows the game's animation{} [ped_model={:#x} dh={:#x} hosts={:?} gpu_flush={} bufs={} range={} locked={} remade={}]",
+                        if note.is_empty() { String::new() } else { alloc::format!(" ({note})") },
+                        cur_model.hash(),
+                        dh,
+                        swap.hosts,
+                        fs.primary_path.label(),
+                        fs.total,
+                        fs.range_refreshed,
+                        fs.locked,
+                        fs.pieces_remade,
+                    );
+                    self.render_status = RenderStatus::InGame;
+                    self.avatar_swap = Some(swap);
+                    self.native_swap_key = Some((ped_ptr, glb_path));
+                    return true;
+                }
+                Err(why) => {
+                    self.activate_deferred_fallback(g, &target, &glb_path);
+                    self.note_overlay(g, &glb_path, &why);
+                    self.native_swap_failed_ped = Some(ped_ptr);
+                    return false;
+                }
+            }
+        }
         let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
         if sidecar_baked.is_some() {
             viper::dlog!("model-replacement: using baked texture {tex_path}");
         } else if !asset.materials.is_empty() {
-            // No `<stem>.tex` sidecar: decode the embedded `.glb` base-color texture from the
-            // material that covers the most triangles so the model keeps its UVs and texture
-            // instead of falling back to a flat vertex-colour palette.
-            let mut mat_tris = alloc::vec![0usize; asset.materials.len()];
-            for &mi in &asset.triangle_materials {
-                if let Some(slot) = mat_tris.get_mut(mi as usize) {
-                    *slot += 1;
-                }
-            }
-            let mut order: Vec<usize> = (0..asset.materials.len())
-                .filter(|&mi| asset.materials[mi].base_color_image.is_some())
-                .collect();
-            order.sort_by(|&a, &b| mat_tris[b].cmp(&mat_tris[a]).then_with(|| a.cmp(&b)));
-            for mi in order {
-                if let Some(ref img) = asset.materials[mi].base_color_image {
-                    if let Some(dec) = tex_decode::decode_image_rgba8(&img.bytes) {
-                        let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
-                        for px in &dec.pixels {
-                            rgba.extend_from_slice(px);
-                        }
-                        viper::log!(
-                            "model-replacement: decoded embedded texture {}x{} (material #{mi}, {} tris) for native_mesh",
-                            dec.width,
-                            dec.height,
-                            mat_tris[mi]
-                        );
-                        embedded_rgba = Some((dec.width, dec.height, rgba));
-                        break;
-                    }
-                }
-            }
+            let atlas = tex_atlas::build_material_atlas(&asset);
+            asset = atlas.asset;
+            embedded_rgba = atlas.diffuse;
         }
         let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
-        let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
-        let installed = if use_multi {
-            viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
-        } else {
-            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked)
-        };
+        let installed =
+            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked);
         match installed {
             Some(swap) => {
                 // Flush EVERY patched vertex & meshlet buffer through our unified write-lock +
@@ -1849,7 +1925,11 @@ impl FrontendState {
                     vec![swap.host_comp_idx]
                 };
                 let phase = if use_multi { "install_multi" } else { "install_single" };
-                let (bufs, _) = sga_flush::flush_ped_components(&me, &host_comps, phase);
+                let mut bufs = sga_flush::collect_ped_buffers(&me, &host_comps);
+                if swap.host_drw != 0 {
+                    sga_flush::collect_drawable_buffers(swap.host_drw, &mut bufs);
+                }
+                let flush_sum = sga_flush::flush_buffers(&bufs, phase);
                 self.native_swap_bufs = bufs;
 
                 // Capture & pin EVERY shader texture slot across swap.host_sgs BEFORE tick_texture
@@ -1863,8 +1943,16 @@ impl FrontendState {
                 scene3d::clear();
                 let note = viper::native_mesh::last_install_note();
                 viper::log!(
-                    "model-replacement: '{glb_path}' is built into the character's own mesh and follows the game's animation{}",
-                    if note.is_empty() { String::new() } else { alloc::format!(" ({note})") }
+                    "model-replacement: '{glb_path}' is built into the character's own mesh and follows the game's animation{} [ped_model={:#x} dh={:#x} hosts={:?} gpu_flush={} bufs={} range={} locked={} remade={}]",
+                    if note.is_empty() { String::new() } else { alloc::format!(" ({note})") },
+                    cur_model.hash(),
+                    dh,
+                    host_comps,
+                    flush_sum.primary_path.label(),
+                    flush_sum.total,
+                    flush_sum.range_refreshed,
+                    flush_sum.locked,
+                    flush_sum.pieces_remade,
                 );
                 self.render_status = RenderStatus::InGame;
                 self.native_swap = Some(swap);
@@ -1880,6 +1968,88 @@ impl FrontendState {
                 false
             }
         }
+    }
+
+    /// Undoes [`Self::tick_overlay_hide`]'s hide on the player's ped.
+    fn release_overlay_hide(&mut self) {
+        if self.overlay_hide.is_active() {
+            self.overlay_hide.restore(self.overlay_hide_dh);
+            viper::dlog!("model-replacement: original character shown again");
+        }
+        self.overlay_hide_dh = 0;
+    }
+
+    /// Whether "Hide original entity" applies to the player right now: a custom mesh rule on the
+    /// player (active in the replacer, or a ped `.glb` rule still waiting for its in-game build)
+    /// with `hide_original` on, the player alive and not in a vehicle the rule skips.
+    fn overlay_hide_wanted(&self, g: &Game<'_>, me: &viper::Ped<'_>) -> bool {
+        if !self.replacer.is_enabled() || g.cutscene_active() {
+            return false;
+        }
+        let Ok(model) = me.model() else { return false };
+        let my_handle = me.entity().handle().ok();
+        let target_hits = |t: &Target| match t {
+            Target::Entity(h) => my_handle == Some(*h),
+            _ => t.matches_model(model, viper::EntityKind::Ped, None),
+        };
+        let mut want: Option<(bool, bool)> = None; // (hide_original, skip_in_vehicle)
+        for rule in self.replacer.rules() {
+            let spec = match &rule.replacement {
+                Replacement::ExternalMesh(spec) => Some(spec),
+                Replacement::ExternalMeshPool(specs) => specs.first(),
+                Replacement::InGame { .. } => None,
+            };
+            if let Some(spec) = spec {
+                if target_hits(&rule.target) {
+                    want = Some((spec.hide_original, spec.skip_in_vehicle));
+                    break;
+                }
+            }
+        }
+        if want.is_none() {
+            if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
+                if !paths.is_empty() && target.targets_peds() && target_hits(target) {
+                    want = Some((opts.hide_original, opts.skip_in_vehicle));
+                }
+            }
+        }
+        let Some((hide, skip_in_vehicle)) = want else { return false };
+        if !hide || me.health().is_ok_and(|hp| hp <= 0) {
+            return false;
+        }
+        !(skip_in_vehicle && me.vehicle().ok().flatten().is_some())
+    }
+
+    /// "Hide original entity" while the custom mesh is drawn by the overlay renderer, or is still
+    /// waiting to be built into the character. The entity alpha the overlay sets does not hide
+    /// every clothing piece, so each body/clothing/hair component is kept from drawing too, every
+    /// frame (the game re-shows them when it rebuilds the outfit). The in-game build hides the
+    /// original pieces itself.
+    fn tick_overlay_hide(&mut self, g: &Game<'_>, native_active: bool) {
+        let me = match g.player() {
+            Ok(me) if !native_active => me,
+            _ => {
+                self.release_overlay_hide();
+                return;
+            }
+        };
+        if !self.overlay_hide_wanted(g, &me) {
+            self.release_overlay_hide();
+            return;
+        }
+        let dh = viper::native_mesh::ped_draw_handler(&me);
+        if dh == 0 {
+            return;
+        }
+        if dh != self.overlay_hide_dh {
+            // Another ped (a model change): the old one's render data is not ours any more.
+            if self.overlay_hide_dh != 0 {
+                self.overlay_hide.restore(self.overlay_hide_dh);
+            }
+            self.overlay_hide_dh = dh;
+            viper::log!("model-replacement: hiding the original character's body, clothes and hair");
+        }
+        self.overlay_hide.enforce(dh, &[]);
     }
 
     fn tick_facial(&mut self, g: &Game<'_>, dt: f32) {
@@ -2114,11 +2284,15 @@ pub fn register(m: &mut Mod) {
         play_jason: false,
         no_ragdoll: false,
         keep_timer: 0,
+        avatar_swap: None,
         native_swap: None,
         native_swap_bufs: Vec::new(),
         native_shader_guard: shader_restore::ShaderSlotGuard::default(),
         native_swap_key: None,
         native_swap_failed_ped: None,
+        native_rebuild_wait: 0,
+        overlay_hide: hide_original::HideOriginal::new(true),
+        overlay_hide_dh: 0,
         native_tex_seq: 0,
         launch_gate: LaunchGate::new(),
         facial,
@@ -2319,6 +2493,7 @@ pub fn register(m: &mut Mod) {
             } else if s.using_fallback_renderer {
                 fallback_d3d12::clear();
             }
+            s.tick_overlay_hide(g, native_active);
             s.tick_facial(g, dt);
             s.tick_body(g, dt);
             s.tick_debug_camera(g);
@@ -2340,6 +2515,7 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
+        s.release_overlay_hide();
         s.veh.restore_all();
         if let Some(cam) = s.veh.cam.take() {
             let _ = g.stop_rendering_cameras(0);
@@ -3786,6 +3962,9 @@ fn parse_glb_defaults(m: &mut Mod) -> GlbDefaults {
     if let Some(v) = m.setting("z_offset").and_then(parse_f32) {
         opts.z_offset = v.clamp(-10.0, 10.0);
     }
+    if let Some(f) = m.setting("facing") {
+        opts.facing = avatar_swap::FacingMode::parse(&f);
+    }
     if let Some(r) = m.setting("rig") {
         opts.rig = parse_rig(r);
         opts.skeleton = is_skeleton_rig(r);
@@ -3970,17 +4149,19 @@ fn discover_external_mesh_files() -> Vec<String> {
         folder.push('\\');
     }
     folder.push_str("mods\\models\\");
-    let wide: Vec<u16> = folder.encode_utf16().collect();
-    let wp = viper_rt::sys::WidePath::join(&[&wide], "");
-    let Some(entries) = viper_rt::sys::list_dir(&wp) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = entries
-        .into_iter()
-        .filter(|e| !e.is_dir && fallback_raster::has_external_mesh_extension(&e.name))
-        .map(|e| e.name)
-        .collect();
-    out.sort();
+    let mut out = body_packs::scan_external_model_files(&folder);
+    if out.is_empty() {
+        let wide: Vec<u16> = folder.encode_utf16().collect();
+        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
+        if let Some(entries) = viper_rt::sys::list_dir(&wp) {
+            out = entries
+                .into_iter()
+                .filter(|e| !e.is_dir && fallback_raster::has_external_mesh_extension(&e.name))
+                .map(|e| e.name)
+                .collect();
+            out.sort();
+        }
+    }
     out
 }
 
@@ -5055,6 +5236,12 @@ struct ReplaceMenu {
     shown_peds: Vec<(String, Model)>,
     shown_vehs: Vec<(String, Model)>,
     glb_files: Vec<String>,
+    /// Filtered custom mesh files currently displayed on [`PAGE_TO_GLB`].
+    shown_glb_files: Vec<String>,
+    /// Last marquee scroll tick timestamp (`ms`), step counter, and tracked selected row on [`PAGE_TO_GLB`].
+    glb_marquee_ms: u64,
+    glb_marquee_step: usize,
+    glb_marquee_row: usize,
     /// The Appearance Menu presets listed on [`PAGE_AM_PRESETS`].
     am_presets: Vec<AmPreset>,
     /// The characters found by [`PAGE_NEARBY`], closest first, and those shown (its search).
@@ -5085,7 +5272,7 @@ impl StagedTo {
         match self {
             StagedTo::InGame(m) => TR.f("label.in_game", &[("model", &model_label(*m))]),
             StagedTo::Preset(p) => TR.f("label.preset", &[("preset", &p.path)]),
-            StagedTo::Glb(f) => TR.f("label.glb", &[("file", f)]),
+            StagedTo::Glb(f) => TR.f("label.glb", &[("file", &display_mesh_label(f))]),
         }
     }
 }
@@ -5314,6 +5501,69 @@ fn am_preset_rows(presets: &[AmPreset]) -> Vec<Row> {
         .collect()
 }
 
+/// Strips absolute Windows/Unix prefixes from a discovered custom model path so the in-game menu
+/// displays ONLY a clean relative filename (e.g. `the Black Beast of Argh.vrm` or `props/apple.fbx`)
+/// instead of a garbled 90-character `C:\Users\%USERNAME%\AppData\Local\VIper\mods\models\...` path.
+pub(crate) fn display_mesh_label(stored_path: &str) -> String {
+    let norm = stored_path.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("mods/models/") {
+        let rel = &norm[idx + "mods/models/".len()..];
+        if !rel.is_empty() {
+            return String::from(rel);
+        }
+    }
+    match norm.rfind('/') {
+        Some(idx) if idx + 1 < norm.len() => String::from(&norm[idx + 1..]),
+        _ => norm,
+    }
+}
+
+/// Compact source folder hint shown in the bottom preview bar of the Custom Models menu.
+pub(crate) fn display_mesh_source_hint(stored_path: &str) -> &'static str {
+    let lower = stored_path.to_ascii_lowercase();
+    if lower.contains("appdata") {
+        "AppData\\VIper\\mods\\models"
+    } else if stored_path.contains('\\') || stored_path.contains('/') {
+        "runtime\\mods\\models"
+    } else {
+        "mods\\models"
+    }
+}
+
+/// Truncates `text` cleanly to at most `max_chars` characters with `"..."` so non-highlighted rows
+/// never overlap right-hand badges in the in-game menu.
+pub(crate) fn truncate_display_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars <= 3 {
+        return String::from(text);
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Smooth UTF-8-safe horizontal marquee window for a highlighted long model name (`max_chars` wide).
+/// Pauses for 4 ticks at index 0 so the start of the filename is immediately readable, then scrolls
+/// continuously across `"<name>   -   <name>"`.
+pub(crate) fn marquee_window(text: &str, max_chars: usize, step: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars == 0 {
+        return String::from(text);
+    }
+    const PAUSE_TICKS: usize = 4;
+    if step < PAUSE_TICKS {
+        return chars[..max_chars].iter().collect();
+    }
+    let sep: [char; 5] = [' ', ' ', '-', ' ', ' '];
+    let mut ring: Vec<char> = Vec::with_capacity(chars.len() + sep.len());
+    ring.extend_from_slice(&chars);
+    ring.extend_from_slice(&sep);
+    let len = ring.len();
+    let offset = (step - PAUSE_TICKS) % len;
+    (0..max_chars).map(|i| ring[(offset + i) % len]).collect()
+}
+
 impl ReplaceMenu {
     fn new(shared: Rc<RefCell<FrontendState>>) -> Self {
         Self {
@@ -5325,6 +5575,10 @@ impl ReplaceMenu {
             shown_peds: Vec::new(),
             shown_vehs: Vec::new(),
             glb_files: Vec::new(),
+            shown_glb_files: Vec::new(),
+            glb_marquee_ms: 0,
+            glb_marquee_step: 0,
+            glb_marquee_row: usize::MAX,
             am_presets: Vec::new(),
             nearby_all: Vec::new(),
             nearby: Vec::new(),
@@ -5574,9 +5828,9 @@ impl ReplaceMenu {
         let pending = self.staged_target.is_some() || self.staged_to.is_some();
         let cloth_lbl = clothing_summary(&s.primary_clothing());
         let glb_detail = format!(
-            "{:.2}x | z={:+.2} | {}",
+            "{:.2}x | {} | {}",
             s.glb_opts.scale,
-            s.glb_opts.z_offset,
+            s.glb_opts.facing.label(),
             rig_label(s.glb_opts.rig)
         );
         let active_tag = if s.replacer.active_mesh_instances() > 0 {
@@ -5611,7 +5865,7 @@ impl ReplaceMenu {
                 .detail(if s.primary_glb_label.is_empty() {
                     TR.t("label.browse_models")
                 } else {
-                    s.primary_glb_label.clone()
+                    truncate_display_label(&display_mesh_label(&s.primary_glb_label), 24)
                 })
                 .description(TR.t("main.glb_desc")),
             Row::submenu(TR.t("main.clothing")).detail(cloth_lbl).description(TR.t("main.clothing_desc")),
@@ -5660,6 +5914,9 @@ impl ReplaceMenu {
             Row::action("Restore Vanilla Body (All)")
                 .detail(format!("{} active", pd.active_slots))
                 .description("Restores all active Body Pack swaps back to retail GTA VI meshes."),
+            Row::action("Debug Overlay")
+                .detail(s.body_packs.debug_overlay.label())
+                .description("Cycles live 3D alignment overlay: Off -> Skeleton + Bounds (live bones + AABB + pelvis/head crosshairs) -> Vertex Cloud + Bones (host-colored vertex dots: cyan/lime/magenta/yellow)."),
             Row::action("Live Pack Diagnostics")
                 .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
                 .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
@@ -5713,6 +5970,9 @@ impl ReplaceMenu {
             }
         };
         let rows = vec![
+            Row::action("Apply to Current Player")
+                .detail(badge(body_packs::TargetSlot::CurrentPlayer))
+                .description("Applies this pack directly onto whichever character you are currently controlling (Lucia, Jason, Mandy, Vicki, or any character swap)."),
             Row::action("Apply to Lucia")
                 .detail(badge(body_packs::TargetSlot::Lucia))
                 .description("Applies this pack onto Lucia with automatic wardrobe-rebuild watchdog."),
@@ -5722,6 +5982,8 @@ impl ReplaceMenu {
             Row::action("Apply to Nearest NPC")
                 .detail(if s.body_packs.active_folder_for(body_packs::TargetSlot::NearestNpc) == Some(pack.folder_name.as_str()) { "ACTIVE" } else { "within 15m" })
                 .description("Applies this pack onto the nearest live NPC within 15 m."),
+            Row::action("Restore Current Player to Vanilla")
+                .description("Restores the current player's retail GTA VI body mesh."),
             Row::action("Restore Lucia to Vanilla")
                 .description("Restores Lucia's retail GTA VI body mesh."),
             Row::action("Restore Jason to Vanilla")
@@ -5770,8 +6032,7 @@ impl ReplaceMenu {
         Page::new(PAGE_TO_INGAME, TR.t("to_page.title"), rows)
     }
 
-    fn to_glb_page(&mut self) -> Page {
-        self.glb_files = discover_external_mesh_files();
+    fn build_glb_rows(&self, selected_row: Option<usize>, marquee_step: usize) -> Vec<Row> {
         let backend_badge = match &self.shared.borrow().render_status {
             RenderStatus::InGame => TR.t("glb.backend_ingame"),
             RenderStatus::Overlay(_) => TR.t("glb.backend_overlay"),
@@ -5779,24 +6040,44 @@ impl ReplaceMenu {
         };
         let backend_badge = backend_badge.as_str();
         let mut rows = vec![Row::action(TR.t("glb.rescan"))
-            .detail(TR.n("glb.files", cnt(self.glb_files.len()), &[("backend", backend_badge)]))
+            .detail(TR.n("glb.files", cnt(self.shown_glb_files.len()), &[("backend", backend_badge)]))
             .description(TR.t("glb.rescan_desc"))];
-        if self.glb_files.is_empty() {
+        if self.shown_glb_files.is_empty() {
             rows.push(Row::action(TR.t("glb.none")).description(TR.t("glb.none_desc")));
         } else {
-            for name in &self.glb_files {
-                let kind = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".vrm") {
+            const MAX_ROW_CHARS: usize = 26;
+            for (idx, stored_path) in self.shown_glb_files.iter().enumerate() {
+                let row_idx = idx + 1;
+                let clean = display_mesh_label(stored_path);
+                let src_hint = display_mesh_source_hint(stored_path);
+                let kind = if clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(".vrm") {
                     "VRM"
+                } else if clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(".fbx") {
+                    "FBX"
                 } else {
                     "GLB"
                 };
+                let label = if selected_row == Some(row_idx) {
+                    marquee_window(&clean, MAX_ROW_CHARS, marquee_step)
+                } else {
+                    truncate_display_label(&clean, MAX_ROW_CHARS)
+                };
                 rows.push(
-                    Row::action(name.clone())
-                        .detail(format!("{kind} ({backend_badge})"))
-                        .description(TR.t("glb.file_desc")),
+                    Row::action(label)
+                        .detail(kind)
+                        .description(format!("{clean}  [{kind} | {src_hint}] — {}", TR.t("glb.file_desc"))),
                 );
             }
         }
+        rows
+    }
+
+    fn to_glb_page(&mut self) -> Page {
+        self.glb_files = discover_external_mesh_files();
+        self.shown_glb_files = self.glb_files.clone();
+        self.glb_marquee_step = 0;
+        self.glb_marquee_row = usize::MAX;
+        let rows = self.build_glb_rows(None, 0);
         Page::new(PAGE_TO_GLB, TR.t("glb.title"), rows).with_search()
     }
 
@@ -5950,6 +6231,9 @@ impl ReplaceMenu {
                 Row::toggle(TR.t("glb_opts.skip_in_vehicle"), o.skip_in_vehicle)
                     .description(TR.t("glb_opts.skip_in_vehicle_desc")),
                 Row::toggle(TR.t("glb_opts.occlusion"), o.occlusion_cull).description(TR.t("glb_opts.occlusion_desc")),
+                Row::action(TR.t("glb_opts.facing"))
+                    .detail(o.facing.label())
+                    .description(TR.t("glb_opts.facing_desc")),
             ],
         )
     }
@@ -6071,9 +6355,9 @@ impl ReplaceMenu {
                 let full = replace::resolve_glb_path(file);
                 let bytes = model_file::read(&full, "native_mesh precheck").map_err(|e| match e {
                     viper_rt::sys::ReadError::NotFound => viper::Error::NotFound,
-                    viper_rt::sys::ReadError::TooBig { .. } => viper::Error::Refused("the .glb file is too big"),
+                    viper_rt::sys::ReadError::TooBig { .. } => viper::Error::Refused("the model file is too big"),
                 })?;
-                viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp)
+                model_file::load_mesh_asset(&full, &bytes)
                     .map_err(|e| viper::Error::InvalidArgument(glb_error_reason(e)))?;
                 None
             }
@@ -6090,7 +6374,7 @@ impl ReplaceMenu {
         s.replacer.set_enabled(g, true);
         drop(s);
         self.refresh_main(menu);
-        g.notify(&TR.f("notify.external_mesh", &[("file", file)]))
+        g.notify(&TR.f("notify.external_mesh", &[("file", &display_mesh_label(file))]))
     }
 
     fn set_clothing(&mut self, g: &Game<'_>, clothing: ForcedClothing) {
@@ -6120,6 +6404,32 @@ impl MenuHandler for ReplaceMenu {
         let row = menu.page().filter(|p| p.id == PAGE_NEARBY).map(|p| p.selected());
         if row.is_some() || self.highlight.is_some() {
             self.update_highlight(g, row);
+        }
+        // Smooth horizontal marquee scrolling for long highlighted custom model names on `PAGE_TO_GLB`.
+        if let Some(sel) = menu.page().filter(|p| p.id == PAGE_TO_GLB).map(|p| p.selected()) {
+            let now = g.now_ms();
+            let row_changed = sel != self.glb_marquee_row;
+            let needs_scroll = sel >= 1
+                && self
+                    .shown_glb_files
+                    .get(sel - 1)
+                    .is_some_and(|p| display_mesh_label(p).chars().count() > 26);
+            if row_changed {
+                self.glb_marquee_row = sel;
+                self.glb_marquee_step = 0;
+                self.glb_marquee_ms = now;
+                let rows = self.build_glb_rows(Some(sel), 0);
+                if let Some(pg) = menu.page_mut() {
+                    pg.set_rows(rows);
+                }
+            } else if needs_scroll && now.saturating_sub(self.glb_marquee_ms) >= 260 {
+                self.glb_marquee_ms = now;
+                self.glb_marquee_step = self.glb_marquee_step.wrapping_add(1);
+                let rows = self.build_glb_rows(Some(sel), self.glb_marquee_step);
+                if let Some(pg) = menu.page_mut() {
+                    pg.set_rows(rows);
+                }
+            }
         }
     }
 
@@ -6221,11 +6531,15 @@ impl MenuHandler for ReplaceMenu {
                         let _ = g.notify("Restored vanilla meshes for all Body Packs");
                     }
                     3 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_debug_overlay();
+                        let _ = g.notify(&format!("Body Pack Debug Overlay: {}", next.label()));
+                    }
+                    4 => {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
                     }
-                    r if r >= 4 => {
-                        let idx = r - 4;
+                    r if r >= 5 => {
+                        let idx = r - 5;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -6244,18 +6558,23 @@ impl MenuHandler for ReplaceMenu {
                 let msg = {
                     let mut s = self.shared.borrow_mut();
                     match row {
-                        0 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia),
-                        1 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Jason),
-                        2 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::NearestNpc),
-                        3 => {
+                        0 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::CurrentPlayer),
+                        1 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia),
+                        2 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Jason),
+                        3 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::NearestNpc),
+                        4 => {
+                            s.body_packs.clear_slot(body_packs::TargetSlot::CurrentPlayer);
+                            Ok(String::from("Restored Current Player to vanilla"))
+                        }
+                        5 => {
                             s.body_packs.clear_slot(body_packs::TargetSlot::Lucia);
                             Ok(String::from("Restored Lucia to vanilla"))
                         }
-                        4 => {
+                        6 => {
                             s.body_packs.clear_slot(body_packs::TargetSlot::Jason);
                             Ok(String::from("Restored Jason to vanilla"))
                         }
-                        5 => {
+                        7 => {
                             s.body_packs.clear_slot(body_packs::TargetSlot::NearestNpc);
                             Ok(String::from("Restored Nearest NPC to vanilla"))
                         }
@@ -6263,8 +6582,14 @@ impl MenuHandler for ReplaceMenu {
                     }
                 };
                 match msg {
-                    Ok(m) if !m.is_empty() => { let _ = g.notify(&m); }
-                    Err(e) => { let _ = g.notify(&format!("Body pack error: {e}")); }
+                    Ok(m) if !m.is_empty() => {
+                        viper::log!("body_packs: {m}");
+                        let _ = g.notify(&m);
+                    }
+                    Err(e) => {
+                        viper::log!("body_packs: error: {e}");
+                        let _ = g.notify(&format!("Body pack error: {e}"));
+                    }
                     _ => {}
                 }
                 if let Some(p) = menu.page_mut() {
@@ -6445,14 +6770,29 @@ impl MenuHandler for ReplaceMenu {
                 }
             }
 
-            // External .glb / .vrm picker
+            // External .glb / .vrm / .fbx picker (clean filenames + live search + marquee scroll)
+            Event::Search { page: PAGE_TO_GLB, text } => {
+                let q = text.trim().to_ascii_lowercase();
+                self.shown_glb_files = self
+                    .glb_files
+                    .iter()
+                    .filter(|p| q.is_empty() || display_mesh_label(p).to_ascii_lowercase().contains(&q))
+                    .cloned()
+                    .collect();
+                self.glb_marquee_step = 0;
+                self.glb_marquee_row = usize::MAX;
+                let rows = self.build_glb_rows(None, 0);
+                if let Some(pg) = menu.page_mut() {
+                    pg.set_rows(rows);
+                }
+            }
             Event::Selected { page: PAGE_TO_GLB, row } => {
                 if row == 0 {
                     let p = self.to_glb_page();
                     if let Some(cur) = menu.page_mut() {
                         *cur = p;
                     }
-                } else if let Some(file) = self.glb_files.get(row - 1).cloned() {
+                } else if let Some(file) = self.shown_glb_files.get(row - 1).cloned() {
                     self.stage_to(g, menu, StagedTo::Glb(file));
                 }
             }
@@ -6597,6 +6937,15 @@ impl MenuHandler for ReplaceMenu {
                                 .unwrap_or(1);
                             s.glb_opts.shadow_radius = SHADOW_STEPS[idx];
                         }
+                        7 => {
+                            let next = s.glb_opts.facing.next();
+                            s.glb_opts.facing = next;
+                            // Re-apply active native avatar swap immediately so the new Facing yaw
+                            // takes effect live on-screen!
+                            s.restore_native_swap(g);
+                            s.native_swap_failed_ped = None;
+                            let _ = g.notify(&format!("External mesh facing: {}", next.label()));
+                        }
                         _ => {}
                     }
                     s.sync_glb_opts_to_primary();
@@ -6604,6 +6953,7 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(p) = menu.page_mut() {
                     *p = self.glb_opts_page();
                 }
+                self.refresh_main(menu);
             }
             Event::Toggled { page: PAGE_GLB_OPTS, row, on } => {
                 {
@@ -6808,6 +7158,35 @@ mod tests {
             Some(vec![String::from("hero.VRM"), String::from("sidekick.glb")])
         );
         assert_eq!(parse_glb_target("mandy"), None);
+    }
+
+    #[test]
+    fn custom_model_display_strips_full_paths_and_scrolls_long_names_with_marquee() {
+        assert_eq!(
+            display_mesh_label(r"C:\Users\%USERNAME%\AppData\Local\VIper\mods\models\the Black Beast of Argh.vrm"),
+            "the Black Beast of Argh.vrm"
+        );
+        assert_eq!(
+            display_mesh_label(r"C:\Games\GTA6\mods\models\props\apple.fbx"),
+            "props/apple.fbx"
+        );
+        assert_eq!(display_mesh_label("Nardoragon.glb"), "Nardoragon.glb");
+        assert_eq!(
+            display_mesh_source_hint(r"C:\Users\%USERNAME%\AppData\Local\VIper\mods\models\x.vrm"),
+            "AppData\\VIper\\mods\\models"
+        );
+        assert_eq!(truncate_display_label("short.vrm", 26), "short.vrm");
+        assert_eq!(
+            truncate_display_label("the_Black_Beast_of_Argh_Ultimate_Edition.vrm", 20),
+            "the_Black_Beast_o..."
+        );
+        // Marquee pauses 4 ticks at start, then scrolls 1 char per tick without panicking on UTF-8!
+        let long = "the Black Beast of Argh.vrm";
+        assert_eq!(marquee_window(long, 12, 0), "the Black Be");
+        assert_eq!(marquee_window(long, 12, 3), "the Black Be");
+        assert_eq!(marquee_window(long, 12, 4), "the Black Be");
+        assert_eq!(marquee_window(long, 12, 5), "he Black Bea");
+        assert_eq!(marquee_window("short.vrm", 26, 99), "short.vrm");
     }
 
     #[test]

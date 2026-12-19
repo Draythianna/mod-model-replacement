@@ -53,7 +53,7 @@ pub const fn select_backend(host_scene3d_available: bool) -> RendererBackend {
     }
 }
 
-/// Returns `true` if `name` has a `.glb` or `.vrm` extension (case-insensitive).
+/// Returns `true` if `name` has a `.glb`, `.vrm`, or `.fbx` extension (case-insensitive).
 #[inline]
 pub fn has_external_mesh_extension(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -61,7 +61,9 @@ pub fn has_external_mesh_extension(name: &str) -> bool {
         return false;
     }
     let tail = &bytes[bytes.len() - 4..];
-    tail.eq_ignore_ascii_case(b".glb") || tail.eq_ignore_ascii_case(b".vrm")
+    tail.eq_ignore_ascii_case(b".glb")
+        || tail.eq_ignore_ascii_case(b".vrm")
+        || tail.eq_ignore_ascii_case(b".fbx")
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -173,6 +175,7 @@ impl RasterMesh {
     /// Parses a binary `.glb` or `.vrm` buffer (glTF 2.0 JSON + BIN chunks), grounds & centers
     /// the geometry, decodes embedded PNG/JPEG `baseColorTexture`s, and performs UV-preserving
     /// watertight voxel welding if the mesh exceeds [`MAX_RASTER_TRIS`].
+    #[allow(dead_code)]
     pub fn from_glb_bytes(bytes: &[u8]) -> Result<Self, GlbError> {
         let asset = GlbAsset::from_bytes_with_coords(bytes, CoordSystem::GltfYUp)?;
         Self::from_glb_asset(&asset)
@@ -685,6 +688,35 @@ fn clip_triangle_near(tri: [ClipVert; 3], out: &mut [ClipVert; 4]) -> usize {
     count
 }
 
+/// A 3D world-space debug line segment for the Body Packs alignment overlay.
+#[derive(Clone, Copy, Debug)]
+pub struct DebugOverlayLine {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub rgba: [u8; 4],
+}
+
+/// A 3D world-space debug vertex/joint dot (`radius` in pixels, 1..=6).
+#[derive(Clone, Copy, Debug)]
+pub struct DebugOverlayDot {
+    pub pos: [f32; 3],
+    pub radius: u8,
+    pub rgba: [u8; 4],
+}
+
+/// Snapshot of 3D debug lines and color-coded vertex/bone dots projected onto the live backbuffer.
+#[derive(Clone, Debug, Default)]
+pub struct DebugOverlayData {
+    pub lines: Vec<DebugOverlayLine>,
+    pub dots: Vec<DebugOverlayDot>,
+}
+
+impl DebugOverlayData {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.dots.is_empty()
+    }
+}
+
 impl Rasterizer {
     pub const fn new() -> Self {
         Self {
@@ -1131,6 +1163,152 @@ impl Rasterizer {
             height: bh,
         })
     }
+
+    /// Projects and rasterizes 3D skeleton lines + color-coded vertex/joint dots into a tightly
+    /// cropped screen-space region (or overlays them on top of an already-rendered `existing` region).
+    pub fn render_debug_overlay(
+        &mut self,
+        cam: &SceneCamera,
+        overlay: &DebugOverlayData,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<RasterRegion> {
+        if overlay.is_empty() || screen_w == 0 || screen_h == 0 {
+            return None;
+        }
+        let mut proj_lines: Vec<([f32; 3], [f32; 3], [u8; 4])> = Vec::with_capacity(overlay.lines.len());
+        let mut proj_dots: Vec<([f32; 3], i32, [u8; 4])> = Vec::with_capacity(overlay.dots.len());
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        let sw_f = screen_w as f32;
+        let sh_f = screen_h as f32;
+
+        let mut include = |sx: f32, sy: f32, pad: f32| {
+            if sx.is_finite() && sy.is_finite() && sx >= -64.0 && sx <= sw_f + 64.0 && sy >= -64.0 && sy <= sh_f + 64.0 {
+                min_x = min_x.min(sx - pad);
+                min_y = min_y.min(sy - pad);
+                max_x = max_x.max(sx + pad);
+                max_y = max_y.max(sy + pad);
+            }
+        };
+
+        for l in &overlay.lines {
+            if let (Some(pa), Some(pb)) = (
+                project_world_to_screen(cam, l.a, screen_w, screen_h),
+                project_world_to_screen(cam, l.b, screen_w, screen_h),
+            ) {
+                include(pa[0], pa[1], 2.0);
+                include(pb[0], pb[1], 2.0);
+                proj_lines.push((pa, pb, l.rgba));
+            }
+        }
+        for d in &overlay.dots {
+            if let Some(p) = project_world_to_screen(cam, d.pos, screen_w, screen_h) {
+                let r = (d.radius as i32).clamp(1, 6);
+                include(p[0], p[1], r as f32 + 1.0);
+                proj_dots.push((p, r, d.rgba));
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+        let x0 = (floor_f32(min_x) - 4.0).max(0.0) as u32;
+        let y0 = (floor_f32(min_y) - 4.0).max(0.0) as u32;
+        let x1 = (ceil_f32(max_x) + 4.0).min(sw_f).max(0.0) as u32;
+        let y1 = (ceil_f32(max_y) + 4.0).min(sh_f).max(0.0) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut bx = x0;
+        let mut by = y0;
+        let mut bw = x1 - x0;
+        let mut bh = y1 - y0;
+        if bw > MAX_BBOX_W {
+            bx += (bw - MAX_BBOX_W) / 2;
+            bw = MAX_BBOX_W;
+        }
+        if bh > MAX_BBOX_H {
+            by += (bh - MAX_BBOX_H) / 2;
+            bh = MAX_BBOX_H;
+        }
+        let bw_i = bw as i32;
+        let bh_i = bh as i32;
+        let bw_u = bw as usize;
+        let total = bw_u * (bh as usize);
+        self.pixels.clear();
+        self.pixels.resize(total, [0, 0, 0, 0]);
+        self.depth.clear();
+        self.depth.resize(total, f32::INFINITY);
+
+        let mut drew_any = false;
+        let bx_i = bx as i32;
+        let by_i = by as i32;
+
+        // 1. Draw bone/bound lines (2px thick Bresenham for crisp visibility in screenshots).
+        for &(pa, pb, rgba) in &proj_lines {
+            let x0 = (pa[0] as i32) - bx_i;
+            let y0 = (pa[1] as i32) - by_i;
+            let x1 = (pb[0] as i32) - bx_i;
+            let y1 = (pb[1] as i32) - by_i;
+            let dx = (x1 - x0).abs();
+            let dy = (y1 - y0).abs();
+            let steps = dx.max(dy).clamp(1, 2048);
+            let z = pa[2].min(pb[2]);
+            for s in 0..=steps {
+                let t = (s as f32) / (steps as f32);
+                let px = x0 + ((x1 - x0) as f32 * t) as i32;
+                let py = y0 + ((y1 - y0) as f32 * t) as i32;
+                for oy in 0..=1 {
+                    for ox in 0..=1 {
+                        let cx = px + ox;
+                        let cy = py + oy;
+                        if cx >= 0 && cx < bw_i && cy >= 0 && cy < bh_i {
+                            let idx = (cy as usize) * bw_u + (cx as usize);
+                            if z < self.depth[idx] {
+                                self.depth[idx] = z;
+                                self.pixels[idx] = rgba;
+                                drew_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Draw vertex & bone joint dots on top of lines.
+        for &(p, r, rgba) in &proj_dots {
+            let cx0 = (p[0] as i32) - bx_i;
+            let cy0 = (p[1] as i32) - by_i;
+            let z = (p[2] - 0.01).max(0.01);
+            for oy in -r..=r {
+                let cy = cy0 + oy;
+                if cy < 0 || cy >= bh_i {
+                    continue;
+                }
+                let row = (cy as usize) * bw_u;
+                for ox in -r..=r {
+                    let cx = cx0 + ox;
+                    if cx >= 0 && cx < bw_i {
+                        let idx = row + (cx as usize);
+                        if z < self.depth[idx] {
+                            self.depth[idx] = z;
+                            self.pixels[idx] = rgba;
+                            drew_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        drew_any.then_some(RasterRegion {
+            x: bx,
+            y: by,
+            width: bw,
+            height: bh,
+        })
+    }
 }
 
 fn lighting_for_time(time_hr: f32) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
@@ -1525,6 +1703,8 @@ mod tests {
         assert_eq!(select_backend(false), RendererBackend::BuiltinD3d12Fallback);
         assert!(has_external_mesh_extension("the Black Beast of Argh.glb"));
         assert!(has_external_mesh_extension("Avatar.VRM"));
+        assert!(has_external_mesh_extension("apple.fbx"));
+        assert!(has_external_mesh_extension("Character.FBX"));
         assert!(!has_external_mesh_extension("model.obj"));
     }
 
@@ -2027,5 +2207,40 @@ mod tests {
             region.width,
             region.height
         );
+    }
+
+    #[test]
+    fn debug_overlay_projects_and_rasterizes_bones_and_color_coded_vertices() {
+        let cam = SceneCamera {
+            pos: [0.0, -3.0, 1.0],
+            fov_deg: 55.0,
+            right: [1.0, 0.0, 0.0],
+            time_hr: 12.0,
+            forward: [0.0, 1.0, 0.0],
+            fog_density: 0.0,
+            up: [0.0, 0.0, 1.0],
+            sun_elev: 0.0,
+        };
+        let overlay = DebugOverlayData {
+            lines: vec![
+                DebugOverlayLine { a: [0.0, 0.0, 0.5], b: [0.0, 0.0, 1.5], rgba: [0, 255, 128, 255] },
+                DebugOverlayLine { a: [-0.4, 0.0, 1.2], b: [0.4, 0.0, 1.2], rgba: [255, 255, 0, 255] },
+            ],
+            dots: vec![
+                DebugOverlayDot { pos: [0.0, 0.0, 1.0], radius: 2, rgba: [0, 255, 255, 255] },
+                DebugOverlayDot { pos: [0.2, 0.0, 0.8], radius: 2, rgba: [255, 80, 255, 255] },
+                // Behind camera: safely skipped without affecting bbox
+                DebugOverlayDot { pos: [0.0, -5.0, 1.0], radius: 3, rgba: [255, 0, 0, 255] },
+            ],
+        };
+        let mut rast = Rasterizer::new();
+        let reg = rast
+            .render_debug_overlay(&cam, &overlay, 1280, 720)
+            .expect("debug overlay must produce a visible cropped region");
+        let drawn = rast.depth.iter().filter(|d| d.is_finite()).count();
+        assert!(drawn > 50, "expected >50 rasterized debug pixels, got {drawn}");
+        assert!(reg.width > 10 && reg.height > 10);
+        // Empty overlay returns None cleanly
+        assert!(rast.render_debug_overlay(&cam, &DebugOverlayData::default(), 1280, 720).is_none());
     }
 }

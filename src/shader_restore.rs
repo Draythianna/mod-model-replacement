@@ -32,12 +32,36 @@ const HASH_ALT_DIFFUSE: u32 = native_mesh::HASH_ALT_DIFFUSE;
 pub const STREAMING_REF_TAG: u64 = 0x8000_0000_0000_0000;
 pub const STREAMING_REF_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
-/// All ped sampler variable hashes overwritten by `NativePedMeshSwap::tick_texture`.
-pub const PED_SAMPLER_HASHES: [u32; 4] = [
+/// Extra ped detail / micro-bump / SSS / skin / dirt / wear overlay sampler hashes neutralized
+/// on custom `.glb` / `.vrm` swaps so host clothing weave and skin pores never bleed through.
+pub const HASH_DETAIL_TEX: u32 = 0x7C00_55B9;
+pub const HASH_DETAIL_BUMP: u32 = 0x0CD2_7763;
+pub const HASH_ZERO_OVERLAYS: [u32; 7] = [
+    0x12F4_EBEB,
+    0x0814_A7FC,
+    0x127E_25E2, // bound from *(row + 0x48) alongside 0x0814_A7FC in SETTER_RVA 0x0029_3C10
+    0x5078_6037,
+    0xF758_9342,
+    0x7190_CD19,
+    0xCDB6_A6B5,
+];
+
+/// All ped sampler variable hashes overwritten by native mesh / body-pack texture binding
+/// (diffuse, bump, spec, alt-diffuse/SHINE_2, detail, detail-bump, and 7 skin/wrinkle/dirt masks).
+pub const PED_SAMPLER_HASHES: [u32; 13] = [
     HASH_DIFFUSE_TEX,
     HASH_BUMP_TEX,
     HASH_SPEC_TEX,
     HASH_ALT_DIFFUSE,
+    HASH_DETAIL_TEX,
+    HASH_DETAIL_BUMP,
+    0x12F4_EBEB,
+    0x0814_A7FC,
+    0x127E_25E2,
+    0x5078_6037,
+    0xF758_9342,
+    0x7190_CD19,
+    0xCDB6_A6B5,
 ];
 
 #[inline]
