@@ -65,6 +65,21 @@ struct RdLayout {
 }
 
 impl RdLayout {
+    /// The layout from plain reads (no checks): only for a render data the handler holds now,
+    /// compared against a layout that [`Self::read`] validated.
+    fn read_plain(rdp: usize) -> Self {
+        let count = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_COMPONENTS);
+        Self {
+            rdp,
+            count,
+            main: unsafe { rd::<usize>(rdp + RD_COMP_ENTRIES_MAIN) },
+            main_count: (unsafe { rd::<u32>(rdp + RD_MAIN_TABLE_COUNT) } as usize).min(count),
+            render: unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) },
+            render_count: (unsafe { rd::<u32>(rdp + RD_RENDER_TABLE_COUNT) } as usize).min(count),
+            meta: unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) },
+        }
+    }
+
     fn read(rdp: usize) -> Option<Self> {
         if !readable(rdp, 0x400) {
             return None;
@@ -85,6 +100,14 @@ impl RdLayout {
             render_count,
             meta: if ok(meta, count, META_STRIDE) { meta } else { 0 },
         })
+    }
+}
+
+impl RdLayout {
+    /// Same table addresses and counts as `validated`. A table [`Self::read`] found unreadable is
+    /// stored as 0, so it never matches a plain read and is checked again each frame (rare).
+    fn same_tables(&self, validated: &RdLayout) -> bool {
+        *self == *validated
     }
 }
 
@@ -146,8 +169,17 @@ impl HideOriginal {
         self.rds.retain(|h| rds.contains(&h.layout.rdp));
         let mut writes = 0usize;
         for rdp in rds {
-            let Some(layout) = RdLayout::read(rdp) else {
-                continue;
+            // Unchanged tables since they were validated: no per-frame system calls (each is tens
+            // of microseconds under VODKA/LARP). A changed table is validated again.
+            let known = self.rds.iter().find(|h| h.layout.rdp == rdp).map(|h| h.layout);
+            let layout = match known {
+                Some(k) if RdLayout::read_plain(rdp).same_tables(&k) => k,
+                _ => {
+                    let Some(l) = RdLayout::read(rdp) else {
+                        continue;
+                    };
+                    l
+                }
             };
             let idx = match self.rds.iter().position(|h| h.layout.rdp == rdp) {
                 Some(i) if self.rds[i].layout == layout => i,

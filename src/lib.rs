@@ -69,6 +69,19 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
+/// Adds MR's whole per-frame callback time to the upkeep summary when the frame ends.
+struct FramePerfGuard(u64);
+
+impl Drop for FramePerfGuard {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let us = viper_rt::sys::now_us().saturating_sub(self.0);
+        avatar_swap::MR_FRAME_US.fetch_add(us, Relaxed);
+        avatar_swap::MR_FRAME_MAX.fetch_max(us, Relaxed);
+        avatar_swap::MR_FRAMES.fetch_add(1, Relaxed);
+    }
+}
+
 pub const MOD_VERSION: &str = "0.4.2-beta.36";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
@@ -2582,6 +2595,8 @@ pub fn register(m: &mut Mod) {
         let mut probed_native = false;
         let mut probe_delay = 3.0f32;
         g.every(0, move |g| {
+            let frame_t0 = viper_rt::sys::now_us();
+            let _frame_perf = FramePerfGuard(frame_t0);
             let mut s = tick.borrow_mut();
             let dt = 1.0 / 60.0;
             if !probed_native {

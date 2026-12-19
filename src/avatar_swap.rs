@@ -1373,6 +1373,11 @@ pub struct EnhancedAvatarSwap {
     slot_cache: SlotCache,
     /// Per-frame texture upkeep timing, logged every 10 s.
     upkeep_perf: UpkeepPerf,
+    last_walk_ms: u64,
+    /// Skin-table sync gate: the tables' pointers last seen, when it last ran, whether it wrote.
+    skin_sync_sig: Vec<(usize, [u64; 3])>,
+    skin_sync_ms: u64,
+    skin_sync_wrote: bool,
     /// Host mask already reported as having had the game's alternate drawable suppressed.
     alt_logged: usize,
     shader_guard: ShaderSlotGuard,
@@ -1534,36 +1539,62 @@ impl SlotCache {
     }
 }
 
-/// Per-frame texture upkeep cost, summarised every 10 s.
+/// Per-frame upkeep cost, summarised every 10 s: the every-frame part (hide, hair, skin tables),
+/// the texture walk (twice a second) with its rebinds, and MR's whole frame callback.
 #[derive(Default)]
 pub(crate) struct UpkeepPerf {
     since_ms: u64,
     frames: u32,
-    total_us: u64,
-    max_us: u64,
+    frame_us: u64,
+    frame_max: u64,
+    walks: u32,
+    walk_us: u64,
+    walk_max: u64,
     rebinds: u32,
+    rebind_us: u64,
 }
 
+/// MR's whole per-frame callback (`lib.rs`), for the same summary.
+pub(crate) static MR_FRAME_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static MR_FRAME_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static MR_FRAMES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl UpkeepPerf {
-    /// Adds one frame; every 10 s returns a summary line and starts over.
-    pub(crate) fn record(&mut self, now_ms: u64, us: u64, rebinds: u32) -> Option<alloc::string::String> {
+    /// Adds one frame (and a walk when it ran); every 10 s returns a summary line.
+    pub(crate) fn record(&mut self, now_ms: u64, frame_us: u64, walk: Option<(u64, u32, u64)>) -> Option<alloc::string::String> {
+        use core::sync::atomic::Ordering::Relaxed;
         if self.since_ms == 0 {
             self.since_ms = now_ms;
         }
         self.frames += 1;
-        self.total_us += us;
-        self.max_us = self.max_us.max(us);
-        self.rebinds += rebinds;
+        self.frame_us += frame_us;
+        self.frame_max = self.frame_max.max(frame_us);
+        if let Some((w, rb, rb_us)) = walk {
+            self.walks += 1;
+            self.walk_us += w;
+            self.walk_max = self.walk_max.max(w);
+            self.rebinds += rb;
+            self.rebind_us += rb_us;
+        }
         if now_ms.saturating_sub(self.since_ms) < 10_000 {
             return None;
         }
+        let mr_n = MR_FRAMES.swap(0, Relaxed).max(1) as u64;
+        let mr_sum = MR_FRAME_US.swap(0, Relaxed);
+        let mr_max = MR_FRAME_MAX.swap(0, Relaxed);
         let line = alloc::format!(
-            "{} frames in {} s: avg {} us, max {} us, {} rebind(s)",
+            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us",
             self.frames,
             now_ms.saturating_sub(self.since_ms) / 1000,
-            self.total_us / self.frames.max(1) as u64,
-            self.max_us,
+            self.frame_us / self.frames.max(1) as u64,
+            self.frame_max,
+            self.walks,
+            self.walk_us / self.walks.max(1) as u64,
+            self.walk_max,
             self.rebinds,
+            self.rebind_us,
+            mr_sum / mr_n,
+            mr_max,
         );
         *self = Self { since_ms: now_ms, ..Self::default() };
         Some(line)
@@ -3677,6 +3708,10 @@ impl EnhancedAvatarSwap {
             hide_logged: false,
             slot_cache: SlotCache::default(),
             upkeep_perf: UpkeepPerf::default(),
+            last_walk_ms: 0,
+            skin_sync_sig: Vec::new(),
+            skin_sync_ms: 0,
+            skin_sync_wrote: false,
             alt_logged: 0,
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
@@ -3802,6 +3837,7 @@ impl EnhancedAvatarSwap {
     /// protection (neutralizing Jason's fabric weave, micro-bump, SHINE_2, and skin/dirt overlays),
     /// keeps strand hair (`smhGroom`) hidden, and maintains bindings against RAGE9's HD streamer!
     pub fn tick_textures(&mut self, g: &Game<'_>, ped: &Ped<'_>) {
+        let t_start = viper_rt::sys::now_us();
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
@@ -3835,12 +3871,10 @@ impl EnhancedAvatarSwap {
                 // Snapshot the hosts' alternate-drawable list heads here, on the game thread, with
                 // checked reads; the render-thread hook only compares values.
                 for &rdp in &rds {
-                    if !viper::native_vehicle::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
-                        continue;
-                    }
+                    // Live render data's own table: plain reads (no per-frame system calls).
                     let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
                     let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-                    if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
+                    if !plausible(ep) {
                         continue;
                     }
                     for &h in &self.hosts {
@@ -3861,13 +3895,29 @@ impl EnhancedAvatarSwap {
                     );
                 }
             }
+            // `rds` come from the live draw handler: plain reads of their fields, no system
+            // call per field (each is tens of microseconds under VODKA/LARP).
             let same_rd_now = dh_now == self.dh
                 && rds.contains(&self.rd_ptr)
-                && viper::native_vehicle::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
                 && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+            // The skin-table sync (compare-before-write) runs when the tables moved, after it
+            // last wrote, and otherwise four times a second.
+            let now_sync = g.now_ms();
+            let skin_sig: Vec<(usize, [u64; 3])> = rds
+                .iter()
+                .map(|&r| (r, unsafe { [rd::<u64>(r + 0xA8), rd::<u64>(r + 0xB0), rd::<u64>(r + 0xB8)] }))
+                .collect();
+            let skin_sync_due = skin_sig != self.skin_sync_sig
+                || self.skin_sync_wrote
+                || now_sync.saturating_sub(self.skin_sync_ms) >= 250;
+            if skin_sync_due {
+                self.skin_sync_sig = skin_sig;
+                self.skin_sync_ms = now_sync;
+                self.skin_sync_wrote = false;
+            }
             let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
             for &rdp in &rds {
-                if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+                {
                     unsafe {
                         let cur = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
                         if cur != [0, 0] {
@@ -3878,7 +3928,7 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 }
-                if same_rd_now && !self.gpu_skin_specs.is_empty() {
+                if same_rd_now && skin_sync_due && !self.gpu_skin_specs.is_empty() {
                     self.absorb_game_rebuild(rdp);
                     let _ = unsafe {
                         grow_rd_active_bones_for_specs(
@@ -3913,10 +3963,12 @@ impl EnhancedAvatarSwap {
                 }
             }
             if !remap_flush.is_empty() {
+                self.skin_sync_wrote = true;
                 let _ = sga_flush::flush_buffers(&remap_flush, "avatar_remap_resync");
             }
         }
 
+        let t_a = viper_rt::sys::now_us();
         let Some(rt) = self.pending_diffuse else {
             self.tex_bound = true;
             return;
@@ -3974,6 +4026,14 @@ impl EnhancedAvatarSwap {
         }
 
         // Maintain bindings if RAGE9's HD texture streamer overwrote any live host shader slot!
+        // Twice a second, not every frame: every check of a pointer is a system call, and under
+        // VODKA/LARP each costs tens of microseconds (beta.36: 4-14 ms per frame, CrAcKy).
+        let now_ms = g.now_ms();
+        if now_ms.saturating_sub(self.last_walk_ms) < 500 {
+            self.log_upkeep(now_ms, t_a.saturating_sub(t_start), None);
+            return;
+        }
+        self.last_walk_ms = now_ms;
         if !self.is_live() {
             return;
         }
@@ -3991,6 +4051,7 @@ impl EnhancedAvatarSwap {
         // (CrAcKy, beta.28-34: read of -1 in grcEffectVars_LookupVar from tick_textures).
         let upkeep_t0 = viper_rt::sys::now_us();
         let mut rebinds = 0u32;
+        let mut rebind_us = 0u64;
         let mut live_sgs: Vec<usize> = Vec::new();
         for rdp in render_data_ptrs(dh) {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
@@ -4059,6 +4120,7 @@ impl EnhancedAvatarSwap {
                 }
             }
             if drifted {
+                let t_rb = viper_rt::sys::now_us();
                 let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                     (
                         aux(self.pending_bump),
@@ -4084,9 +4146,15 @@ impl EnhancedAvatarSwap {
                 let _ = self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
                 self.shader_guard.snapshot_bound();
                 rebinds += 1;
+                rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
             }
         }
-        if let Some(line) = self.upkeep_perf.record(g.now_ms(), viper_rt::sys::now_us().saturating_sub(upkeep_t0), rebinds) {
+        let walk_us = viper_rt::sys::now_us().saturating_sub(upkeep_t0);
+        self.log_upkeep(now_ms, t_a.saturating_sub(t_start), Some((walk_us, rebinds, rebind_us)));
+    }
+
+    fn log_upkeep(&mut self, now_ms: u64, frame_us: u64, walk: Option<(u64, u32, u64)>) {
+        if let Some(line) = self.upkeep_perf.record(now_ms, frame_us, walk) {
             viper::log!("model-replacement: texture upkeep {line}");
         }
     }
