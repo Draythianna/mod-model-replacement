@@ -70,6 +70,16 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
+/// Times one step of the frame callback into phase `$i` (`live_ptrs::PHASE_US`).
+macro_rules! ph {
+    ($i:expr, $e:expr) => {{
+        let t0 = viper_rt::sys::now_us();
+        let r = $e;
+        crate::live_ptrs::phase($i, viper_rt::sys::now_us().saturating_sub(t0));
+        r
+    }};
+}
+
 /// Adds MR's whole per-frame callback time to the upkeep summary when the frame ends.
 struct FramePerfGuard(u64);
 
@@ -83,7 +93,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.2";
+pub const MOD_VERSION: &str = "0.4.3-beta.1";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2619,16 +2629,16 @@ pub fn register(m: &mut Mod) {
                     }
                 }
             }
-            s.tick_vehicle(g);
-            s.protagonist.tick(g);
-            s.tick_player_keep(g);
-            s.tick_parked(g, dt);
-            s.tick_rule_models(g, dt);
-            s.tick_entity_swap(g);
-            s.tick_swaps(g);
-            s.tick_lipsync(g);
-            s.npcs.tick(g);
-            s.body_packs.tick(g);
+            ph!(0, s.tick_vehicle(g));
+            ph!(1, s.protagonist.tick(g));
+            ph!(2, s.tick_player_keep(g));
+            ph!(3, s.tick_parked(g, dt));
+            ph!(4, s.tick_rule_models(g, dt));
+            ph!(5, s.tick_entity_swap(g));
+            ph!(6, s.tick_swaps(g));
+            ph!(7, s.tick_lipsync(g));
+            ph!(8, s.npcs.tick(g));
+            ph!(9, s.body_packs.tick(g));
             s.skin_probe.tick(g);
             for note in model_file::take_notes() {
                 let _ = g.notify(&note);
@@ -2663,13 +2673,16 @@ pub fn register(m: &mut Mod) {
                 }
                 s.first_toml_poll = false;
             }
+            let gate_t0 = viper_rt::sys::now_us();
             let (has_live_ped, has_components) = match g.player() {
                 Ok(me) => {
                     let dh = crate::live_ptrs::ped_draw_handler(&me);
-                    let comps = if dh != 0 {
+                    // Only until the gate opens (it ignores this afterwards): the framework walks
+                    // every component with checked reads, ~60 system calls a frame under VODKA.
+                    let comps = if dh != 0 && !s.launch_gate.ready {
                         !viper::native_mesh::ped_component_drawables(&me).is_empty()
                     } else {
-                        false
+                        dh != 0
                     };
                     (dh != 0, comps)
                 }
@@ -2681,8 +2694,9 @@ pub fn register(m: &mut Mod) {
                 has_live_ped,
                 has_components,
             );
+            crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
             let native_active = if world_settled {
-                s.tick_native_mesh(g)
+                ph!(11, s.tick_native_mesh(g))
             } else {
                 false
             };
@@ -2709,15 +2723,15 @@ pub fn register(m: &mut Mod) {
                         fallback_d3d12::clear();
                     }
                 } else {
-                    s.replacer.tick(g, dt);
+                    ph!(12, s.replacer.tick(g, dt));
                 }
             } else if s.using_fallback_renderer {
                 fallback_d3d12::clear();
             }
-            s.tick_overlay_hide(g, native_active);
-            s.tick_strip_clothes(g, native_active);
-            s.tick_facial(g, dt);
-            s.tick_body(g, dt);
+            ph!(13, s.tick_overlay_hide(g, native_active));
+            ph!(13, s.tick_strip_clothes(g, native_active));
+            ph!(14, s.tick_facial(g, dt));
+            ph!(14, s.tick_body(g, dt));
             s.tick_debug_camera(g);
             Ok(Flow::Continue)
         });

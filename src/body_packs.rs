@@ -4811,7 +4811,7 @@ fn tick_swap_textures(
     };
     // Compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`):
     // 0 writes when intact; immediately re-syncs + flushes `a8` if RAGE9 rebuilds the remap!
-    let trusted = skin_sig == swap.skin_sync_sig && now_ms.saturating_sub(swap.skin_check_ms) < 2000;
+    let trusted = skin_sig == swap.skin_sync_sig && now_ms.saturating_sub(swap.skin_check_ms) < 10_000;
     if skin_sync_due {
         if !trusted {
             swap.skin_check_ms = now_ms;

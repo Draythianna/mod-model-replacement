@@ -1355,6 +1355,19 @@ pub struct EnhancedAvatarSwap {
     entries_ptr: usize,
     parts: Vec<HostPatch>,
     saved_meta: Vec<(usize, [u8; 16])>,
+    /// Kept every frame on the hosts' `RD_META_ARRAY` entries (the game rewrites them when it
+    /// rebuilds the outfit, e.g. a rifle holstered on the back: the garment's material state with
+    /// its body-cull cutouts came back and punched holes in the model, CrAcKy): the lender's
+    /// material words on borrowing hosts and no draw-skip bits.
+    meta_lender: Option<usize>,
+    meta_borrowed: Vec<usize>,
+    /// The lender's material words (`+0x00..+0x08`) as they were at install.
+    meta_m01: Option<[u8; 8]>,
+    /// The lender's per-component material block (`*(dh + 0x5C0) + comp * 0x80`) at the first
+    /// texture walk, and the last differing copy logged (diagnostic for the holes after a rifle
+    /// is holstered: does the game change the block the hosts borrow?).
+    lender_block0: Option<[u8; 0x80]>,
+    lender_block_logged: Option<[u8; 0x80]>,
     saved_bucket_masks: Vec<(usize, [u32; 4])>,
     saved_hidden_masks: Vec<(usize, [u32; 2])>,
     saved_comp_flags: Vec<(usize, u8)>,
@@ -1612,7 +1625,7 @@ impl UpkeepPerf {
         let mr_sum = MR_FRAME_US.swap(0, Relaxed);
         let mr_max = MR_FRAME_MAX.swap(0, Relaxed);
         let line = alloc::format!(
-            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us; memory checks {} ({}/frame) {}",
+            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us; memory checks {} ({}/frame) {}; top phases {}",
             self.frames,
             now_ms.saturating_sub(self.since_ms) / 1000,
             self.frame_us / self.frames.max(1) as u64,
@@ -1627,6 +1640,7 @@ impl UpkeepPerf {
             checks,
             checks as u64 / mr_n,
             crate::live_ptrs::take_check_sites(),
+            crate::live_ptrs::take_top_phases(),
         );
         *self = Self { since_ms: now_ms, ..Self::default() };
         Some(line)
@@ -3416,6 +3430,8 @@ impl EnhancedAvatarSwap {
         let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
         // Per-built-part effective shader group (`Some(lender_sg)` if borrowed, else `None`).
         let mut borrowed_sg_for_comp: Vec<(usize, usize)> = Vec::new();
+        // The lender's material words at install, kept on every host afterwards.
+        let mut install_m01: Option<[u8; 8]> = None;
 
         for b in &built_parts {
             let cand = &cands[b.ci];
@@ -3541,6 +3557,9 @@ impl EnhancedAvatarSwap {
                     let l_m01: Option<[u8; 8]> = lender.and_then(|l| {
                         (l.comp_idx < cc).then(|| unsafe { rd::<[u8; 8]>(meta_arr + l.comp_idx * 16) })
                     });
+                    if install_m01.is_none() {
+                        install_m01 = l_m01;
+                    }
                     for ci in 0..cc {
                         let dst = meta_arr + ci * 16;
                         let cur = unsafe { rd::<[u8; 16]>(dst) };
@@ -3715,6 +3734,11 @@ impl EnhancedAvatarSwap {
             entries_ptr,
             parts,
             saved_meta,
+            meta_lender: lender.map(|l| l.comp_idx),
+            meta_borrowed: borrowed_sg_for_comp.iter().map(|&(c, _)| c).collect(),
+            meta_m01: install_m01,
+            lender_block0: None,
+            lender_block_logged: None,
             saved_bucket_masks,
             saved_hidden_masks,
             saved_comp_flags,
@@ -3760,6 +3784,77 @@ impl EnhancedAvatarSwap {
 
     pub fn is_live(&self) -> bool {
         !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+    }
+
+    /// Logs when the lender's material block differs from its first-seen copy (byte ranges), once
+    /// per new state. `dh` is the live handler (plain reads).
+    fn watch_lender_block(&mut self, dh: usize) {
+        let Some(l) = self.meta_lender else { return };
+        let base = unsafe { rd::<usize>(dh + 0x5C0) };
+        if !plausible(base) {
+            return;
+        }
+        let cur = unsafe { rd::<[u8; 0x80]>(base + l * 0x80) };
+        let Some(first) = self.lender_block0 else {
+            self.lender_block0 = Some(cur);
+            return;
+        };
+        if cur == first || self.lender_block_logged == Some(cur) {
+            return;
+        }
+        self.lender_block_logged = Some(cur);
+        let mut ranges: Vec<String> = Vec::new();
+        let mut k = 0;
+        while k < 0x80 {
+            if cur[k] != first[k] {
+                let start = k;
+                while k < 0x80 && cur[k] != first[k] {
+                    k += 1;
+                }
+                ranges.push(format!("+{start:#x}..+{k:#x}"));
+            } else {
+                k += 1;
+            }
+        }
+        viper::log!(
+            "model-replacement: the lender piece comp[{l}]'s material block changed since the custom model went on: bytes {ranges:?} (first {:02x?} now {:02x?})",
+            &first[..],
+            &cur[..],
+        );
+    }
+
+    /// Puts the hosts' `RD_META_ARRAY` entries of live render data `rdp` back to what the install
+    /// set (plain reads; a write only when the game changed them): the lender's material words on
+    /// borrowing hosts, draw-skip bits clear, LOD 0 visible.
+    fn keep_host_meta(&mut self, rdp: usize) {
+        let ma = unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) };
+        let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+        if !plausible(ma) {
+            return;
+        }
+        // The install-time lender words, for the borrowing hosts and the lender itself (a rebuild
+        // gives the lender a fresh garment state too).
+        let l_m01 = self.meta_m01;
+        let mut fixed = 0usize;
+        for &h in &self.hosts {
+            if h >= cc {
+                continue;
+            }
+            let dst = ma + h * 16;
+            let cur = unsafe { rd::<[u8; 16]>(dst) };
+            let uses_lender = self.meta_borrowed.contains(&h) || self.meta_lender == Some(h);
+            let want = sanitize_ped_meta_entry(cur, if uses_lender { l_m01 } else { None });
+            if want != cur {
+                if !self.saved_meta.iter().any(|&(a, _)| a == dst) {
+                    self.saved_meta.push((dst, cur));
+                }
+                unsafe { wr::<[u8; 16]>(dst, want) };
+                fixed += 1;
+            }
+        }
+        if fixed > 0 {
+            viper::log!("model-replacement: the game reset the material state of {fixed} piece(s) carrying the custom model (outfit rebuilt); set back");
+        }
     }
 
     /// Every host component of the live handler `dh` still holds the drawable we built into (plain
@@ -3960,8 +4055,8 @@ impl EnhancedAvatarSwap {
             let skin_sync_due = skin_sig != self.skin_sync_sig
                 || self.skin_sync_wrote
                 || now_sync.saturating_sub(self.skin_sync_ms) >= 2000;
-            // Same tables as a checked run less than 2 s ago: no system call per buffer check.
-            let trusted = skin_sig == self.skin_sync_sig && now_sync.saturating_sub(self.skin_check_ms) < 2000;
+            // Same tables as a checked run less than 10 s ago: no system call per buffer check.
+            let trusted = skin_sig == self.skin_sync_sig && now_sync.saturating_sub(self.skin_check_ms) < 10_000;
             SKIN_TRUST.store(skin_sync_due && trusted, core::sync::atomic::Ordering::Relaxed);
             if skin_sync_due {
                 if !trusted {
@@ -3984,6 +4079,7 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 }
+                self.keep_host_meta(rdp);
                 if same_rd_now && skin_sync_due && !self.gpu_skin_specs.is_empty() {
                     self.absorb_game_rebuild(rdp);
                     let _ = unsafe {
@@ -4100,6 +4196,7 @@ impl EnhancedAvatarSwap {
         if !live {
             return;
         }
+        self.watch_lender_block(dh_walk);
         let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
             return;
         };

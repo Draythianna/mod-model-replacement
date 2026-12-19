@@ -122,3 +122,26 @@ pub(crate) fn render_data_ptrs(dh: usize) -> Vec<usize> {
     RD_CACHE[i][4].store(out.get(1).copied().unwrap_or(0), Relaxed);
     out
 }
+
+/// MR's frame callback split by phase (`lib.rs`), microseconds since the last summary.
+pub(crate) static PHASE_US: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+pub(crate) const PHASE_NAMES: [&str; 16] = [
+    "vehicle", "protagonist", "player_keep", "parked", "rule_models", "entity_swap", "swaps", "lipsync",
+    "npcs", "body_packs", "gate", "native_mesh", "replacer", "hides", "facial_body", "other",
+];
+
+/// Adds `us` to phase `i`.
+pub(crate) fn phase(i: usize, us: u64) {
+    PHASE_US[i.min(15)].fetch_add(us as usize, Relaxed);
+}
+
+/// The three costliest phases since the last call (`name Nus`), and starts over.
+pub(crate) fn take_top_phases() -> alloc::string::String {
+    let mut v: Vec<(usize, usize)> = (0..16).map(|i| (PHASE_US[i].swap(0, Relaxed), i)).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = alloc::string::String::new();
+    for &(us, i) in v.iter().take(3).filter(|x| x.0 > 0) {
+        let _ = core::fmt::write(&mut out, format_args!("{} {}us ", PHASE_NAMES[i], us));
+    }
+    out
+}

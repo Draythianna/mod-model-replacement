@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.3-beta.1
+
+- **Fixed (likely): holes in the custom model (belly, hips) once a long gun has been on the back (reported by CrAcKy with screenshots: fine with the gun in hand the first time, broken after the first holster) (`src/avatar_swap.rs`).** Holstering makes the game rebuild the outfit, and the rebuild rewrites the material state (`RD_META_ARRAY`) of the pieces carrying the custom model back to their garments' own (with the garment's body cutouts and draw-skip bits). MR set those entries once at install only. Now it keeps them every frame (plain reads, a write only when the game changed them): the lender's install-time material words on every host, draw-skip bits clear, LOD 0 visible. Seen on our test: "the game reset the material state of 4 piece(s) ... set back" at every holster. Also logs when the lender piece's material block changes (diagnostic).
+- **Fixed: about 4 ms of MR work every frame with a custom model under VODKA (CrAcKy's beta.37 log: MR frame total 5.4 ms, of which only 0.3 ms in the texture upkeep) (`src/lib.rs`).** The launch gate asked the framework every frame whether the player has outfit pieces, which walks every component with checked reads (about 60 system calls a frame). The answer is only needed until the gate opens; afterwards it is no longer asked.
+- **Changed: the full (checked) skin-table re-check runs every 10 s instead of every 2 s** while the tables keep the same pointers (a pointer change still re-checks at once).
+- **Added: MR's frame cost by phase in the perf line** (`top phases ...`: the three costliest steps of the frame callback over the last 10 s).
+
 ## v0.4.2
 
 Stable release of the 0.4.2 betas (beta.1 to beta.38; the code is beta.38's). Thanks to bobinson, CrAcKy and Anna (Draythianna) for testing every round.
