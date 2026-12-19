@@ -4939,7 +4939,11 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         let folder = folder.trim().trim_matches('"');
         if !folder.is_empty() && s.bp_apply_done.as_deref() != Some(folder) {
             s.body_packs.ensure_scanned();
-            if let Some(idx) = s.body_packs.packs().iter().position(|p| p.folder_name == folder) {
+            let idx = s.body_packs.packs().iter().position(|p| p.folder_name == folder).or_else(|| {
+                let dir = alloc::format!("{}body_packs\\{folder}", mods_folder().unwrap_or_default());
+                s.body_packs.add_pack_dir(&dir, folder)
+            });
+            if let Some(idx) = idx {
                 let r = s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia);
                 viper::log!("body_packs: bp_apply '{folder}' -> {:?}", r);
                 s.bp_apply_done = Some(alloc::string::String::from(folder));

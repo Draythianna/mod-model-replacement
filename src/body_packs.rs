@@ -5081,6 +5081,14 @@ impl BodyPackManager {
         &self.packs
     }
 
+    /// Test only (`bp_apply`): adds the pack in `dir` when the scan did not find it (a game folder
+    /// at a drive root, as the Mac test host has, is not a scan root).
+    pub fn add_pack_dir(&mut self, dir: &str, folder: &str) -> Option<usize> {
+        let pack = try_load_pack_dir(dir, folder)?;
+        self.packs.push(pack);
+        Some(self.packs.len() - 1)
+    }
+
     pub fn active_folder_for(&self, slot: TargetSlot) -> Option<&str> {
         self.slots[slot.index()].as_ref().map(|s| s.pack_folder.as_str())
     }
