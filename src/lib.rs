@@ -93,7 +93,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.1";
+pub const MOD_VERSION: &str = "0.4.3-beta.2";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -4968,6 +4968,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
                 s.bp_apply_done = Some(alloc::string::String::from(raw));
             }
         }
+    }
+    if let Some(b) = get_bool("strip_tattoos") {
+        ped_tex::STRIP_TATTOOS.store(b, core::sync::atomic::Ordering::Relaxed);
+        viper::log!("model-replacement: strip_tattoos {} (test switch: tattoo buffer on the custom model's pieces {})", if b { "on" } else { "off" }, if b { "emptied" } else { "as the game sets it" });
     }
     if let Some(v) = get("shader_ab") {
         avatar_swap::SHADER_AB_NONSKIN.store(v.trim().eq_ignore_ascii_case("nonskin"), core::sync::atomic::Ordering::Relaxed);

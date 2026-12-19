@@ -4,7 +4,7 @@
 //! shader. Its three calls are redirected here: the original runs, then the textures of the
 //! character a swapped component shows are set on top.
 
-use core::sync::atomic::{AtomicUsize, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::Relaxed};
 
 const SETTER_RVA: u32 = 0x0029_3C10;
 /// `grmShaderGroup` texture-by-name setter: (texture, group, name hash).
@@ -406,6 +406,16 @@ type SetTex = unsafe extern "C" fn(usize, usize, u64) -> usize;
 type MatSetup = unsafe extern "C" fn(usize, usize, usize, u32, u8) -> usize;
 type GetComp = unsafe extern "C" fn(usize, u8, *mut usize, *mut usize, *mut u8, *mut u8) -> usize;
 type BindGlobalTex = unsafe extern "C" fn(usize) -> usize;
+/// `PedDraw_BindCompBufferGlobal` (`0x144E2F970`): binds global shader buffer `0x2737F80B` from a
+/// `{ptr, count}` entry, or the game's empty default when the entry is empty.
+type BindCompBuffer = unsafe extern "C" fn(*const u64);
+const BIND_COMP_BUFFER_RVA: usize = 0x04E2_F970;
+
+/// Test switch `strip_tattoos` (default off): while a custom model or body pack piece draws,
+/// bind the game's empty default for the per-ped buffer `PedDraw_SetupComponentMaterial` takes
+/// from `dh + 0x880` (the strongest candidate for the tattoos showing on custom models; the
+/// skin shader's own texture slots are all MR's already).
+pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(false);
 
 /// Pure decision helper for `get_comp_hook`'s pack LOD-0 pinning & borrowed-SG override:
 /// returns `Some(target_sg_or_zero)` iff `entry`'s live `(hd_drw, hd_sg)` matches an active entry.
@@ -671,6 +681,14 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                         let clear_global_mask: BindGlobalTex =
                             unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
                         let _ = unsafe { clear_global_mask(0) };
+                        if STRIP_TATTOOS.load(Relaxed) {
+                            // Test switch: the piece's per-ped buffer (global 0x2737F80B, from
+                            // `dh + 0x880`) back to the game's empty default.
+                            let bind_buf: BindCompBuffer =
+                                unsafe { core::mem::transmute(base + BIND_COMP_BUFFER_RVA) };
+                            let empty = [0u64; 2];
+                            unsafe { bind_buf(empty.as_ptr()) };
+                        }
                     }
                     return r;
                 }

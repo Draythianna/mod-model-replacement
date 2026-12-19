@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.3-beta.2
+
+- **Added (test switch, off by default): `strip_tattoos`** in `mods/viper_model_replacement.toml` under `[mod]` (`src/ped_tex.rs`). Jason's tattoos showed on custom models as dark patches (reported by CrAcKy). GTA VI has no `CLEAR_PED_DECORATIONS`, and every texture slot of the pieces' skin shader already holds MR's own textures, so the tattoos come in another way. With the switch on, while a piece carrying a custom model (or body pack) draws, MR binds the game's empty default for the per-ped buffer the game's material setup takes from the draw handler (global `0x2737F80B`, `dh + 0x880`), the strongest candidate. It is live: change the file while playing and compare. Kept off until a tester confirms it removes the tattoos and nothing else.
+
 ## v0.4.3-beta.1
 
 - **Fixed (likely): holes in the custom model (belly, hips) once a long gun has been on the back (reported by CrAcKy with screenshots: fine with the gun in hand the first time, broken after the first holster) (`src/avatar_swap.rs`).** Holstering makes the game rebuild the outfit, and the rebuild rewrites the material state (`RD_META_ARRAY`) of the pieces carrying the custom model back to their garments' own (with the garment's body cutouts and draw-skip bits). MR set those entries once at install only. Now it keeps them every frame (plain reads, a write only when the game changed them): the lender's install-time material words on every host, draw-skip bits clear, LOD 0 visible. Seen on our test: "the game reset the material state of 4 piece(s) ... set back" at every holster. Also logs when the lender piece's material block changes (diagnostic).
