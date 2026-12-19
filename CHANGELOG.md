@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2-beta.36
+
+- **Fixed: the game dropped to 0-1 fps once a custom .glb model was on, since beta.35 (reported by CrAcKy) (`src/avatar_swap.rs`).** beta.35's crash fix looked every texture slot up with fully checked reads, every frame: each read asked the system whether the memory is readable, about 50 such calls per shader and frame, and under VODKA/LARP that call is slow. Now each shader's slots are looked up once (checked) and reused while the shader keeps the same effect; the per-frame walk is back to beta.34's cost and still only touches shader groups the character draws with (the long-gun crash fix stays: 10 holster cycles with the Nardoragon base, no crash). The per-frame check also only keeps groups bound that MR bound at install.
+- **Added: the texture upkeep's cost in the log every 10 s** (`model-replacement: texture upkeep ... avg/max us, rebinds`).
+
 ## 0.4.2-beta.35
 
 - **Fixed: crash a few seconds after a long gun goes on the back (or any other in-place outfit rebuild) with a custom .glb model (reported by CrAcKy, beta.22 to beta.34) (`src/avatar_swap.rs`, `src/body_packs.rs`, `src/shader_restore.rs`, `src/shader_dump.rs`).**
