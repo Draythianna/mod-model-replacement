@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2-beta.38
+
+- **Fixed: 1 fps once a body pack is applied (reported by bobinson on beta.37) (`src/body_packs.rs`, `src/live_ptrs.rs`).** beta.37 took the slow memory checks out of the custom-model path only. The body-pack upkeep (ten times a second) still checked every texture slot, outfit table and buffer through the system, which is slow under VODKA/LARP. It now does what the custom-model path does: texture check twice a second with sampler slots looked up once per shader, skin-table sync when the tables move, plain reads of the live tables, the outfit signature and the "pack still in place" check without system calls while the outfit is unchanged.
+- **Changed: the player's draw handler and render data are read once and re-checked only when they change** (`src/live_ptrs.rs`), for every per-frame path; the skin-table fallback check runs every 2 s.
+- **Added: memory checks per frame in the perf lines** (`texture upkeep` / `body_packs: upkeep`; steady state on our test: 0-1 per frame, from the 2 s skin-table check), and a `body_packs: upkeep` line every 10 s.
+- **Added (test only):** `bp_apply = "<pack folder>[:player]"` applies a body pack from the config file (for automated tests; no key, nothing happens).
+
 ## 0.4.2-beta.37
 
 - **Fixed: still low fps with a custom .glb model on beta.36 (reported by CrAcKy: texture upkeep 4-14 ms a frame, 9-10 s stalls when the game rebuilt the outfit) (`src/avatar_swap.rs`, `src/hide_original.rs`, `src/shader_restore.rs`).** Under VODKA/LARP every "is this memory readable" check is a slow system call, and MR still made dozens of them every frame. Now: the texture check runs twice a second instead of every frame, the skin-table sync runs when the game moved those tables (or after it wrote, else four times a second), the hide-original and alternate-drawable reads of the live tables are plain reads once the tables were checked, and re-binding after an outfit rebuild no longer checks every slot through the system (one shader-guard snapshot per pass, the game's own variable lookup for groups the character draws with).
