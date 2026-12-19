@@ -62,12 +62,13 @@ mod protagonist_swap;
 mod rest_pose;
 mod saved;
 mod sga_flush;
+mod shader_dump;
 mod shader_restore;
 mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.32";
+pub const MOD_VERSION: &str = "0.4.2-beta.33";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.

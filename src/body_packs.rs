@@ -1151,13 +1151,24 @@ pub(crate) fn recompute_smooth_normals_welded(
     }
 }
 
+/// A flat normal that reads flat whichever way the shader unpacks it: XYZ from RGB, XY from RG, or
+/// XY from AG (DXT5nm-style, X in alpha). `[128, 128, 255, 255]` put X = +1 under the AG packing,
+/// tipping every normal sideways.
+pub(crate) const FLAT_NORMAL_RGBA: [u8; 4] = [128, 128, 255, 128];
+/// The neutral for skin/wrinkle/dirt/SHINE_2 mask slots: zero in every channel, alpha included
+/// (alpha 255 is "full" for a mask that keeps its weight there).
+pub(crate) const ZERO_MASK_RGBA: [u8; 4] = [0, 0, 0, 0];
+
 /// Most retail head vertices read when looking for its lower neck ring.
 const NECK_MAX_HEAD_VERTS: usize = 40_000;
 /// Horizontal reach around the neck axis for both neck rings (m).
 const NECK_RADIUS: f32 = 0.10;
 /// The pack's top ring may sit this far below / above the retail ring (m).
-const NECK_SEARCH_BELOW: f32 = 0.08;
+/// (12 cm since packs without the VaM neck open at the torso top, below the old 8 cm window.)
+const NECK_SEARCH_BELOW: f32 = 0.12;
 const NECK_SEARCH_ABOVE: f32 = 0.06;
+/// The pack's open ring may be this much wider than the retail neck (a torso-top opening).
+const NECK_PACK_RADIUS_FACTOR: f32 = 1.3;
 /// The pack's top ring: open-edge vertices within this height of the highest one (m).
 const NECK_RING_BAND: f32 = 0.015;
 /// A ring vertex further than this from its retail target means the meshes don't match: no snap.
@@ -1355,7 +1366,7 @@ pub(crate) fn snap_neck_ring(
     let in_zone = |p: [f32; 3]| {
         p[2] > z_min - NECK_SEARCH_BELOW
             && p[2] < z_min + NECK_SEARCH_ABOVE
-            && hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * 1.1)
+            && hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR)
     };
     let mut ring_v: Vec<u32> = Vec::new();
     for (&(a, b), &c) in &edges {
@@ -1382,7 +1393,12 @@ pub(crate) fn snap_neck_ring(
         }
     }
     if ring_v.len() < 6 {
-        return Err(String::from("no open neck ring found on the pack"));
+        return Err(format!(
+            "no open neck ring found on the pack within {:.0} cm below / {:.0} cm above the retail neck edge and {:.0} cm of the neck axis",
+            NECK_SEARCH_BELOW * 100.0,
+            NECK_SEARCH_ABOVE * 100.0,
+            NECK_RADIUS * NECK_PACK_RADIUS_FACTOR * 100.0,
+        ));
     }
 
     // 3. Targets for the ring, refusing a mismatch.
@@ -2265,6 +2281,8 @@ struct PedPackSwap {
     debug_uv_active: bool,
     /// [`TEX_DEBUG_GEN`] these textures were bound for.
     tex_debug_gen: u32,
+    /// The retail head piece whose material block the body pieces borrow (Hybrid).
+    mat_lender_comp: Option<usize>,
     shader_guard: ShaderSlotGuard,
     comp_guard: Option<PedComponentGuard>,
     tex_backup: ShaderTextureBackup,
@@ -4347,6 +4365,7 @@ fn install_pack_on_ped(
         was_simplified,
         debug_uv_active: false,
         tex_debug_gen: TEX_DEBUG_GEN.load(core::sync::atomic::Ordering::Relaxed),
+        mat_lender_comp,
         shader_guard,
         comp_guard,
         tex_backup: ShaderTextureBackup::default(),
@@ -4408,6 +4427,42 @@ fn bind_all_pack_textures_on_sg(
         );
     }
     total
+}
+
+/// Logs, once per bind, what the pack's body pieces are shaded with next to the retail skin piece
+/// (the head kept in Hybrid): each shader's float parameters and each piece's material block.
+/// For tracing over-bright skin (bobinson's white patches in sunlight).
+fn log_shading_comparison(swap: &PedPackSwap) {
+    use crate::shader_dump::{comp_material_block, format_floats, format_params, shader_scalar_params};
+    for (i, &sg) in swap.host_sgs.iter().enumerate().take(4) {
+        viper::log!("body_packs: shading pack sg[{i}] {sg:#x}: {}", format_params(&shader_scalar_params(sg)));
+    }
+    for &c in &swap.hosts {
+        if let Some(m) = comp_material_block(swap.dh, c) {
+            viper::log!("body_packs: shading pack comp[{c}] material: {}", format_floats(&m));
+        }
+    }
+    let Some(head) = swap.mat_lender_comp else {
+        viper::log!("body_packs: shading retail head: no retail skin piece kept (Full mode)");
+        return;
+    };
+    if let Some(m) = comp_material_block(swap.dh, head) {
+        viper::log!("body_packs: shading retail head comp[{head}] material: {}", format_floats(&m));
+    }
+    let rds = render_data_ptrs(swap.dh);
+    if let Some(&rdp) = rds.first() {
+        let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+        if plausible(ep) {
+            let sg = try_read::<usize>(ep + head * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD).unwrap_or(0);
+            if plausible(sg) {
+                viper::log!(
+                    "body_packs: shading retail head sg {sg:#x}: {} textures={:08x?}",
+                    format_params(&shader_scalar_params(sg)),
+                    collect_sg_texture_hashes(sg),
+                );
+            }
+        }
+    }
 }
 
 /// Body-pack texture A/B toggles (menu, default off). Bumping [`TEX_DEBUG_GEN`] rebinds.
@@ -4514,6 +4569,7 @@ fn tick_swap_textures(
                 loaded.folder_name,
                 swap.used_ped_tex_hooks,
             );
+            log_shading_comparison(swap);
         }
         return;
     }
@@ -4855,7 +4911,7 @@ impl BodyPackManager {
                 pack.folder_name
             );
         }
-        let tex_bump = solid(&format!("mr_bp_{}_n", pack.folder_name), [128, 128, 255, 255]);
+        let tex_bump = solid(&format!("mr_bp_{}_n", pack.folder_name), FLAT_NORMAL_RGBA);
         let tex_spec = if let Some((w, h, rgba)) = pack.load_texture_rgba(pack.manifest.textures.spec.as_deref()) {
             viper::log!("body_packs: decoded external spec {w}x{h} for '{}'", pack.folder_name);
             let name = format!("mr_bp_{}_s", pack.folder_name);
@@ -4865,8 +4921,8 @@ impl BodyPackManager {
         };
         let tex_neutral = [
             solid(&format!("mr_bp_{}_nd", pack.folder_name), [128, 128, 128, 255]),
-            solid(&format!("mr_bp_{}_nb", pack.folder_name), [128, 128, 255, 255]),
-            solid(&format!("mr_bp_{}_nz", pack.folder_name), [0, 0, 0, 255]),
+            solid(&format!("mr_bp_{}_nb", pack.folder_name), FLAT_NORMAL_RGBA),
+            solid(&format!("mr_bp_{}_nz", pack.folder_name), ZERO_MASK_RGBA),
         ];
 
         self.cache.push(LoadedPackAssets {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2-beta.33
+
+- **Fixed: flat, blown-out white patches on body-pack skin in sunlight (reported by bobinson, confirmed from his clips) (`src/body_packs.rs`, `src/avatar_swap.rs`).**
+  - **Root cause**: MR binds a flat placeholder normal map, `[128, 128, 255, 255]`. That is flat when the shader reads X/Y from red/green, but with X packed in alpha (DXT5nm-style AG packing) alpha 255 decodes as X = +1: every normal tipped along its tangent. The white therefore depended on each surface's facing to the sun, didn't slide with the camera, and had hard edges along tangent/UV islands (the lower-back seam, the back of the thigh, a rectangle on a breast), exactly as in his clips.
+  - **Fix**: the flat normal is now `[128, 128, 255, 128]`, flat under RGB, RG and AG packing alike (pack normal, detail normal; body packs and custom models). The neutral for the skin/wrinkle/dirt/SHINE_2 mask slots is now all zero (`[0, 0, 0, 0]`; alpha 255 read as a full mask).
+- **Added: shading comparison in the log (`src/shader_dump.rs`).** Once per bind: each body-pack shader's float parameters and each piece's material block next to the retail head's (`body_packs: shading ...`).
+- **Changed: the neck snap also finds a torso-top opening (packs without the VaM neck) (`src/body_packs.rs`).** The pack ring search reaches 12 cm below the retail neck edge (was 8) and 1.3x the neck radius; a refusal names the window it searched.
+
 ## 0.4.2-beta.32
 
 - **Fixed: remaining neck gap on Hybrid body packs (reported by bobinson, analysed by the converter agent) (`src/body_packs.rs`).** The retail target ring was the retail verts within 8 mm of the single lowest neck vertex (10 verts): on a sloping neck edge they covered a short arc, and other directions got targets below or inside the real edge. MR now reads the kept retail head's triangles from its meshlet data, takes the head mesh's actual open boundary edge loop at the neck (edges used by one triangle, near the neck axis, the lowest loop), and snaps each pack ring vertex onto the point of that loop in its direction. Logged: loop size (edges) and the max residual distance to the loop.

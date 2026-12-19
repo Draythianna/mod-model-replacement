@@ -3529,12 +3529,12 @@ impl EnhancedAvatarSwap {
         } else {
             solid(tex_name, [255, 255, 255, 255])
         };
-        let pending_bump = solid(&format!("{tex_name}_n"), [128, 128, 255, 255]);
+        let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_neutral = [
             solid(&format!("{tex_name}_nd"), [128, 128, 128, 255]), // 0x7C0055B9 DetailTex + unknown extra
-            solid(&format!("{tex_name}_nb"), [128, 128, 255, 255]), // 0x0CD27763 DetailBump
-            solid(&format!("{tex_name}_nz"), [0, 0, 0, 255]),       // SHINE_2 + 6 skin/wrinkle/dirt masks
+            solid(&format!("{tex_name}_nb"), crate::body_packs::FLAT_NORMAL_RGBA), // 0x0CD27763 DetailBump
+            solid(&format!("{tex_name}_nz"), crate::body_packs::ZERO_MASK_RGBA),   // SHINE_2 + 6 skin/wrinkle/dirt masks
         ];
 
         Ok(Self {
