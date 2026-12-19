@@ -60,7 +60,7 @@ pub(crate) fn take_check_sites() -> alloc::string::String {
     out
 }
 
-const SLOTS: usize = 4;
+const SLOTS: usize = 64;
 /// `(ped, raw draw handler, validated draw handler)` per recently seen ped.
 static DH_CACHE: [[AtomicUsize; 3]; SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; SLOTS];
 static DH_NEXT: AtomicUsize = AtomicUsize::new(0);
