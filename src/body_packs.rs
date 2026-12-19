@@ -4800,7 +4800,11 @@ fn tick_swap_textures(
             let _ = sga_flush::flush_buffers(&remap_flush, "body_pack_remap_resync");
         }
     }
-    let mut live_sgs: Vec<usize> = swap.host_sgs.clone();
+    // Only shader groups the ped draws with right now (the hosts' render entries and their current
+    // drawables'): a group saved at bind time can be freed by an in-place outfit rebuild (see
+    // `EnhancedAvatarSwap::tick_textures`, CrAcKy's long-gun crash).
+    let comp_slot = viper::native_mesh::NATIVE_COMP_SLOT.load(core::sync::atomic::Ordering::Relaxed);
+    let mut live_sgs: Vec<usize> = Vec::new();
     for rdp in render_data_ptrs(dh) {
         let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
         let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
@@ -4812,11 +4816,16 @@ fn tick_swap_textures(
                 continue;
             }
             let entry = ep + h * nm::COMP_ENTRY_STRIDE;
-            for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
-                if let Some(sg) = try_read::<usize>(entry + sg_off) {
-                    if plausible(sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
-                    }
+            let drw_sg = try_read::<usize>(entry + comp_slot)
+                .filter(|&d| plausible(d))
+                .and_then(|d| try_read::<usize>(d + nm::DRAWABLE_SHADER_GROUP));
+            for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
+                .into_iter()
+                .filter_map(|o| try_read::<usize>(entry + o))
+                .chain(drw_sg)
+            {
+                if plausible(sg) && !live_sgs.contains(&sg) {
+                    live_sgs.push(sg);
                 }
             }
         }
@@ -4845,7 +4854,7 @@ fn tick_swap_textures(
                 continue;
             }
             for &var_hash in &PED_SAMPLER_HASHES {
-                if let Some(slot) = shader_var_slot(sh, var_hash, 0) {
+                if let Some(slot) = crate::shader_dump::var_slot_checked(sh, var_hash, 0) {
                     let cur_view = instance_get_texture_view(data, slot);
                     if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                         drifted = true;

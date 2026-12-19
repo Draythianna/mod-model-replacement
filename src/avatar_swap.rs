@@ -3890,11 +3890,16 @@ impl EnhancedAvatarSwap {
         if !plausible(dh) {
             return;
         }
-        let mut live_sgs: Vec<usize> = self.host_sgs.clone();
+        // Only shader groups the ped draws with right now: the hosts' render entries and the
+        // drawables still worn there. A group saved at install can be freed when the game rebuilds
+        // the outfit in place (a rifle holstered on the back): its memory stays mapped but holds
+        // garbage, and looking a variable up in it crashed in the game's effect lookup
+        // (CrAcKy, beta.28-34: read of -1 in grcEffectVars_LookupVar from tick_textures).
+        let mut live_sgs: Vec<usize> = Vec::new();
         for rdp in render_data_ptrs(dh) {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            if !plausible(ep) {
+            if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc.max(1) * nm::COMP_ENTRY_STRIDE) {
                 continue;
             }
             for &h in &self.hosts {
@@ -3904,6 +3909,15 @@ impl EnhancedAvatarSwap {
                 let entry = ep + h * nm::COMP_ENTRY_STRIDE;
                 for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
                     let sg = unsafe { rd::<usize>(entry + sg_off) };
+                    if plausible(sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
+                    }
+                }
+                let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
+                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw)
+                    && viper::native_vehicle::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8)
+                {
+                    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
                     if plausible(sg) && !live_sgs.contains(&sg) {
                         live_sgs.push(sg);
                     }
@@ -3934,7 +3948,7 @@ impl EnhancedAvatarSwap {
                     continue;
                 }
                 for &var_hash in &PED_SAMPLER_HASHES {
-                    if let Some(slot) = shader_var_slot(sh, var_hash, VAR_TYPE_TEXTURE) {
+                    if let Some(slot) = crate::shader_dump::var_slot_checked(sh, var_hash, VAR_TYPE_TEXTURE) {
                         let cur_view = instance_get_texture_view(data, slot);
                         if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                             drifted = true;
