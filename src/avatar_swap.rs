@@ -1368,6 +1368,11 @@ pub struct EnhancedAvatarSwap {
     keep_hidden: HideOriginal,
     /// The first per-frame hide has been logged (proof it runs in this mode).
     hide_logged: bool,
+    /// Per-frame texture upkeep: each live shader's sampler slots, resolved once per
+    /// (shader, effect) pair (a checked lookup costs several `VirtualQuery` calls).
+    slot_cache: SlotCache,
+    /// Per-frame texture upkeep timing, logged every 10 s.
+    upkeep_perf: UpkeepPerf,
     /// Host mask already reported as having had the game's alternate drawable suppressed.
     alt_logged: usize,
     shader_guard: ShaderSlotGuard,
@@ -1495,6 +1500,70 @@ pub(crate) fn force_opaque_rgba8_alpha(rgba: &mut [u8]) -> usize {
         }
     }
     raised
+}
+
+/// Sampler slots of `PED_SAMPLER_HASHES` per live shader, resolved once per (shader, effect).
+#[derive(Default)]
+pub(crate) struct SlotCache {
+    entries: Vec<(usize, usize, [Option<u16>; PED_SAMPLER_HASHES.len()])>,
+}
+
+impl SlotCache {
+    /// The shader's sampler slots. `shader` must be live (a group the ped draws with now); a
+    /// new shader or a changed effect is looked up once with checked reads, then plain reads.
+    pub(crate) fn slots(&mut self, shader: usize) -> [Option<u16>; PED_SAMPLER_HASHES.len()] {
+        let tpl = unsafe { rd::<usize>(shader + nm::SHADER_TEMPLATE) };
+        let eff = if plausible(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
+        if let Some(e) = self.entries.iter().find(|e| e.0 == shader && e.1 == eff) {
+            return e.2;
+        }
+        let mut slots = [None; PED_SAMPLER_HASHES.len()];
+        for (k, &h) in PED_SAMPLER_HASHES.iter().enumerate() {
+            slots[k] = crate::shader_dump::var_slot_checked(shader, h, VAR_TYPE_TEXTURE);
+        }
+        self.entries.retain(|e| e.0 != shader);
+        if self.entries.len() >= 256 {
+            self.entries.remove(0);
+        }
+        self.entries.push((shader, eff, slots));
+        slots
+    }
+}
+
+/// Per-frame texture upkeep cost, summarised every 10 s.
+#[derive(Default)]
+pub(crate) struct UpkeepPerf {
+    since_ms: u64,
+    frames: u32,
+    total_us: u64,
+    max_us: u64,
+    rebinds: u32,
+}
+
+impl UpkeepPerf {
+    /// Adds one frame; every 10 s returns a summary line and starts over.
+    pub(crate) fn record(&mut self, now_ms: u64, us: u64, rebinds: u32) -> Option<alloc::string::String> {
+        if self.since_ms == 0 {
+            self.since_ms = now_ms;
+        }
+        self.frames += 1;
+        self.total_us += us;
+        self.max_us = self.max_us.max(us);
+        self.rebinds += rebinds;
+        if now_ms.saturating_sub(self.since_ms) < 10_000 {
+            return None;
+        }
+        let line = alloc::format!(
+            "{} frames in {} s: avg {} us, max {} us, {} rebind(s)",
+            self.frames,
+            now_ms.saturating_sub(self.since_ms) / 1000,
+            self.total_us / self.frames.max(1) as u64,
+            self.max_us,
+            self.rebinds,
+        );
+        *self = Self { since_ms: now_ms, ..Self::default() };
+        Some(line)
+    }
 }
 
 /// Walks every shader in `sg` and collects all unique texture sampler variable hashes (`ty == 0`).
@@ -3583,6 +3652,8 @@ impl EnhancedAvatarSwap {
             comp_slot,
             keep_hidden: HideOriginal::new(false),
             hide_logged: false,
+            slot_cache: SlotCache::default(),
+            upkeep_perf: UpkeepPerf::default(),
             alt_logged: 0,
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
@@ -3895,6 +3966,8 @@ impl EnhancedAvatarSwap {
         // the outfit in place (a rifle holstered on the back): its memory stays mapped but holds
         // garbage, and looking a variable up in it crashed in the game's effect lookup
         // (CrAcKy, beta.28-34: read of -1 in grcEffectVars_LookupVar from tick_textures).
+        let upkeep_t0 = viper_rt::sys::now_us();
+        let mut rebinds = 0u32;
         let mut live_sgs: Vec<usize> = Vec::new();
         for rdp in render_data_ptrs(dh) {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
@@ -3913,12 +3986,14 @@ impl EnhancedAvatarSwap {
                         live_sgs.push(sg);
                     }
                 }
+                // The worn drawable's own group, only when it is one we bound at install (as
+                // before the crash fix: groups we never bound are not ours to keep bound).
                 let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
                 if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw)
                     && viper::native_vehicle::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8)
                 {
                     let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
-                    if plausible(sg) && !live_sgs.contains(&sg) {
+                    if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
                         live_sgs.push(sg);
                     }
                 }
@@ -3947,8 +4022,8 @@ impl EnhancedAvatarSwap {
                 if !plausible(data) {
                     continue;
                 }
-                for &var_hash in &PED_SAMPLER_HASHES {
-                    if let Some(slot) = crate::shader_dump::var_slot_checked(sh, var_hash, VAR_TYPE_TEXTURE) {
+                for slot in self.slot_cache.slots(sh).into_iter().flatten() {
+                    {
                         let cur_view = instance_get_texture_view(data, slot);
                         if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                             drifted = true;
@@ -3985,7 +4060,11 @@ impl EnhancedAvatarSwap {
                 }
                 let _ = self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
                 self.shader_guard.snapshot_bound();
+                rebinds += 1;
             }
+        }
+        if let Some(line) = self.upkeep_perf.record(g.now_ms(), viper_rt::sys::now_us().saturating_sub(upkeep_t0), rebinds) {
+            viper::log!("model-replacement: texture upkeep {line}");
         }
     }
 
