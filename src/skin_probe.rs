@@ -63,11 +63,11 @@ fn hex(addr: usize, len: usize) -> String {
     s
 }
 
-/// The texture object's first 0x80 bytes, then 0x40 bytes behind each of its first eight
-/// pointer-looking qwords (where a view keeps its resource/format descriptor).
+/// The texture object's first 0xC0 bytes (incl. the view at +0x50), then 0x40 bytes behind each
+/// of its first eight pointer-looking qwords and those of the view (+0x50..+0x68) (where a view keeps its resource/format descriptor).
 fn texture_dump(tex: usize) -> String {
-    let mut s = format!("obj {}", hex(tex, 0x80));
-    for q in 0..8 {
+    let mut s = format!("obj {}", hex(tex, 0xC0));
+    for q in (0..8).chain([10, 11, 12]) {
         let p = unsafe { core::ptr::read_unaligned((tex + q * 8) as *const usize) };
         if readable(p, 0x40) {
             s.push_str(&format!(" | +{:#x}->{p:#x} {}", q * 8, hex(p, 0x40)));
