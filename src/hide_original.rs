@@ -84,6 +84,11 @@ struct RdHide {
     meta: Vec<usize>,
     /// Hidden-mask bits we set.
     mask_bits: [u32; 2],
+    /// Hidden-mask bits we cleared on kept components (the game hid them, e.g. skin under a
+    /// shirt or a weapon sling, which took the custom model's parts with them).
+    shown_bits: [u32; 2],
+    /// Kept components' entry flag bytes whose bit 0 we set.
+    shown_flags: Vec<usize>,
     /// The hair mask before we zeroed it.
     hair: Option<[u32; 2]>,
 }
@@ -136,8 +141,17 @@ impl HideOriginal {
                     // Rebuilt tables: the saved addresses are stale. Start over on the new ones
                     // (the hidden-mask bits we set are still ours to clear on restore).
                     let mask_bits = self.rds[i].mask_bits;
+                    let shown_bits = self.rds[i].shown_bits;
                     let hair = self.rds[i].hair;
-                    self.rds[i] = RdHide { layout, flags: Vec::new(), meta: Vec::new(), mask_bits, hair };
+                    self.rds[i] = RdHide {
+                        layout,
+                        flags: Vec::new(),
+                        meta: Vec::new(),
+                        mask_bits,
+                        shown_bits,
+                        shown_flags: Vec::new(),
+                        hair,
+                    };
                     i
                 }
                 None => {
@@ -146,6 +160,8 @@ impl HideOriginal {
                         flags: Vec::new(),
                         meta: Vec::new(),
                         mask_bits: [0, 0],
+                        shown_bits: [0, 0],
+                        shown_flags: Vec::new(),
                         hair: None,
                     });
                     self.rds.len() - 1
@@ -154,6 +170,21 @@ impl HideOriginal {
             let h = &mut self.rds[idx];
             for i in 0..layout.count {
                 if keep.contains(&i) {
+                    // A kept component carries the replacement: the game must not hide it.
+                    for (table, stride) in [(layout.main, COMP_MAIN_STRIDE), (layout.render, nm::COMP_ENTRY_STRIDE)] {
+                        if table == 0 {
+                            continue;
+                        }
+                        let a = table + i * stride + nm::COMP_FLAGS;
+                        let cur = unsafe { rd::<u8>(a) };
+                        if cur & 1 == 0 {
+                            unsafe { wr::<u8>(a, cur | 1) };
+                            if !h.shown_flags.contains(&a) {
+                                h.shown_flags.push(a);
+                            }
+                            writes += 1;
+                        }
+                    }
                     continue;
                 }
                 for (table, stride) in [(layout.main, COMP_MAIN_STRIDE), (layout.render, nm::COMP_ENTRY_STRIDE)] {
@@ -183,10 +214,12 @@ impl HideOriginal {
                 }
             }
             let cur = unsafe { rd::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK) };
-            let want = hidden_mask_for(cur, layout.count, keep);
+            let want = shown_mask_for(hidden_mask_for(cur, layout.count, keep), keep);
             if want != cur {
                 h.mask_bits[0] |= want[0] & !cur[0];
                 h.mask_bits[1] |= want[1] & !cur[1];
+                h.shown_bits[0] |= cur[0] & !want[0];
+                h.shown_bits[1] |= cur[1] & !want[1];
                 unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, want) };
                 writes += 1;
             }
@@ -222,11 +255,18 @@ impl HideOriginal {
                     let cur = unsafe { rd::<u8>(a) };
                     unsafe { wr::<u8>(a, cur & !META_SKIP_CLOTH) };
                 }
+                for a in h.shown_flags {
+                    let cur = unsafe { rd::<u8>(a) };
+                    unsafe { wr::<u8>(a, cur & !1) };
+                }
             }
             let rdp = h.layout.rdp;
-            if h.mask_bits != [0, 0] && readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+            if (h.mask_bits != [0, 0] || h.shown_bits != [0, 0]) && readable(rdp + nm::RD_HIDDEN_MASK, 8) {
                 let cur = unsafe { rd::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK) };
-                let next = [cur[0] & !h.mask_bits[0], cur[1] & !h.mask_bits[1]];
+                let next = [
+                    (cur[0] & !h.mask_bits[0]) | h.shown_bits[0],
+                    (cur[1] & !h.mask_bits[1]) | h.shown_bits[1],
+                ];
                 unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, next) };
             }
             if let Some(orig) = h.hair {
@@ -240,9 +280,25 @@ impl HideOriginal {
     }
 }
 
+/// `cur` with the bits of every component in `keep` cleared (they must draw).
+pub(crate) fn shown_mask_for(cur: [u32; 2], keep: &[usize]) -> [u32; 2] {
+    let mut m = cur;
+    for &i in keep.iter().filter(|&&i| i < MAX_COMPONENTS) {
+        m[i >> 5] &= !(1u32 << (i & 31));
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
-    use super::hidden_mask_for;
+    use super::{hidden_mask_for, shown_mask_for};
+
+    #[test]
+    fn kept_components_are_never_left_hidden() {
+        // The game hid component 3 (skin under a shirt / sling); it carries the replacement.
+        assert_eq!(shown_mask_for(hidden_mask_for([0b1000, 0], 4, &[3]), &[3]), [0b0111, 0]);
+        assert_eq!(shown_mask_for([u32::MAX, u32::MAX], &[0, 40]), [u32::MAX - 1, u32::MAX - (1 << 8)]);
+    }
 
     #[test]
     fn hidden_mask_sets_every_component_but_the_kept_ones() {

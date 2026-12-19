@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2-beta.26
+
+- **Fixed: wrong lighting on custom models and body packs: every face's normal pointed the wrong way (reported via bobinson) (`src/avatar_swap.rs`, `src/body_packs.rs`).**
+  - **Root cause**: positions are written into the game's vertex lanes with the X and Z axes exchanged; with the buffer's axis word 0 the mesh shader swaps them back into the bind frame. The packed normal frame is read as is (no swap), but MR swapped the normals' X and Z like the positions, so normals pointing sideways read as up/down and the other way round. The converter's normals were correct; the swap happened in MR.
+  - **Fix**: normals are written in the bind frame (as the VB encoder documents and the Appearance Menu's encoder does). Front-facing normals were unaffected, which is why the error mostly showed on shoulders, sides and the chest.
+- **Fixed: custom-model parts vanishing unless the character was fully undressed, or while a gun was holstered on the back (reported by CrAcKy) (`src/hide_original.rs`).**
+  - **Root cause**: the game hides body pieces that it considers covered (skin under a shirt, under a weapon sling) through the hidden-component mask and entry flags. When such a piece carried part of the custom model, that part vanished; the install-time unhide did not survive the game re-hiding it.
+  - **Fix**: the per-frame hide also keeps every piece that carries the custom model shown (and undoes only that on restore).
+- **Added: "Match game joints" in External Mesh Options (on by default; `match_joints` in the config) (requested by CrAcKy: held guns out of place).** Custom models built into the character get the same limb fit as body packs in beta.25: each arm and leg segment is stretched (0.8x to 1.25x) so elbows, wrists, knees and ankles sit on the game's joints, and weapons held in the game's hand bone line up with the model's hand. Turn it off to keep the model's own limb lengths.
+- **Fixed: "Hide original entity" hid the whole character when a picked `.glb` could not be built (e.g. the file was missing) (`src/lib.rs`).** The hide now applies only while the model is pending or drawn.
+
 ## 0.4.2-beta.25
 
 - **Fixed: body pack hands, forearms and lower legs turning about the wrong point (reported by bobinson) (`src/rest_pose.rs`, `src/body_packs.rs`).**

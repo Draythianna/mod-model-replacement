@@ -1695,6 +1695,7 @@ impl EnhancedAvatarSwap {
         blend_hints: &[bool],
         facing: FacingMode,
         is_vrm0: bool,
+        match_joints: bool,
     ) -> Result<Self, String> {
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
@@ -2134,14 +2135,17 @@ impl EnhancedAvatarSwap {
             &joint_ids,
             &recognised,
             &work_asset.joint_parents,
-            false,
+            match_joints,
             |bone_id| {
                 let bi = skeleton_bone_index(skel, bone_id)? as usize;
                 binds.get(bi).copied().flatten()
             },
         );
-        // Convert normals into vertex space right alongside positions!
-        let nvs: Vec<[f32; 3]> = nvs.into_iter().map(bind_to_vertex_space).collect();
+        // Normals stay in the bind (object) frame: with axis word 0 the mesh shader reads the position
+        // lanes as (z, y, x) back into the bind frame, but takes the packed normal frame as is (as
+        // `pack_normal_frame` documents and the Appearance Menu's working encoder does). Swapping the
+        // normals' X/Z like the positions tipped every face's lighting sideways.
+        let nvs: Vec<[f32; 3]> = nvs;
         viper::log!(
             "model-replacement: rest_pose retargeted {} limb joint(s): L_Arm={:.1}deg(x{:.2}) R_Arm={:.1}deg(x{:.2}) L_Forearm={:.1}deg R_Forearm={:.1}deg MaxLeg={:.1}deg(x{:.2})",
             rp_stats.rotated_joints,

@@ -2994,7 +2994,11 @@ fn install_pack_on_ped(
             }
         })
         .collect();
-    let nvs: Vec<[f32; 3]> = norm_bind.into_iter().map(bind_to_vertex_space).collect();
+    // Normals stay in the bind (object) frame: with axis word 0 the mesh shader reads the position
+    // lanes as (z, y, x) back into the bind frame, but takes the packed normal frame as is (as
+    // `pack_normal_frame` documents and the Appearance Menu's working encoder does). Swapping the
+    // normals' X/Z like the positions tipped every face's lighting sideways.
+    let nvs: Vec<[f32; 3]> = norm_bind;
     let mut wsorted: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(n);
     for i in 0..n {
         let w = skin_weights[i];

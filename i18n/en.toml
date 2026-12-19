@@ -268,6 +268,8 @@ glb_opts.occlusion = "Occlusion culling"
 glb_opts.occlusion_desc = "Hide mesh behind buildings and vehicles via raycast."
 glb_opts.facing = "Facing"
 glb_opts.facing_desc = "Auto-detect VRM 0.x (-Z forward) or force a live +180/+90/+270/+0 deg yaw rotation."
+glb_opts.match_joints = "Match game joints"
+glb_opts.match_joints_desc = "Built into the character: stretches each arm and leg segment (0.8x to 1.25x) so elbows, wrists, knees and ankles sit on the game's joints. Held weapons line up with the hand. Off: the model keeps its own limb lengths."
 
 # Body shape page.
 body_page.title = "Body shape"

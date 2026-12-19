@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.25";
+pub const MOD_VERSION: &str = "0.4.2-beta.26";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -232,6 +232,9 @@ struct GlbDefaults {
     skip_in_vehicle: bool,
     occlusion_cull: bool,
     max_distance: Option<f32>,
+    /// Built into the character: stretch each arm/leg segment so the model's elbows, wrists,
+    /// knees and ankles sit on the game's joints (held weapons line up with the hand).
+    match_joints: bool,
     /// Drive the mesh with the ped's live skeleton (`rig = "skeleton"`), bone by bone.
     skeleton: bool,
 }
@@ -259,6 +262,7 @@ impl Default for GlbDefaults {
             skip_in_vehicle: true,
             occlusion_cull: true,
             max_distance: None,
+            match_joints: true,
             skeleton: false,
         }
     }
@@ -1846,6 +1850,7 @@ impl FrontendState {
         let blend_hints = model_file::extract_blend_hints(&full, &bytes);
         let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
         let facing = self.glb_opts.facing;
+        let match_joints = self.glb_opts.match_joints;
         if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
             model_file::rotate_asset_y_180(&mut asset);
             viper::log!(
@@ -1899,6 +1904,7 @@ impl FrontendState {
                 &blend_hints,
                 facing,
                 is_vrm0,
+                match_joints,
             ) {
                 Ok(swap) => {
                     let _ = me.reset_alpha();
@@ -2039,7 +2045,9 @@ impl FrontendState {
             .rules()
             .iter()
             .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
-        if want.is_none() && !in_game_rule {
+        let dh_now = viper::native_mesh::ped_draw_handler(me);
+        let build_failed = dh_now != 0 && self.native_swap_failed_ped == Some(dh_now);
+        if want.is_none() && !in_game_rule && !build_failed {
             if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
                 if !paths.is_empty() && target.targets_peds() && target_hits(target) {
                     want = Some((opts.hide_original, opts.skip_in_vehicle));
@@ -3996,6 +4004,9 @@ fn parse_glb_defaults(m: &mut Mod) -> GlbDefaults {
     if let Some(v) = m.setting("z_offset").and_then(parse_f32) {
         opts.z_offset = v.clamp(-10.0, 10.0);
     }
+    if let Some(b) = m.setting_bool("match_joints") {
+        opts.match_joints = b;
+    }
     if let Some(f) = m.setting("facing") {
         opts.facing = avatar_swap::FacingMode::parse(&f);
     }
@@ -4589,6 +4600,9 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
     if let Some(b) = get_bool("skip_in_vehicle") {
         opts.skip_in_vehicle = b;
+    }
+    if let Some(b) = get_bool("match_joints") {
+        opts.match_joints = b;
     }
     if let Some(b) = get_bool("occlusion_cull") {
         opts.occlusion_cull = b;
@@ -6301,6 +6315,8 @@ impl ReplaceMenu {
                 Row::action(TR.t("glb_opts.facing"))
                     .detail(o.facing.label())
                     .description(TR.t("glb_opts.facing_desc")),
+                Row::toggle(TR.t("glb_opts.match_joints"), o.match_joints)
+                    .description(TR.t("glb_opts.match_joints_desc")),
             ],
         )
     }
@@ -7046,6 +7062,12 @@ impl MenuHandler for ReplaceMenu {
                         4 => s.glb_opts.hide_original = on,
                         5 => s.glb_opts.skip_in_vehicle = on,
                         6 => s.glb_opts.occlusion_cull = on,
+                        8 => {
+                            s.glb_opts.match_joints = on;
+                            // Rebuilt into the character with the new limb fit.
+                            s.restore_native_swap(g);
+                            s.native_swap_failed_ped = None;
+                        }
                         _ => {}
                     }
                     s.sync_glb_opts_to_primary();
