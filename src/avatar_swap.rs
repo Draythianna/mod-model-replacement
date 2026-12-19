@@ -394,8 +394,13 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
     // the original `orig_b0` and defer-free the superseded intermediate `new_b0`!
     if let Some(slot) = saved_active_bufs.iter_mut().find(|e| e.0 == rd_ptr) {
         let prev_new = slot.2;
+        if slot.1 == 0 {
+            // The game rebuilt the table since (see `absorb_game_rebuild`): the array it holds
+            // now is the one to put back.
+            slot.1 = orig_b0;
+        }
         slot.2 = new_b0;
-        if prev_new != orig_b0 {
+        if prev_new != 0 && prev_new != orig_b0 {
             sga_flush::defer_free_active_bones(prev_new);
         }
     } else {
@@ -408,11 +413,60 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
 /// Restores grown `*(rd_ptr + RD_SKIN_ACTIVE_BONES)` (`+0xB0`) arrays cleanly!
 /// MUST be called **AFTER** `restore_gpu_skin_u32_backup` so `active_counts[0..4]` shrinks back
 /// to `<= orig_n_act` BEFORE `*(rd_ptr + 0xB0)` swaps back to `orig_b0`.
+/// See `EnhancedAvatarSwap::absorb_game_rebuild`: returns `true` when the game had replaced our
+/// skin tables on `rdp` (our saved state for them is then dropped, never freed or written again).
+pub(crate) fn absorb_game_skin_rebuild(
+    rdp: usize,
+    saved_active: &mut [(usize, usize, usize)],
+    saved_remap: &mut [(usize, usize, usize)],
+    u32_backup: &mut Vec<(usize, u32)>,
+    u16_backup: &mut Vec<(usize, u16)>,
+) -> bool {
+    if !rd_ptr_readable(rdp, 0xC8) {
+        return false;
+    }
+    let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
+    let cur_a8 = unsafe { rd::<usize>(rdp + RD_SKIN_REMAP_BUF) };
+    let mut rebuilt = false;
+    for slot in saved_active.iter_mut().filter(|e| e.0 == rdp) {
+        if slot.2 != 0 && slot.2 != cur_b0 {
+            // Ours was freed by the game; the original array before ours is orphaned (left).
+            *slot = (rdp, 0, 0);
+            rebuilt = true;
+        }
+    }
+    for slot in saved_remap.iter_mut().filter(|e| e.0 == rdp) {
+        if slot.2 != 0 && slot.2 != cur_a8 {
+            *slot = (rdp, 0, 0);
+            rebuilt = true;
+        }
+    }
+    if !rebuilt {
+        return false;
+    }
+    // Saved counts are for the old tables; saved remap words pointed into the freed buffer.
+    let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
+    u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
+    let (lo, hi) = if rd_ptr_readable(cur_a8, 0x40) {
+        let cpu = unsafe { rd::<usize>(cur_a8 + nm::SGA_BUF_CPU_PTR) };
+        let n = unsafe { rd::<u32>(cur_a8 + nm::SGA_BUF_ELEM_COUNT) } as usize;
+        (cpu, cpu + n.min(65_536) * 2)
+    } else {
+        (0, 0)
+    };
+    u16_backup.retain(|&(a, _)| a >= lo && a < hi);
+    true
+}
+
 pub(crate) unsafe fn restore_active_bone_buffers(
     same_rd: bool,
     saved_active_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_b0, new_b0) in saved_active_bufs.drain(..) {
+        if new_b0 == 0 || orig_b0 == 0 {
+            // The game rebuilt this table and owns what it holds; nothing of ours is in it.
+            continue;
+        }
         if same_rd {
             if rd_ptr_readable(rdp, 0xB8)
                 && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
@@ -812,6 +866,10 @@ pub(crate) unsafe fn restore_native_skin_remap_buffers(
     saved_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_a8, new_a8) in saved_bufs.drain(..) {
+        if new_a8 == 0 || orig_a8 == 0 {
+            // The game replaced our remap buffer (and deleted it): nothing of ours to undo.
+            continue;
+        }
         if same_rd {
             if rd_ptr_readable(rdp, 0xB0)
                 && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
@@ -3614,6 +3672,26 @@ impl EnhancedAvatarSwap {
         total
     }
 
+    /// The game rebuilds a ped's skin tables (`rd + 0xA8` remap buffer, `rd + 0xB0` active bones,
+    /// `rd + 0xB8` counts) when a piece is added, e.g. a long gun holstered on the back; it frees the
+    /// arrays it held, which were OURS. The saved state then pointed into freed memory: the next
+    /// grow freed our old array a second time and restore wrote saved values into the freed remap
+    /// buffer (crash a few seconds after holstering). Detects that and drops everything of ours
+    /// the game took over, so only live arrays are ever freed or written.
+    fn absorb_game_rebuild(&mut self, rdp: usize) {
+        if absorb_game_skin_rebuild(
+            rdp,
+            &mut self.saved_active_bone_bufs,
+            &mut self.saved_skin_remap_bufs,
+            &mut self.gpu_skin_u32_backup,
+            &mut self.gpu_skin_u16_backup,
+        ) {
+            viper::log!(
+                "model-replacement: the game rebuilt the character's skin tables (a piece was added, e.g. a holstered weapon); re-applying the custom model's bones on the new ones"
+            );
+        }
+    }
+
     /// Polls custom texture readiness, holds dicts, binds all samplers + per-draw `ped_tex`
     /// protection (neutralizing Jason's fabric weave, micro-bump, SHINE_2, and skin/dirt overlays),
     /// keeps strand hair (`smhGroom`) hidden, and maintains bindings against RAGE9's HD streamer!
@@ -3695,6 +3773,7 @@ impl EnhancedAvatarSwap {
                     }
                 }
                 if same_rd_now && !self.gpu_skin_specs.is_empty() {
+                    self.absorb_game_rebuild(rdp);
                     let _ = unsafe {
                         grow_rd_active_bones_for_specs(
                             rdp,

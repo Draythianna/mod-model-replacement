@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2-beta.30
+
+- **Fixed: crash a few seconds after holstering a long gun on the back with a custom model or body pack on (reported by CrAcKy) (`src/avatar_swap.rs`, `src/body_packs.rs`).**
+  - **Root cause**: to skin the model, MR replaces the ped's skin tables (`render data + 0xA8` remap buffer, `+0xB0` active-bone array) with its own and keeps them in sync every frame. Holstering a rifle adds a piece, and the game rebuilds those tables, freeing the arrays it held, which were MR's. MR's saved state still pointed at them: the next re-sync freed MR's old array a second time (double free), and restore would have written saved remap words into the freed buffer and saved counts into the new tables. His beta.27/28/29 logs all show the rebuild (`re-hid 46 field(s)`) seconds before the crash.
+  - **Fix**: every frame, before re-syncing, MR checks whether the game replaced its tables; if so it drops everything of its own the game took over (never freed or written again), keeps only saved words that lie in the current buffer, and re-applies its bones on the new tables. Logged once per rebuild: `the game rebuilt the character's skin tables ...`.
+- **Fixed: white eyes on models with an untextured highlight layer (reported by CrAcKy) (`src/tex_atlas.rs`).** His Nardoragon Base has a 5th material `Specular` (512 triangles, no texture, base colour white) laid over the eyes; MR drew it opaque white. An untextured, near-white material named like a highlight layer (specular, gloss, reflect, shine, highlight, sheen, clearcoat, wet) is now treated like the transparent cornea/tearline shells already skipped (only while an opaque material remains). glTF `BLEND` materials were already skipped; `MASK` (cut-out) materials stay drawn, opaque.
+
 ## 0.4.2-beta.29
 
 - **Fixed: crash when holstering a long gun on the back with a custom model on (reported by CrAcKy) (`src/hide_original.rs`, `src/avatar_swap.rs`).**

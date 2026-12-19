@@ -174,6 +174,23 @@ pub fn extract_glb_blend_materials(glb_bytes: &[u8]) -> Vec<bool> {
 /// Returns `true` when a material name identifies a transparent eye-cornea / tearline / lens /
 /// glass overlay shell that would occlude the opaque eyes or skin underneath in GTA VI's opaque
 /// ped shader.
+/// An untextured, (near) white material named like a shine/reflection layer: a highlight shell
+/// meant to be drawn transparent or additively over eyes or skin (CrAcKy's Nardoragon has a
+/// `Specular` material, 512 triangles over the eyes). Drawn opaque it painted the eyes white.
+pub(crate) fn is_untextured_highlight_shell(mat: &GlbMaterial) -> bool {
+    if mat.base_color_image.is_some() {
+        return false;
+    }
+    let c = mat.base_color_factor;
+    if !(c[0] > 0.85 && c[1] > 0.85 && c[2] > 0.85) {
+        return false;
+    }
+    let lower = mat.name.to_ascii_lowercase();
+    const SHELL_KEYWORDS: &[&str] =
+        &["specular", "spec", "gloss", "reflect", "shine", "highlight", "sheen", "clearcoat", "wet"];
+    SHELL_KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
 fn has_transparent_overlay_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -229,6 +246,9 @@ pub fn is_transparent_overlay_material(
         return true;
     }
     if has_transparent_overlay_name(&mat.name) {
+        return true;
+    }
+    if is_untextured_highlight_shell(mat) {
         return true;
     }
     if let Some(dec) = decoded_opt {
@@ -765,6 +785,20 @@ fn remap_asset_uvs_to_atlas(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn untextured_white_specular_shell_is_an_overlay_but_a_textured_or_dark_one_is_not() {
+        use super::is_untextured_highlight_shell;
+        use viper::glb::GlbMaterial;
+        let mut m = GlbMaterial::default();
+        m.name = alloc::string::String::from("Specular");
+        assert!(is_untextured_highlight_shell(&m));
+        m.base_color_factor = [0.1, 0.1, 0.1, 1.0];
+        assert!(!is_untextured_highlight_shell(&m), "a dark untextured material is real geometry");
+        m.base_color_factor = [1.0, 1.0, 1.0, 1.0];
+        m.name = alloc::string::String::from("Body");
+        assert!(!is_untextured_highlight_shell(&m));
+    }
+
     use super::*;
     use viper::glb::{CoordSystem, EmbeddedImage, GlbMaterial};
 

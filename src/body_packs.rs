@@ -4348,6 +4348,15 @@ fn tick_swap_textures(
     if swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
         let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
         for rdp in render_data_ptrs(dh) {
+            if crate::avatar_swap::absorb_game_skin_rebuild(
+                rdp,
+                &mut swap.saved_active_bone_bufs,
+                &mut swap.saved_skin_remap_bufs,
+                &mut swap.gpu_skin_u32_backup,
+                &mut swap.gpu_skin_u16_backup,
+            ) {
+                viper::log!("body_packs: the game rebuilt the character's skin tables (a piece was added); re-applying the pack's bones on the new ones");
+            }
             let _ = unsafe {
                 grow_rd_active_bones_for_specs(
                     rdp,
