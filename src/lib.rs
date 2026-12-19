@@ -4914,6 +4914,9 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             body_packs::set_tex_debug(None, None);
         }
     }
+    if let Some(v) = get("shader_ab") {
+        avatar_swap::SHADER_AB_NONSKIN.store(v.trim().eq_ignore_ascii_case("nonskin"), core::sync::atomic::Ordering::Relaxed);
+    }
     for (key, flag) in [
         ("bp_probe_textures", &skin_probe::PROBE_TEXTURES),
         ("bp_probe_zero_skin", &skin_probe::PROBE_ZERO_SKIN),

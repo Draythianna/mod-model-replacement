@@ -1440,6 +1440,10 @@ pub(crate) struct LenderCandidate {
     pub is_uncovered_head: bool,
 }
 
+/// Test only (`shader_ab = "nonskin"` in `viper_model_replacement.toml`, off by default): build
+/// the custom model with a non-skin `st20 == 4` shader as the lender instead of the skin one.
+pub static SHADER_AB_NONSKIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Ranking key for shader/material lender selection (higher is strictly better).
 ///
 /// Key RAGE9 invariant verified against live Jason & Lucia component tables:
@@ -3220,7 +3224,8 @@ impl EnhancedAvatarSwap {
             }
             let vcnt_all = unsafe { rd::<u32>(vcl_all + nm::VCL_VERT_COUNT) } >> 10;
             let st20_all = unsafe { rd::<u8>(vcl_all + nm::VCL_STRIDES + 20) };
-            if vcnt_all < 1000 || (st20_all != 4 && st20_all != 16) {
+            let nonskin_ab = SHADER_AB_NONSKIN.load(core::sync::atomic::Ordering::Relaxed);
+            if (vcnt_all < 1000 && !nonskin_ab) || (st20_all != 4 && st20_all != 16) {
                 continue;
             }
             let hd_sg = unsafe { rd::<usize>(entry0 + nm::COMP_SG_HD) };
@@ -3269,7 +3274,25 @@ impl EnhancedAvatarSwap {
                 is_uncovered_head: is_uncovered_head_palette(pal_all),
             });
         }
-        let lender = select_shader_lender(&lender_cands).map(|idx| lender_cands[idx]);
+        let lender = if SHADER_AB_NONSKIN.load(core::sync::atomic::Ordering::Relaxed) {
+            // A/B (test only): the cleanest non-skin `st20 == 4` shader instead of the skin one.
+            let pool: Vec<LenderCandidate> =
+                lender_cands.iter().copied().filter(|c| !c.has_skin && c.st20 == 4).collect();
+            viper::log!(
+                "model-replacement:   shader A/B non-skin: {} candidate(s) {:?}",
+                pool.len(),
+                pool.iter().map(|c| (c.comp_idx, c.tex_cnt, c.compat_count)).collect::<Vec<_>>(),
+            );
+            match select_shader_lender(&pool) {
+                Some(i) => Some(pool[i]),
+                None => {
+                    viper::log!("model-replacement:   shader A/B non-skin: none usable, keeping the default lender");
+                    select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+                }
+            }
+        } else {
+            select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+        };
         if let Some(l) = lender {
             let has_tan = (l.attr_mask & ((1u64 << 9) | (1u64 << 10))) != 0;
             viper::log!(
