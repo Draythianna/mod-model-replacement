@@ -44,7 +44,11 @@ unsafe fn rd<T: Copy>(addr: usize) -> T {
 
 /// `viper::native_mesh::ped_draw_handler`, checked only when the entity's drawable pointer changed.
 pub(crate) fn ped_draw_handler(ped: &Ped<'_>) -> usize {
-    let Ok(p) = ped.entity().live() else { return 0 };
+    let e = ped.entity();
+    if !e.is_alive() {
+        return 0;
+    }
+    let p = e.address();
     if !plausible(p) {
         return 0;
     }

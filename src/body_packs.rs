@@ -5250,7 +5250,7 @@ impl BodyPackManager {
             match install_pack_on_ped(&ped, &self.cache[ci], mode) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
-                    tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv);
+                    tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
                     // Compute signature AFTER `install_pack_on_ped` (which updates `RD_HIDDEN_MASK`
                     // and `COMP_DRW_MID`) so the watchdog does not immediately trigger a spurious
                     // reapply 100 ms later!
