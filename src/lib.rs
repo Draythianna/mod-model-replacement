@@ -706,6 +706,8 @@ struct FrontendState {
     saved_protagonist: Option<(Model, protagonist_swap::VoiceMode)>,
     /// Custom Body & Character Pack loader (`mods\body_packs\*\body_pack.json`, Hybrid & Full).
     body_packs: body_packs::BodyPackManager,
+    /// The pack `bp_apply` last applied (test only).
+    bp_apply_done: Option<alloc::string::String>,
     skin_probe: skin_probe::SkinProbe,
     first_toml_poll: bool,
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
@@ -2536,6 +2538,7 @@ pub fn register(m: &mut Mod) {
         protagonist,
         saved_protagonist: None,
         body_packs: body_packs::BodyPackManager::new(),
+        bp_apply_done: None,
         skin_probe: skin_probe::SkinProbe::default(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
@@ -4928,6 +4931,19 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         if let Some(b) = get_bool(key) {
             flag.store(b, core::sync::atomic::Ordering::Relaxed);
             body_packs::set_tex_debug(None, None);
+        }
+    }
+    // Test only: `bp_apply = "<pack folder>"` applies that body pack to Lucia (the player or the
+    // nearest Lucia ped) once per change of the value; no key, nothing happens.
+    if let Some(folder) = get("bp_apply") {
+        let folder = folder.trim().trim_matches('"');
+        if !folder.is_empty() && s.bp_apply_done.as_deref() != Some(folder) {
+            s.body_packs.ensure_scanned();
+            if let Some(idx) = s.body_packs.packs().iter().position(|p| p.folder_name == folder) {
+                let r = s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia);
+                viper::log!("body_packs: bp_apply '{folder}' -> {:?}", r);
+                s.bp_apply_done = Some(alloc::string::String::from(folder));
+            }
         }
     }
     if let Some(v) = get("shader_ab") {
