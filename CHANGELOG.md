@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2-beta.23
+
+- **Fixed: the custom model shattering into large dark shards when the character's clothes were taken off before applying it (reported by Anna / Draythianna) (`src/avatar_swap.rs`).**
+  - **Root cause**: each outfit part that carries the model gets its vertices built against a bone palette extended with the model's bones, and that palette is then written into the part's model and the GPU palette maps (`pmaps`) it uses. The bare body pieces share their palette maps, and two hosts sharing maps cannot hold two different palettes: the second one was refused at install (`pmap_conflict`), but its vertices had already been built against the refused palette, so they were skinned to the wrong bones.
+  - **Fix**: hosts that share palette maps are built against ONE shared palette, extended in place so every bone a sibling already uses keeps its slot; all of them write that final palette. A host with no room left in the shared palette is not used. The log names such groups (`comp[...] share one bone palette`).
+- **Fixed: forced clothing (including "Capture & force current outfit") not showing after a `.glb` had been picked earlier in the session (reported by Anna) (`src/lib.rs`).**
+  - **Root cause**: choosing an in-game model left the earlier `.glb` as the first config rule, so the in-game build (and, since beta.21, the "Hide original entity" hide) could keep running on the character and hide the forced clothes.
+  - **Fix**: choosing an in-game model takes any `.glb` build and hide off and makes the model the only rule. The hide never applies to a character that an in-game model rule targets. Forced clothing applies to in-game model replacements; a `.glb` model replaces the clothes by design.
+
 ## 0.4.2-beta.22
 
 - **Fixed: original white clothing still drawing under the custom model with "Hide original entity" on (`Beast_classic.glb` split over 7 outfit parts; reported and tested by Anna / Draythianna) (`src/ped_tex.rs`, `src/avatar_swap.rs`).**

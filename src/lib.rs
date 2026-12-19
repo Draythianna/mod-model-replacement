@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.22";
+pub const MOD_VERSION: &str = "0.4.2-beta.23";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2006,7 +2006,13 @@ impl FrontendState {
                 }
             }
         }
-        if want.is_none() {
+        // An in-game model rule on the player (with its forced clothing) owns the character.
+        let in_game_rule = self
+            .replacer
+            .rules()
+            .iter()
+            .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
+        if want.is_none() && !in_game_rule {
             if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
                 if !paths.is_empty() && target.targets_peds() && target_hits(target) {
                     want = Some((opts.hide_original, opts.skip_in_vehicle));
@@ -6323,6 +6329,16 @@ impl ReplaceMenu {
             // A picked character (a single entity) is changed in place by `tick_entity_swap`.
             s.swap_failed = None;
             let clothing = s.clothing_for_new_model(model);
+            // A `.glb` picked before stayed the first config rule: the in-game build kept running
+            // (and hiding the character's pieces) on top of this model, so forced clothing never
+            // showed. The rules now describe this model only.
+            s.restore_native_swap(g);
+            s.release_overlay_hide();
+            s.config_rules = vec![ConfigRule::InGame {
+                target: target.clone(),
+                model,
+                clothing: clothing.clone(),
+            }];
             s.replacer
                 .set_rules(g, vec![Rule::in_game(target, model, clothing)]);
             s.replacer.set_enabled(g, true);

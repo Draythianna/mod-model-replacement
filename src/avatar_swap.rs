@@ -2257,6 +2257,13 @@ impl EnhancedAvatarSwap {
             worst_cost: f32,
         }
 
+        struct PalGroup {
+            pmaps: Vec<usize>,
+            palette: Vec<u32>,
+            needed: Vec<u32>,
+            comps: Vec<usize>,
+        }
+
         let mpt = md_per_tri(work_asset);
         let vpt = n as f32 / tri_count.max(1) as f32;
         let mut scale = vec![1.0f32; cands.len()];
@@ -2270,6 +2277,12 @@ impl EnhancedAvatarSwap {
             };
             built_parts.clear();
             let mut overflow = false;
+            // Hosts whose models share GPU palette maps (`pmaps`) must end up with ONE palette:
+            // the maps hold one bone list, so a second host writing a different merged palette
+            // was refused at install (`pmap_conflict`) while its vertices had already been built
+            // against that palette, skinning them to the wrong bones (shattered model). Seen with
+            // the clothes taken off: the bare body pieces share their bone palette maps.
+            let mut pal_groups: Vec<PalGroup> = Vec::new();
 
             for (ci, cand) in cands.iter().enumerate() {
                 let tris: Vec<[u32; 3]> = work_asset
@@ -2317,9 +2330,56 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 }
-                let part_merged_pal = if use_own_pal && !cand.pmaps.is_empty() && cand.pal_writable {
-                    patch_host_palette_in_place(&cand.stock_pal, &part_needed)
-                        .or_else(|| cand.full_merged_pal.clone())
+                let group_idx = pal_groups
+                    .iter()
+                    .position(|gr| gr.pmaps.iter().any(|pm| cand.pmaps.contains(pm)));
+                let part_merged_pal = if let Some(gi) = group_idx {
+                    // Extend the shared palette in place: every bone a sibling already uses keeps
+                    // its slot (it is in `needed`), so the sibling's built vertices stay valid.
+                    let gr = &mut pal_groups[gi];
+                    let mut needed = gr.needed.clone();
+                    for &b in &part_needed {
+                        if !needed.contains(&b) {
+                            needed.push(b);
+                        }
+                    }
+                    let merged = if gr.palette.len() == cand.stock_pal.len() {
+                        patch_host_palette_in_place(&gr.palette, &needed)
+                    } else {
+                        None
+                    };
+                    let Some(merged) = merged else {
+                        // No room for both parts' bones in the shared palette: drop this host.
+                        viper::log!(
+                            "model-replacement: comp[{}] shares a bone palette with comp{:?} without room for both parts' bones; not used as a host",
+                            cand.idx,
+                            gr.comps,
+                        );
+                        scale[ci] = 0.0;
+                        overflow = true;
+                        continue;
+                    };
+                    gr.palette = merged.clone();
+                    gr.needed = needed;
+                    gr.comps.push(cand.idx);
+                    for pm in &cand.pmaps {
+                        if !gr.pmaps.contains(pm) {
+                            gr.pmaps.push(*pm);
+                        }
+                    }
+                    Some(merged)
+                } else if use_own_pal && !cand.pmaps.is_empty() && cand.pal_writable {
+                    let merged = patch_host_palette_in_place(&cand.stock_pal, &part_needed)
+                        .or_else(|| cand.full_merged_pal.clone());
+                    if let Some(ref m) = merged {
+                        pal_groups.push(PalGroup {
+                            pmaps: cand.pmaps.clone(),
+                            palette: m.clone(),
+                            needed: part_needed.clone(),
+                            comps: vec![cand.idx],
+                        });
+                    }
+                    merged
                 } else {
                     None
                 };
@@ -2416,7 +2476,22 @@ impl EnhancedAvatarSwap {
                     worst_cost,
                 });
             }
+            // Every host in a shared-palette group writes the group's final palette (a superset
+            // of what each one was built against, with the same slots for the bones it uses).
+            for bp in built_parts.iter_mut() {
+                let idx = cands[bp.ci].idx;
+                if let Some(gr) = pal_groups.iter().find(|gr| gr.comps.len() > 1 && gr.comps.contains(&idx)) {
+                    bp.part_merged_pal = Some(gr.palette.clone());
+                }
+            }
             if !overflow && !built_parts.is_empty() {
+                for gr in pal_groups.iter().filter(|gr| gr.comps.len() > 1) {
+                    viper::log!(
+                        "model-replacement: comp{:?} share one bone palette; all built against it ({} bones)",
+                        gr.comps,
+                        gr.needed.len(),
+                    );
+                }
                 fitted = true;
                 break;
             }
@@ -4452,6 +4527,31 @@ mod tests {
         assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, orig_counts);
         assert_eq!(gpu_remap, [0u16; 24]);
         assert!(saved_b0.is_empty());
+    }
+
+    #[test]
+    fn shared_palette_extension_keeps_every_sibling_bone_in_its_slot() {
+        use crate::rest_pose::patch_host_palette_in_place;
+        // Two bare-body hosts sharing one palette map: stock bones 1..=8.
+        let stock: Vec<u32> = (1..=8).collect();
+        let a_needed = [1u32, 2, 100, 101];
+        let a_pal = patch_host_palette_in_place(&stock, &a_needed).unwrap();
+        let b_needed = [3u32, 102, 103];
+        let mut union: Vec<u32> = a_needed.to_vec();
+        union.extend_from_slice(&b_needed);
+        let shared = patch_host_palette_in_place(&a_pal, &union).unwrap();
+        for id in a_needed {
+            let slot = a_pal.iter().position(|&p| p == id).unwrap();
+            assert_eq!(shared[slot], id, "sibling bone {id} moved");
+        }
+        for id in b_needed {
+            assert!(shared.contains(&id));
+        }
+        // No room for both: refused (the host is then dropped, never built on a refused palette).
+        let big: Vec<u32> = (200..206).collect();
+        let mut too_many = a_needed.to_vec();
+        too_many.extend_from_slice(&big);
+        assert!(patch_host_palette_in_place(&a_pal, &too_many).is_none());
     }
 
     #[test]
