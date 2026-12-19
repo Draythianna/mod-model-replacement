@@ -1155,8 +1155,6 @@ pub(crate) fn recompute_smooth_normals_welded(
 const NECK_MAX_HEAD_VERTS: usize = 40_000;
 /// Horizontal reach around the neck axis for both neck rings (m).
 const NECK_RADIUS: f32 = 0.10;
-/// Retail ring: vertices within this height of the head mesh's lowest neck vertex (m).
-const NECK_RETAIL_BAND: f32 = 0.008;
 /// The pack's top ring may sit this far below / above the retail ring (m).
 const NECK_SEARCH_BELOW: f32 = 0.08;
 const NECK_SEARCH_ABOVE: f32 = 0.06;
@@ -1172,7 +1170,10 @@ const NECK_BLEND: f32 = 0.04;
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct NeckSnap {
     pub ring: usize,
+    /// Edges of the retail neck loop the ring was matched to.
     pub retail_ring: usize,
+    /// Largest distance from a snapped ring vertex to the retail loop (m).
+    pub residual: f32,
     pub ring_z: f32,
     pub blended: usize,
     pub max_move: f32,
@@ -1184,6 +1185,148 @@ fn hdir(p: [f32; 3], axis: [f32; 2]) -> Option<([f32; 2], f32)> {
     (r > 1e-5).then(|| ([d[0] / r, d[1] / r], r))
 }
 
+/// The retail head mesh's neck opening: its open boundary edges (used by one triangle only) near
+/// the neck axis, grouped into connected loops; the loop lowest on average is the neck (eye and
+/// mouth openings sit higher). `positions` are bind positions, `tris` index them.
+pub(crate) fn retail_neck_loop(positions: &[[f32; 3]], tris: &[[u32; 3]], axis: [f32; 2]) -> Vec<[[f32; 3]; 2]> {
+    let mut count: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in tris {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if a != b {
+                *count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    let near = |v: u32| positions.get(v as usize).and_then(|&p| hdir(p, axis)).is_some_and(|(_, r)| r < NECK_RADIUS);
+    let open: Vec<(u32, u32)> = count.into_iter().filter(|&(e, c)| c == 1 && near(e.0) && near(e.1)).map(|(e, _)| e).collect();
+    // Connected components by shared vertex (vertices at the same spot count as shared).
+    let key = |v: u32| {
+        let p = positions[v as usize];
+        ((p[0] * 10_000.0) as i32, (p[1] * 10_000.0) as i32, (p[2] * 10_000.0) as i32)
+    };
+    let mut comp: Vec<usize> = (0..open.len()).collect();
+    fn find(c: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while c[r] != r {
+            r = c[r];
+        }
+        let mut j = i;
+        while c[j] != r {
+            let n = c[j];
+            c[j] = r;
+            j = n;
+        }
+        r
+    }
+    let mut first: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
+    for (i, &(a, b)) in open.iter().enumerate() {
+        for v in [a, b] {
+            match first.get(&key(v)).copied() {
+                Some(j) => {
+                    let (ri, rj) = (find(&mut comp, i), find(&mut comp, j));
+                    comp[ri] = rj;
+                }
+                None => {
+                    first.insert(key(v), i);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..open.len() {
+        let r = find(&mut comp, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mean_z = |g: &Vec<usize>| {
+        g.iter().map(|&i| positions[open[i].0 as usize][2] + positions[open[i].1 as usize][2]).sum::<f32>()
+            / (2 * g.len()).max(1) as f32
+    };
+    let Some(best) = groups
+        .values()
+        .filter(|g| g.len() >= 6)
+        .min_by(|a, b| mean_z(a).partial_cmp(&mean_z(b)).unwrap_or(core::cmp::Ordering::Equal))
+    else {
+        return Vec::new();
+    };
+    best.iter().map(|&i| [positions[open[i].0 as usize], positions[open[i].1 as usize]]).collect()
+}
+
+/// Radius and height of the retail loop in direction `dir` around the neck axis: the loop edge
+/// that `dir` crosses, interpolated by angle; the nearest loop vertex where no edge is crossed.
+fn loop_point_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> (f32, f32) {
+    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+    let mut best: Option<(f32, f32, f32)> = None; // (dot, r, z) nearest vertex fallback
+    for e in edges {
+        let (Some((da, ra)), Some((db, rb))) = (hdir(e[0], axis), hdir(e[1], axis)) else { continue };
+        let ca = cross(da, dir);
+        let cb = cross(dir, db);
+        let cab = cross(da, db);
+        let dot_mid = (da[0] + db[0]) * dir[0] + (da[1] + db[1]) * dir[1];
+        if cab.abs() > 1e-6 && ca * cab >= 0.0 && cb * cab >= 0.0 && dot_mid > 0.0 {
+            let t = (ca / (ca + cb)).clamp(0.0, 1.0);
+            return (ra + (rb - ra) * t, e[0][2] + (e[1][2] - e[0][2]) * t);
+        }
+        for (d, r, z) in [(da, ra, e[0][2]), (db, rb, e[1][2])] {
+            let dot = d[0] * dir[0] + d[1] * dir[1];
+            if best.is_none_or(|b| dot > b.0) {
+                best = Some((dot, r, z));
+            }
+        }
+    }
+    best.map_or((0.0, 0.0), |b| (b.1, b.2))
+}
+
+/// Distance from `p` to the nearest edge of the loop.
+fn dist_to_loop(p: [f32; 3], edges: &[[[f32; 3]; 2]]) -> f32 {
+    let mut best = f32::MAX;
+    for e in edges {
+        let ab = [e[1][0] - e[0][0], e[1][1] - e[0][1], e[1][2] - e[0][2]];
+        let ap = [p[0] - e[0][0], p[1] - e[0][1], p[2] - e[0][2]];
+        let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let t = if l2 > 1e-12 { ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = [ap[0] - ab[0] * t, ap[1] - ab[1] * t, ap[2] - ab[2] * t];
+        best = best.min(crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+    }
+    best
+}
+
+/// Triangles of a RAGE9 meshlet buffer (`MeshletData` CPU copy): `u32[0] & 0x7FFF` meshlets,
+/// `u32[1]` primitives, then 4-word descriptors, packed 7-bit local triangles and u16 vertex lists
+/// (the layout `build_rage_meshlet_buf` writes). Indices past `vcount` are dropped.
+pub(crate) fn decode_meshlet_tris(words: &[u32], vcount: usize) -> Vec<[u32; 3]> {
+    let mut out = Vec::new();
+    if words.len() < 3 {
+        return out;
+    }
+    let mc = (words[0] & 0x7FFF) as usize;
+    let tp = words[1] as usize;
+    let pbase = 3 + 4 * mc;
+    let vbase = pbase + tp;
+    let w = |k: usize| words.get(k).copied();
+    let vidx = |k: usize| w(vbase + k / 2).map(|x| (x >> (16 * (k & 1))) & 0xFFFF);
+    for m in 0..mc {
+        let (Some(d0), Some(d1)) = (w(3 + 4 * m), w(4 + 4 * m)) else { break };
+        let vc = ((d0 & 0x7F) + 1) as usize;
+        let pc = (((d0 >> 7) & 0x7F) + 1) as usize;
+        let po = (d1 >> 16) as usize;
+        let vo = (d1 & 0xFFFF) as usize;
+        for t in 0..pc {
+            let Some(p) = w(pbase + po + t) else { break };
+            let l = [p & 0x7F, (p >> 7) & 0x7F, (p >> 14) & 0x7F];
+            if l.iter().any(|&x| x as usize >= vc) {
+                continue;
+            }
+            let (Some(a), Some(b), Some(c)) = (vidx(vo + l[0] as usize), vidx(vo + l[1] as usize), vidx(vo + l[2] as usize)) else {
+                continue;
+            };
+            if (a as usize) < vcount && (b as usize) < vcount && (c as usize) < vcount {
+                out.push([a, b, c]);
+            }
+        }
+    }
+    out
+}
+
 /// Snaps the open top ring of the pack's neck (boundary edges near the neck axis) onto the retail
 /// head's lowest neck ring: each ring vertex keeps its own direction around the neck and takes the
 /// radius and height of the retail ring there (from the two retail ring vertices closest in
@@ -1192,40 +1335,15 @@ fn hdir(p: [f32; 3], axis: [f32; 2]) -> Option<([f32; 2], f32)> {
 pub(crate) fn snap_neck_ring(
     pos: &mut [[f32; 3]],
     indices: &[u32],
-    retail: &[[f32; 3]],
+    retail_loop: &[[[f32; 3]; 2]],
     axis: [f32; 2],
 ) -> Result<NeckSnap, String> {
-    // 1. Retail lower ring.
-    let near: Vec<([f32; 2], f32, f32)> = retail
-        .iter()
-        .filter_map(|&p| hdir(p, axis).filter(|&(_, r)| r < NECK_RADIUS).map(|(d, r)| (d, r, p[2])))
-        .collect();
-    if near.len() < 8 {
-        return Err(String::from("no retail neck geometry around the neck axis"));
+    // 1. The retail head's open neck edge loop (see `retail_neck_loop`).
+    if retail_loop.len() < 6 {
+        return Err(String::from("the retail head's lower neck edge loop is too small"));
     }
-    let z_min = near.iter().map(|n| n.2).fold(f32::MAX, f32::min);
-    let ring: Vec<([f32; 2], f32, f32)> = near.into_iter().filter(|n| n.2 <= z_min + NECK_RETAIL_BAND).collect();
-    if ring.len() < 6 {
-        return Err(String::from("the retail head's lower neck ring is too small"));
-    }
-    let target = |dir: [f32; 2]| -> (f32, f32) {
-        let mut best = [(f32::MIN, 0.0f32, 0.0f32); 2];
-        for &(d, r, z) in &ring {
-            let dot = d[0] * dir[0] + d[1] * dir[1];
-            if dot > best[0].0 {
-                best[1] = best[0];
-                best[0] = (dot, r, z);
-            } else if dot > best[1].0 {
-                best[1] = (dot, r, z);
-            }
-        }
-        if best[1].0 == f32::MIN {
-            return (best[0].1, best[0].2);
-        }
-        let w0 = (best[0].0 + 1.0).max(1e-4);
-        let w1 = (best[1].0 + 1.0).max(1e-4);
-        ((best[0].1 * w0 + best[1].1 * w1) / (w0 + w1), (best[0].2 * w0 + best[1].2 * w1) / (w0 + w1))
-    };
+    let z_min = retail_loop.iter().flat_map(|e| [e[0][2], e[1][2]]).fold(f32::MAX, f32::min);
+    let target = |dir: [f32; 2]| -> (f32, f32) { loop_point_at(retail_loop, axis, dir) };
 
     // 2. The pack's open top ring: boundary-edge vertices around the neck near that height.
     let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
@@ -1327,7 +1445,11 @@ pub(crate) fn snap_neck_ring(
         let p = &mut pos[v as usize];
         *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
     }
-    Ok(NeckSnap { ring: moves.len(), retail_ring: ring.len(), ring_z, blended, max_move })
+    let residual = moves
+        .iter()
+        .map(|&(v, _, _)| dist_to_loop(pos[v as usize], retail_loop))
+        .fold(0.0f32, f32::max);
+    Ok(NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move })
 }
 
 /// Hosts sharing GPU palette maps, and the one palette they all hold.
@@ -2141,6 +2263,8 @@ struct PedPackSwap {
     debug_bounds: ([f32; 3], [f32; 3]),
     was_simplified: bool,
     debug_uv_active: bool,
+    /// [`TEX_DEBUG_GEN`] these textures were bound for.
+    tex_debug_gen: u32,
     shader_guard: ShaderSlotGuard,
     comp_guard: Option<PedComponentGuard>,
     tex_backup: ShaderTextureBackup,
@@ -2550,7 +2674,7 @@ fn install_pack_on_ped(
     let mut uncovered_head_comp: Option<usize> = None;
     // Hybrid: the retail head/neck geometry kept on the character `(vb cpu, pos offset, verts)`,
     // read to close the neck seam onto its lower ring.
-    let mut kept_head_geoms: Vec<(usize, usize, usize)> = Vec::new();
+    let mut kept_head_geoms: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -2679,7 +2803,7 @@ fn install_pack_on_ped(
                 let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
                 let n = (vert_cap as usize).min(NECK_MAX_HEAD_VERTS);
                 if n > 0 && readable(gd.vb_gpu_addr, off0 + n * 8) {
-                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n));
+                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n, gd.meshlet_buf));
                 }
             }
             continue;
@@ -2965,19 +3089,41 @@ fn install_pack_on_ped(
             .find_map(|id| skeleton_bone_index(skel, id).and_then(|bi| binds.get(bi as usize).copied().flatten()))
             .map(|p| [p[0], p[1]]);
         if let Some(axis) = neck_xy {
-            let mut retail: Vec<[f32; 3]> = Vec::new();
-            for &(vb, off0, n) in &kept_head_geoms {
-                for i in 0..n {
-                    let v = viper::native_mesh::decode_position(vb, off0, i);
-                    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                        retail.push([v[2], v[1], v[0]]);
-                    }
+            // The lowest open edge loop over all kept head geometries is the neck opening.
+            let mut best_loop: Vec<[[f32; 3]; 2]> = Vec::new();
+            let mut best_z = f32::MAX;
+            for &(vb, off0, n, md_buf) in &kept_head_geoms {
+                let retail: Vec<[f32; 3]> = (0..n)
+                    .map(|i| {
+                        let v = viper::native_mesh::decode_position(vb, off0, i);
+                        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                            [v[2], v[1], v[0]]
+                        } else {
+                            [1.0e6; 3]
+                        }
+                    })
+                    .collect();
+                let md_cpu = try_read::<usize>(md_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
+                let md_words = try_read::<u32>(md_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
+                if !plausible(md_cpu) || md_words == 0 || md_words > 4_000_000 || !readable(md_cpu, md_words * 4) {
+                    continue;
+                }
+                let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_words) };
+                let tris = decode_meshlet_tris(words, n);
+                let lp = retail_neck_loop(&retail, &tris, axis);
+                if lp.is_empty() {
+                    continue;
+                }
+                let z = lp.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * lp.len()) as f32;
+                if z < best_z {
+                    best_z = z;
+                    best_loop = lp;
                 }
             }
-            match snap_neck_ring(&mut pos_bind, &asset.indices, &retail, axis) {
+            match snap_neck_ring(&mut pos_bind, &asset.indices, &best_loop, axis) {
                 Ok(st) => viper::log!(
-                    "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's lower ring ({} verts at z={:.3}), blended {} below, max move {:.1} mm",
-                    st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0,
+                    "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's open neck edge loop ({} edges, z={:.3}), blended {} below, max move {:.1} mm, max residual {:.1} mm",
+                    st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0, st.residual * 1000.0,
                 ),
                 Err(why) => viper::log!("body_packs: neck seam left as exported: {why}"),
             }
@@ -4200,6 +4346,7 @@ fn install_pack_on_ped(
         debug_bounds,
         was_simplified,
         debug_uv_active: false,
+        tex_debug_gen: TEX_DEBUG_GEN.load(core::sync::atomic::Ordering::Relaxed),
         shader_guard,
         comp_guard,
         tex_backup: ShaderTextureBackup::default(),
@@ -4263,6 +4410,26 @@ fn bind_all_pack_textures_on_sg(
     total
 }
 
+/// Body-pack texture A/B toggles (menu, default off). Bumping [`TEX_DEBUG_GEN`] rebinds.
+pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static DEBUG_NO_PACK_SPEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static TEX_DEBUG_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
+const HASH_BUMP_TEX: u32 = 0xD7C3_8241;
+const HASH_SPEC_TEX: u32 = 0xC1C0_1CC4;
+
+/// Sets one of the texture A/B toggles and makes active packs rebind.
+pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if let Some(v) = no_overlays {
+        DEBUG_NO_OVERLAYS.store(v, Relaxed);
+    }
+    if let Some(v) = no_spec {
+        DEBUG_NO_PACK_SPEC.store(v, Relaxed);
+    }
+    TEX_DEBUG_GEN.fetch_add(1, Relaxed);
+}
+
 fn tick_swap_textures(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -4276,7 +4443,8 @@ fn tick_swap_textures(
         return;
     };
     let active_diff_rt = debug_uv_tex.unwrap_or(real_diff_rt);
-    if !swap.tex_bound || swap.debug_uv_active != want_debug_uv {
+    let gen = TEX_DEBUG_GEN.load(core::sync::atomic::Ordering::Relaxed);
+    if !swap.tex_bound || swap.debug_uv_active != want_debug_uv || swap.tex_debug_gen != gen {
         if !active_diff_rt.is_ready(g)
             || loaded.tex_bump.is_some_and(|t| !t.is_ready(g))
             || loaded.tex_spec.is_some_and(|t| !t.is_ready(g))
@@ -4308,7 +4476,9 @@ fn tick_swap_textures(
         let n_bump = aux(loaded.tex_neutral[1]);
         let n_zero = aux(loaded.tex_neutral[2]);
         let bump_ptr = if want_debug_uv { n_bump } else { aux(loaded.tex_bump) };
-        let spec_ptr = if want_debug_uv { n_zero } else { aux(loaded.tex_spec) };
+        let no_spec = DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed);
+        let no_overlays = DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed);
+        let spec_ptr = if want_debug_uv || no_spec { n_zero } else { aux(loaded.tex_spec) };
 
         let sgs = swap.host_sgs.clone();
         let mut total = 0usize;
@@ -4316,7 +4486,24 @@ fn tick_swap_textures(
             total += bind_all_pack_textures_on_sg(
                 swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
             );
+            if no_overlays {
+                // A/B: every other texture slot of the shader (game overlays the known lists
+                // don't name) gets the flat grey neutral too.
+                if let Some(p) = n_detail {
+                    let keep = [HASH_DIFFUSE_TEX, HASH_BUMP_TEX, HASH_SPEC_TEX, HASH_ALT_DIFFUSE];
+                    let others: Vec<u32> = collect_sg_texture_hashes(sg).into_iter().filter(|h| !keep.contains(h)).collect();
+                    total += bind_shader_group_texture_hashes(sg, &others, p, &mut swap.tex_backup);
+                }
+            }
         }
+        if swap.tex_debug_gen != gen {
+            viper::log!(
+                "body_packs: texture debug: game overlay textures {}, pack spec map {}",
+                if no_overlays { "neutralised (all extra slots flat)" } else { "as usual" },
+                if no_spec { "UNBOUND (neutral)" } else { "bound" },
+            );
+        }
+        swap.tex_debug_gen = gen;
         let _ = swap.shader_guard.snapshot_bound();
         let first_bind = !swap.tex_bound;
         swap.tex_bound = true;
@@ -5113,6 +5300,20 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn meshlet_triangles_decode_from_the_packed_layout() {
+        // 1 meshlet, 4 verts, 2 prims; prims at word 7, vertex list (u16 pairs) at word 9.
+        let d0 = (4 - 1) | ((2 - 1) << 7);
+        let d1 = 0; // prim offset 0, vertex offset 0
+        let p0 = 0 | (1 << 7) | (2 << 14);
+        let p1 = 0 | (2 << 7) | (3 << 14);
+        let words = [0x8000_0001u32, 2, 4, d0, d1, 0, 0, p0, p1, 10 | (11 << 16), 12 | (13 << 16)];
+        let tris = super::decode_meshlet_tris(&words, 20);
+        assert_eq!(tris, alloc::vec![[10, 11, 12], [10, 12, 13]]);
+        // Indices past the vertex count are dropped.
+        assert_eq!(super::decode_meshlet_tris(&words, 12).len(), 0);
+    }
+
+    #[test]
     fn neck_ring_snaps_onto_the_retail_ring_and_refuses_a_far_mismatch() {
         use super::snap_neck_ring;
         let seg = 16usize;
@@ -5133,14 +5334,26 @@ mod tests {
             }
             (c, s)
         };
-        // Retail head: lower ring r=0.060 at z=0.400, plus a ring above it.
+        // Retail head: a neck tube with an open lower edge (r=0.060, z=0.400; sloping 0.400 ->
+        // 0.410 around the back to check per-direction targets) and an open upper edge.
         let mut retail = alloc::vec::Vec::new();
         for (r, z) in [(0.060f32, 0.400f32), (0.058, 0.430)] {
             for k in 0..seg {
                 let (c, s) = cs(ang(k));
-                retail.push([r * c, r * s, z]);
+                let slope = if z < 0.41 && s > 0.0 { 0.010 * s } else { 0.0 };
+                retail.push([r * c, r * s, z + slope]);
             }
         }
+        let mut rtris = alloc::vec::Vec::new();
+        for k in 0..seg as u32 {
+            let k1 = (k + 1) % seg as u32;
+            let (a, b, c, d) = (k, k1, k + seg as u32, k1 + seg as u32);
+            rtris.push([a, b, d]);
+            rtris.push([a, d, c]);
+        }
+        let lp = super::retail_neck_loop(&retail, &rtris, [0.0, 0.0]);
+        assert_eq!(lp.len(), seg, "the lower open loop of the retail tube");
+        assert!(lp.iter().all(|e| e[0][2] < 0.42 && e[1][2] < 0.42));
         // Pack neck tube: rows at z=0.33 and 0.37 (top, open), r=0.066.
         let mk = || {
             let mut pos = alloc::vec::Vec::new();
@@ -5159,17 +5372,19 @@ mod tests {
             idx.extend_from_slice(&[a, b, d, a, d, c]);
         }
         let mut pos = mk();
-        let st = snap_neck_ring(&mut pos, &idx, &retail, [0.0, 0.0]).expect("snap");
-        // Both open rows are boundary rows; the top one lands on the retail ring.
+        let st = snap_neck_ring(&mut pos, &idx, &lp, [0.0, 0.0]).expect("snap");
+        // The top open row lands ON the retail edge loop, sloping part included.
+        assert!(st.residual < 1.5e-3, "residual {}", st.residual);
         for k in seg..2 * seg {
             let p = pos[k];
             let r = crate::fallback_raster::sqrt_f32(p[0] * p[0] + p[1] * p[1]);
-            assert!((p[2] - 0.400).abs() < 2e-3, "z {}", p[2]);
+            assert!(p[2] > 0.398 && p[2] < 0.4115, "z {}", p[2]);
             assert!((r - 0.060).abs() < 2e-3, "r {r}");
         }
-        assert!(st.ring >= seg && st.max_move < 0.04);
-        // A retail ring 12 cm away is a different neck: refused, nothing moved.
-        let far: alloc::vec::Vec<[f32; 3]> = retail.iter().map(|p| [p[0], p[1], p[2] + 0.12]).collect();
+        assert!(st.ring >= seg && st.max_move < 0.05);
+        // A retail loop 12 cm away is a different neck: refused, nothing moved.
+        let far: alloc::vec::Vec<[[f32; 3]; 2]> =
+            lp.iter().map(|e| [[e[0][0], e[0][1], e[0][2] + 0.12], [e[1][0], e[1][1], e[1][2] + 0.12]]).collect();
         let mut pos2 = mk();
         let before = pos2.clone();
         assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0]).is_err());

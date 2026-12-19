@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2-beta.32
+
+- **Fixed: remaining neck gap on Hybrid body packs (reported by bobinson, analysed by the converter agent) (`src/body_packs.rs`).** The retail target ring was the retail verts within 8 mm of the single lowest neck vertex (10 verts): on a sloping neck edge they covered a short arc, and other directions got targets below or inside the real edge. MR now reads the kept retail head's triangles from its meshlet data, takes the head mesh's actual open boundary edge loop at the neck (edges used by one triangle, near the neck axis, the lowest loop), and snaps each pack ring vertex onto the point of that loop in its direction. Logged: loop size (edges) and the max residual distance to the loop.
+- **Added: two body-pack texture debug toggles (off by default) for the dark grainy patches (requested for bobinson's A/B) (`src/body_packs.rs`, `src/lib.rs`).** "Disable game overlay textures" gives every texture slot of the body shader except the pack's diffuse/normal/spec a flat neutral texture (on top of DetailTex, DetailBump and the overlay masks MR already neutralises); "Unbind pack spec map" replaces the pack's spec map with a neutral one. Each change rebinds at once and is logged (`texture debug: ...`).
+
 ## 0.4.2-beta.31
 
 - **Fixed: shoulder/deltoid distortion on body packs and custom models (reported by bobinson, measured by the converter agent) (`src/rest_pose.rs`).** The beta.25 limb fit stretched each segment uniformly from its proximal joint (bobinson's upper arm x1.12), which pulled the deltoid along with the elbow. The stretch is now spread along the segment with a smoothstep: no stretch at the shoulder/hip or at the elbow/knee (both joints keep their shape), the extra length lands mid-segment (locally at most 1 + 1.5 x the stretch, 1.18 for x1.12), and the elbow, wrist, knee and ankle still land exactly on the game's pivots. On a synthetic 28 cm upper arm at x1.12 a deltoid vertex 2 cm from the shoulder now moves 0.5 mm instead of 2.4 mm.

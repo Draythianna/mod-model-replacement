@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.31";
+pub const MOD_VERSION: &str = "0.4.2-beta.32";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -6194,6 +6194,16 @@ impl ReplaceMenu {
             Row::action("Live Pack Diagnostics")
                 .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
                 .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
+            Row::toggle(
+                "Disable game overlay textures",
+                body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Debug A/B (off by default): every texture slot of the body's shader except the pack's diffuse, normal and spec gets a flat neutral texture (game detail, wrinkle, dirt and other overlays)."),
+            Row::toggle(
+                "Unbind pack spec map",
+                body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -6820,6 +6830,18 @@ impl MenuHandler for ReplaceMenu {
                     *p = self.body_packs_page();
                 }
             }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 5, on } => {
+                body_packs::set_tex_debug(Some(on), None);
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_packs_page();
+                }
+            }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 6, on } => {
+                body_packs::set_tex_debug(None, Some(on));
+                if let Some(p) = menu.page_mut() {
+                    *p = self.body_packs_page();
+                }
+            }
             Event::Selected { page: PAGE_BODY_PACKS, row } => {
                 match row {
                     0 => {
@@ -6838,8 +6860,8 @@ impl MenuHandler for ReplaceMenu {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
                     }
-                    r if r >= 5 => {
-                        let idx = r - 5;
+                    r if r >= 7 => {
+                        let idx = r - 7;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
