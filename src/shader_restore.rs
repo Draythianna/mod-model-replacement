@@ -271,7 +271,7 @@ impl ShaderSlotGuard {
                 }
                 for &var_hash in hashes {
                     let Some(slot) =
-                        crate::shader_dump::var_slot_checked(shader, var_hash, VAR_TYPE_TEXTURE)
+                        native_mesh::shader_var_slot(shader, var_hash, VAR_TYPE_TEXTURE)
                     else {
                         continue;
                     };

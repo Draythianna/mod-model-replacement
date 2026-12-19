@@ -3868,6 +3868,7 @@ impl EnhancedAvatarSwap {
                 viper::log!("model-replacement: hide original: re-hid {rewrites} field(s) the game showed again");
             }
             if self.used_ped_tex_hooks {
+                crate::ped_tex::begin_alt_snapshot();
                 // Snapshot the hosts' alternate-drawable list heads here, on the game thread, with
                 // checked reads; the render-thread hook only compares values.
                 for &rdp in &rds {
@@ -4144,10 +4145,15 @@ impl EnhancedAvatarSwap {
                     self.host_sgs.push(sg);
                 }
                 let _ = self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
-                self.shader_guard.snapshot_bound();
                 rebinds += 1;
                 rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
             }
+        }
+        if rebinds > 0 {
+            // Once per walk, not per group (it checks every slot captured so far).
+            let t_rb = viper_rt::sys::now_us();
+            self.shader_guard.snapshot_bound();
+            rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
         }
         let walk_us = viper_rt::sys::now_us().saturating_sub(upkeep_t0);
         self.log_upkeep(now_ms, t_a.saturating_sub(t_start), Some((walk_us, rebinds, rebind_us)));

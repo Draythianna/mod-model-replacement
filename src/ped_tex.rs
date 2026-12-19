@@ -96,6 +96,10 @@ static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
 const ALT_LIST_SLOTS: usize = 64;
 static ALT_LISTS: [[AtomicUsize; 2]; ALT_LIST_SLOTS] = [const { [const { AtomicUsize::new(0) }; 2] }; ALT_LIST_SLOTS];
 static ALT_LIST_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// When each `ALT_LISTS` entry was last seen (`ALT_GEN` of that game tick).
+static ALT_LIST_SEEN: [AtomicUsize; ALT_LIST_SLOTS] = [const { AtomicUsize::new(0) }; ALT_LIST_SLOTS];
+/// Game-thread snapshot generation, bumped by [`begin_alt_snapshot`] once per tick.
+static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
 /// The host drawables holding the custom model, with their component: a node whose drawable is one
 /// of these draws the custom model with the garment's own shader group (its white fabric texture,
@@ -483,6 +487,9 @@ pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
     ALT_HOST_MASK.store(0, Ordering::Release);
     ALT_DRW_COUNT.store(0, Ordering::Release);
     ALT_LIST_COUNT.store(0, Ordering::Release);
+    for seen in &ALT_LIST_SEEN {
+        seen.store(0, Relaxed);
+    }
     let mut n = 0usize;
     for &(comp, drw) in host_drws.iter().take(ALT_DRW_SLOTS) {
         ALT_DRWS[n][0].store(drw, Relaxed);
@@ -493,22 +500,48 @@ pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
     ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
 }
 
-/// Records a host component's alternate-drawable list head read on the game thread (kept until
-/// the next [`set_alt_suppress`]; a full table keeps the newest by overwriting the oldest).
+/// Starts this game tick's snapshot of the hosts' alternate-drawable list heads.
+pub fn begin_alt_snapshot() {
+    ALT_GEN.fetch_add(1, Relaxed);
+}
+
+/// Records a host component's alternate-drawable list head read on the game thread. Heads seen in
+/// the last ticks stay (the render thread draws a frame behind); a new head takes a free slot or
+/// the one seen longest ago. (beta.36 and older overwrote slot `head % 64` once 64 heads had been
+/// seen: list heads are 16-byte aligned, so after ~12 outfit rebuilds the live hosts' heads
+/// fought over 4 slots and their original garments drew again, CrAcKy.)
 pub fn note_alt_list(head: usize, comp: usize) {
     if head < 0x1_0000 {
         return;
     }
+    let gen = ALT_GEN.load(Relaxed);
     let n = ALT_LIST_COUNT.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
-    if ALT_LISTS[..n].iter().any(|slot| slot[0].load(Relaxed) == head) {
-        return;
+    let heads: [usize; ALT_LIST_SLOTS] = core::array::from_fn(|i| ALT_LISTS[i][0].load(Relaxed));
+    let seen: [usize; ALT_LIST_SLOTS] = core::array::from_fn(|i| ALT_LIST_SEEN[i].load(Relaxed));
+    let (idx, new) = alt_list_slot(&heads[..n], &seen[..n], ALT_LIST_SLOTS, head);
+    if new {
+        ALT_LISTS[idx][0].store(0, Relaxed);
+        ALT_LISTS[idx][1].store(comp, Relaxed);
+        ALT_LISTS[idx][0].store(head, Relaxed);
+        if idx >= n {
+            ALT_LIST_COUNT.store(idx + 1, Ordering::Release);
+        }
     }
-    let idx = if n < ALT_LIST_SLOTS { n } else { head % ALT_LIST_SLOTS };
-    ALT_LISTS[idx][1].store(comp, Relaxed);
-    ALT_LISTS[idx][0].store(head, Relaxed);
-    if n < ALT_LIST_SLOTS {
-        ALT_LIST_COUNT.store(n + 1, Ordering::Release);
+    ALT_LIST_SEEN[idx].store(gen, Relaxed);
+}
+
+/// Where `head` goes among the `heads` in use (`seen` = the tick each was last seen) in a table of
+/// `cap`: its own slot if present, else the next unused one, else the one seen longest ago.
+/// Returns `(slot, is_new)`.
+fn alt_list_slot(heads: &[usize], seen: &[usize], cap: usize, head: usize) -> (usize, bool) {
+    if let Some(i) = heads.iter().position(|&h| h == head) {
+        return (i, false);
     }
+    if heads.len() < cap {
+        return (heads.len(), true);
+    }
+    let oldest = (0..heads.len()).min_by_key(|&i| seen[i]).unwrap_or(0);
+    (oldest, true)
 }
 
 /// `true` once the alternate-drawable hook is in place.
@@ -1188,6 +1221,43 @@ pub fn set_pack_mat_lender(
     PACK_LENDER_RD.store(expected_rd, Relaxed);
     PACK_MAT_TARGET_COUNT.store(n, Ordering::Release);
     PACK_LENDER_DH.store(lender_dh, Ordering::Release);
+}
+
+#[cfg(test)]
+mod alt_list_tests {
+    use super::alt_list_slot;
+
+    #[test]
+    fn live_hosts_keep_their_slots_after_many_outfit_rebuilds() {
+        // 64 slots, 5 hosts whose list heads change on every rebuild (16-byte aligned).
+        let cap = 64;
+        let mut heads: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        let mut seen: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        let mut gen = 0usize;
+        for rebuild in 0..40usize {
+            let live: alloc::vec::Vec<usize> = (0..5).map(|h| 0x10_0000 + (rebuild * 5 + h) * 0x40).collect();
+            for _tick in 0..3 {
+                gen += 1;
+                for &head in &live {
+                    let (i, new) = alt_list_slot(&heads, &seen, cap, head);
+                    if new {
+                        if i == heads.len() {
+                            heads.push(head);
+                            seen.push(gen);
+                        } else {
+                            heads[i] = head;
+                        }
+                    }
+                    seen[i] = gen;
+                }
+            }
+            // Every live head is in the table after the ticks of this rebuild.
+            for &head in &live {
+                assert!(heads.contains(&head), "rebuild {rebuild}: head {head:#x} lost");
+            }
+        }
+        assert_eq!(heads.len(), cap);
+    }
 }
 
 #[cfg(test)]
