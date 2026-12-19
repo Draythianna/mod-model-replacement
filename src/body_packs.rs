@@ -1164,9 +1164,10 @@ const NECK_MAX_HEAD_VERTS: usize = 40_000;
 /// Horizontal reach around the neck axis for both neck rings (m).
 const NECK_RADIUS: f32 = 0.10;
 /// The pack's top ring may sit this far below / above the retail ring (m).
-/// (12 cm since packs without the VaM neck open at the torso top, below the old 8 cm window.)
-const NECK_SEARCH_BELOW: f32 = 0.12;
-const NECK_SEARCH_ABOVE: f32 = 0.06;
+/// The pack's open top ring is searched this far below / above the Neck0 bone (m): wide enough
+/// for packs that open at the torso top, independent of where the retail loop sits.
+const NECK_SEARCH_BELOW: f32 = 0.15;
+const NECK_SEARCH_ABOVE: f32 = 0.12;
 /// The pack's open ring may be this much wider than the retail neck (a torso-top opening).
 const NECK_PACK_RADIUS_FACTOR: f32 = 1.3;
 /// The pack's top ring: open-edge vertices within this height of the highest one (m).
@@ -1199,7 +1200,7 @@ fn hdir(p: [f32; 3], axis: [f32; 2]) -> Option<([f32; 2], f32)> {
 /// The retail head mesh's neck opening: its open boundary edges (used by one triangle only) near
 /// the neck axis, grouped into connected loops; the loop lowest on average is the neck (eye and
 /// mouth openings sit higher). `positions` are bind positions, `tris` index them.
-pub(crate) fn retail_neck_loop(positions: &[[f32; 3]], tris: &[[u32; 3]], axis: [f32; 2]) -> Vec<[[f32; 3]; 2]> {
+pub(crate) fn retail_neck_loops(positions: &[[f32; 3]], tris: &[[u32; 3]], axis: [f32; 2]) -> Vec<Vec<[[f32; 3]; 2]>> {
     let mut count: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in tris {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -1248,18 +1249,83 @@ pub(crate) fn retail_neck_loop(positions: &[[f32; 3]], tris: &[[u32; 3]], axis: 
         let r = find(&mut comp, i);
         groups.entry(r).or_default().push(i);
     }
-    let mean_z = |g: &Vec<usize>| {
-        g.iter().map(|&i| positions[open[i].0 as usize][2] + positions[open[i].1 as usize][2]).sum::<f32>()
-            / (2 * g.len()).max(1) as f32
-    };
-    let Some(best) = groups
+    groups
         .values()
         .filter(|g| g.len() >= 6)
-        .min_by(|a, b| mean_z(a).partial_cmp(&mean_z(b)).unwrap_or(core::cmp::Ordering::Equal))
-    else {
-        return Vec::new();
-    };
-    best.iter().map(|&i| [positions[open[i].0 as usize], positions[open[i].1 as usize]]).collect()
+        .map(|g| g.iter().map(|&i| [positions[open[i].0 as usize], positions[open[i].1 as usize]]).collect())
+        .collect()
+}
+
+/// How far a loop goes round the neck axis (degrees): 360 minus the largest gap between the
+/// directions of its vertices.
+pub(crate) fn loop_coverage_deg(edges: &[[[f32; 3]; 2]], axis: [f32; 2]) -> f32 {
+    let mut ang: Vec<f32> = edges
+        .iter()
+        .flat_map(|e| [e[0], e[1]])
+        .filter_map(|p| hdir(p, axis).map(|(d, _)| atan2_deg(d[1], d[0])))
+        .collect();
+    if ang.len() < 2 {
+        return 0.0;
+    }
+    ang.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let mut gap = ang[0] + 360.0 - ang[ang.len() - 1];
+    for w in ang.windows(2) {
+        gap = gap.max(w[1] - w[0]);
+    }
+    360.0 - gap
+}
+
+/// `atan2(y, x)` in degrees, 0..360 (polynomial, about 0.1 degree).
+fn atan2_deg(y: f32, x: f32) -> f32 {
+    let (ax, ay) = (x.abs(), y.abs());
+    if ax < 1e-12 && ay < 1e-12 {
+        return 0.0;
+    }
+    let a = ax.min(ay) / ax.max(ay);
+    let s = a * a;
+    let mut r = ((-0.046_496_475 * s + 0.159_314_22) * s - 0.327_622_76) * s * a + a;
+    if ay > ax {
+        r = core::f32::consts::FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = core::f32::consts::PI - r;
+    }
+    if y < 0.0 {
+        r = -r;
+    }
+    let d = r.to_degrees();
+    if d < 0.0 { d + 360.0 } else { d }
+}
+
+/// Least coverage for a loop to count as the neck opening (degrees).
+const NECK_LOOP_MIN_COVERAGE: f32 = 300.0;
+
+/// The neck opening among `loops`: going at least [`NECK_LOOP_MIN_COVERAGE`] round the neck axis,
+/// the one whose mean height is closest to `neck_z` (the Neck0 bone). Returns it with its lowest
+/// height and coverage.
+pub(crate) fn pick_neck_loop(
+    loops: Vec<Vec<[[f32; 3]; 2]>>,
+    axis: [f32; 2],
+    neck_z: f32,
+) -> Option<(Vec<[[f32; 3]; 2]>, f32, f32)> {
+    let mean_z = |l: &Vec<[[f32; 3]; 2]>| l.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * l.len()).max(1) as f32;
+    loops
+        .into_iter()
+        .map(|l| {
+            let cov = loop_coverage_deg(&l, axis);
+            (l, cov)
+        })
+        .filter(|(_, cov)| *cov >= NECK_LOOP_MIN_COVERAGE)
+        .min_by(|a, b| {
+            (mean_z(&a.0) - neck_z)
+                .abs()
+                .partial_cmp(&(mean_z(&b.0) - neck_z).abs())
+                .unwrap_or(core::cmp::Ordering::Equal)
+        })
+        .map(|(l, cov)| {
+            let zmin = l.iter().flat_map(|e| [e[0][2], e[1][2]]).fold(f32::MAX, f32::min);
+            (l, zmin, cov)
+        })
 }
 
 /// Radius and height of the retail loop in direction `dir` around the neck axis: the loop edge
@@ -1348,6 +1414,7 @@ pub(crate) fn snap_neck_ring(
     indices: &[u32],
     retail_loop: &[[[f32; 3]; 2]],
     axis: [f32; 2],
+    neck_z: f32,
 ) -> Result<NeckSnap, String> {
     // 1. The retail head's open neck edge loop (see `retail_neck_loop`).
     if retail_loop.len() < 6 {
@@ -1363,9 +1430,11 @@ pub(crate) fn snap_neck_ring(
             *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }
     }
+    // Found independently of the retail loop's height: around the Neck0 bone.
+    let _ = z_min;
     let in_zone = |p: [f32; 3]| {
-        p[2] > z_min - NECK_SEARCH_BELOW
-            && p[2] < z_min + NECK_SEARCH_ABOVE
+        p[2] > neck_z - NECK_SEARCH_BELOW
+            && p[2] < neck_z + NECK_SEARCH_ABOVE
             && hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR)
     };
     let mut ring_v: Vec<u32> = Vec::new();
@@ -1394,7 +1463,7 @@ pub(crate) fn snap_neck_ring(
     }
     if ring_v.len() < 6 {
         return Err(format!(
-            "no open neck ring found on the pack within {:.0} cm below / {:.0} cm above the retail neck edge and {:.0} cm of the neck axis",
+            "no open neck ring found on the pack within {:.0} cm below / {:.0} cm above the neck bone and {:.0} cm of the neck axis",
             NECK_SEARCH_BELOW * 100.0,
             NECK_SEARCH_ABOVE * 100.0,
             NECK_RADIUS * NECK_PACK_RADIUS_FACTOR * 100.0,
@@ -2692,7 +2761,7 @@ fn install_pack_on_ped(
     let mut uncovered_head_comp: Option<usize> = None;
     // Hybrid: the retail head/neck geometry kept on the character `(vb cpu, pos offset, verts)`,
     // read to close the neck seam onto its lower ring.
-    let mut kept_head_geoms: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut kept_head_geoms: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -2821,7 +2890,21 @@ fn install_pack_on_ped(
                 let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
                 let n = (vert_cap as usize).min(NECK_MAX_HEAD_VERTS);
                 if n > 0 && readable(gd.vb_gpu_addr, off0 + n * 8) {
-                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n, gd.meshlet_buf));
+                    // Only the head's SKIN mesh has the neck edge (hair, lashes, accessories
+                    // have open edges of their own).
+                    let mut hsgs = Vec::new();
+                    if let Some(sgp) = try_read::<usize>(entry + nm::COMP_SG_HD) {
+                        if plausible(sgp) {
+                            hsgs.push(sgp);
+                        }
+                    }
+                    if let Some(dsg) = try_read::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) {
+                        if plausible(dsg) {
+                            hsgs.push(dsg);
+                        }
+                    }
+                    let skin = inspect_sg_summary(&hsgs).2;
+                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n, gd.meshlet_buf, skin));
                 }
             }
             continue;
@@ -3102,15 +3185,19 @@ fn install_pack_on_ped(
     // Hybrid: close the neck seam onto the retail head's lower neck ring (the converter cannot see
     // the retail head; MR can read it from the character).
     if mode == PackMode::Hybrid && !kept_head_geoms.is_empty() {
-        let neck_xy = [nm::BONE_NECK0, nm::BONE_HEAD]
+        let neck_bind = [nm::BONE_NECK0, nm::BONE_HEAD]
             .into_iter()
-            .find_map(|id| skeleton_bone_index(skel, id).and_then(|bi| binds.get(bi as usize).copied().flatten()))
-            .map(|p| [p[0], p[1]]);
-        if let Some(axis) = neck_xy {
-            // The lowest open edge loop over all kept head geometries is the neck opening.
-            let mut best_loop: Vec<[[f32; 3]; 2]> = Vec::new();
-            let mut best_z = f32::MAX;
-            for &(vb, off0, n, md_buf) in &kept_head_geoms {
+            .find_map(|id| skeleton_bone_index(skel, id).and_then(|bi| binds.get(bi as usize).copied().flatten()));
+        if let Some(nb) = neck_bind {
+            let axis = [nb[0], nb[1]];
+            let neck_z = nb[2];
+            let any_skin = kept_head_geoms.iter().any(|g| g.4);
+            // Open edge loops of the kept head's skin mesh; the neck opening is picked below.
+            let mut loops: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
+            for &(vb, off0, n, md_buf, skin) in &kept_head_geoms {
+                if any_skin && !skin {
+                    continue;
+                }
                 let retail: Vec<[f32; 3]> = (0..n)
                     .map(|i| {
                         let v = viper::native_mesh::decode_position(vb, off0, i);
@@ -3128,17 +3215,20 @@ fn install_pack_on_ped(
                 }
                 let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_words) };
                 let tris = decode_meshlet_tris(words, n);
-                let lp = retail_neck_loop(&retail, &tris, axis);
-                if lp.is_empty() {
-                    continue;
-                }
-                let z = lp.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * lp.len()) as f32;
-                if z < best_z {
-                    best_z = z;
-                    best_loop = lp;
-                }
+                loops.extend(retail_neck_loops(&retail, &tris, axis));
             }
-            match snap_neck_ring(&mut pos_bind, &asset.indices, &best_loop, axis) {
+            let n_loops = loops.len();
+            let (best_loop, loop_zmin, loop_cov) = pick_neck_loop(loops, axis, neck_z).unwrap_or((Vec::new(), 0.0, 0.0));
+            viper::log!(
+                "body_packs: neck seam: retail head {} open loop(s) from {} mesh(es); chosen: {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3})",
+                n_loops,
+                if any_skin { "skin" } else { "all head" },
+                best_loop.len(),
+                loop_zmin,
+                loop_cov,
+                neck_z,
+            );
+            match snap_neck_ring(&mut pos_bind, &asset.indices, &best_loop, axis, neck_z) {
                 Ok(st) => viper::log!(
                     "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's open neck edge loop ({} edges, z={:.3}), blended {} below, max move {:.1} mm, max residual {:.1} mm",
                     st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0, st.residual * 1000.0,
@@ -5407,8 +5497,20 @@ mod tests {
             rtris.push([a, b, d]);
             rtris.push([a, d, c]);
         }
-        let lp = super::retail_neck_loop(&retail, &rtris, [0.0, 0.0]);
+        let loops = super::retail_neck_loops(&retail, &rtris, [0.0, 0.0]);
+        assert_eq!(loops.len(), 2, "both open edges of the retail tube");
+        // A short arc (hair ends / a UV seam) lower than the neck must not be picked.
+        let mut decoy = alloc::vec::Vec::new();
+        for k in 0..6 {
+            let (c0, s0) = cs(ang(k) * 0.2);
+            let (c1, s1) = cs(ang(k + 1) * 0.2);
+            decoy.push([[0.06 * c0, 0.06 * s0, 0.36], [0.06 * c1, 0.06 * s1, 0.36]]);
+        }
+        let mut all = loops.clone();
+        all.push(decoy);
+        let (lp, zmin, cov) = super::pick_neck_loop(all, [0.0, 0.0], 0.405).expect("neck loop");
         assert_eq!(lp.len(), seg, "the lower open loop of the retail tube");
+        assert!(cov > 300.0 && (zmin - 0.400).abs() < 1e-3, "cov {cov} zmin {zmin}");
         assert!(lp.iter().all(|e| e[0][2] < 0.42 && e[1][2] < 0.42));
         // Pack neck tube: rows at z=0.33 and 0.37 (top, open), r=0.066.
         let mk = || {
@@ -5428,7 +5530,7 @@ mod tests {
             idx.extend_from_slice(&[a, b, d, a, d, c]);
         }
         let mut pos = mk();
-        let st = snap_neck_ring(&mut pos, &idx, &lp, [0.0, 0.0]).expect("snap");
+        let st = snap_neck_ring(&mut pos, &idx, &lp, [0.0, 0.0], 0.40).expect("snap");
         // The top open row lands ON the retail edge loop, sloping part included.
         assert!(st.residual < 1.5e-3, "residual {}", st.residual);
         for k in seg..2 * seg {
@@ -5443,7 +5545,7 @@ mod tests {
             lp.iter().map(|e| [[e[0][0], e[0][1], e[0][2] + 0.12], [e[1][0], e[1][1], e[1][2] + 0.12]]).collect();
         let mut pos2 = mk();
         let before = pos2.clone();
-        assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0]).is_err());
+        assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0], 0.40).is_err());
         assert_eq!(pos2, before);
     }
 

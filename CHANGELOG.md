@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2-beta.34
+
+- **Fixed: "neck seam left as exported: no open neck ring found on the pack" since beta.32 (reported by bobinson, traced by the converter agent) (`src/body_packs.rs`).** beta.32 took the retail head's lowest open edge loop as the neck and then searched for the pack's ring only within a few cm of it; that loop could be hair ends, an accessory or a UV seam, so the pack's ring (unchanged since vam2gta6 0.2.8) fell outside the window. Now: only the head's skin mesh is used, a loop must go at least 300 degrees round the neck, the one closest to the Neck0 bone's height is chosen, and the pack's topmost open ring is searched around the Neck0 bone (15 cm below to 12 cm above), independent of the retail loop. Logged: number of loops, the chosen loop's edges, min z and angular coverage.
+
 ## 0.4.2-beta.33
 
 - **Fixed: flat, blown-out white patches on body-pack skin in sunlight (reported by bobinson, confirmed from his clips) (`src/body_packs.rs`, `src/avatar_swap.rs`).**
