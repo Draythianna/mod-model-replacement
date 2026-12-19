@@ -144,6 +144,8 @@ main.remember = "Remember rules between sessions"
 main.remember_desc = "On: the rule saved with Save settings comes back when the game starts. Off: every start uses only the launcher's rules."
 main.clear_saved = "Clear saved rules"
 main.clear_saved_desc = "Forgets the rule saved with Save settings (back to mods/viper_model_replacement.toml)."
+main.auto_apply = "Auto apply"
+main.auto_apply_desc = "On: picking a target, a replacement or a preset applies it at once (no Apply step)."
 
 # Shared rows of the pickers.
 pick.browse_peds = "Browse all ped models..."

@@ -93,6 +93,14 @@ static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Render data whose host components must never take the alternate drawable, and the host mask.
 static ALT_RDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
+/// The host drawables holding the custom model, with their component: a node whose drawable is one
+/// of these draws the custom model with the garment's own shader group (its white fabric texture,
+/// over the properly shaded custom model), wherever the node's list belongs.
+const ALT_DRW_SLOTS: usize = 16;
+static ALT_DRWS: [[AtomicUsize; 2]; ALT_DRW_SLOTS] = [const { [const { AtomicUsize::new(0) }; 2] }; ALT_DRW_SLOTS];
+static ALT_DRW_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// `CPedCompEntry_FindAltDrawNode` node: `+0x10` drawable drawn instead of the entry's own.
+const ALT_NODE_DRAWABLE: usize = 0x10;
 /// Hosts whose alternate drawable was suppressed (bit per component), and how many times.
 pub static ALT_HIT_MASK: AtomicUsize = AtomicUsize::new(0);
 pub static ALT_HITS: AtomicUsize = AtomicUsize::new(0);
@@ -463,14 +471,37 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
         ALT_HITS.fetch_add(1, Relaxed);
         return 0;
     }
+    if r >= 0x1_0000 {
+        let node_drw = unsafe { *((r + ALT_NODE_DRAWABLE) as *const usize) };
+        let n = ALT_DRW_COUNT.load(Ordering::Acquire).min(ALT_DRW_SLOTS);
+        for slot in &ALT_DRWS[..n] {
+            if node_drw != 0 && slot[0].load(Relaxed) == node_drw {
+                let comp = slot[1].load(Relaxed);
+                if comp < 64 {
+                    ALT_HIT_MASK.fetch_or(1usize << comp, Relaxed);
+                }
+                ALT_HITS.fetch_add(1, Relaxed);
+                return 0;
+            }
+        }
+    }
     r
 }
 
 /// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
 /// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
-pub fn set_alt_suppress(rds: &[usize], host_mask: u64) {
+pub fn set_alt_suppress(rds: &[usize], host_mask: u64, host_drws: &[(usize, usize)]) {
+    ALT_HOST_MASK.store(0, Ordering::Release);
+    ALT_DRW_COUNT.store(0, Ordering::Release);
     ALT_RDS[0].store(rds.first().copied().unwrap_or(0), Relaxed);
     ALT_RDS[1].store(rds.get(1).copied().unwrap_or(0), Relaxed);
+    let mut n = 0usize;
+    for &(comp, drw) in host_drws.iter().take(ALT_DRW_SLOTS) {
+        ALT_DRWS[n][0].store(drw, Relaxed);
+        ALT_DRWS[n][1].store(comp, Relaxed);
+        n += 1;
+    }
+    ALT_DRW_COUNT.store(n, Ordering::Release);
     ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
 }
 

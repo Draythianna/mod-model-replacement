@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.23";
+pub const MOD_VERSION: &str = "0.4.2-beta.24";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -585,6 +585,8 @@ impl LaunchGate {
 
 struct FrontendState {
     auto_enable: bool,
+    /// Picking a target or a replacement in the menu applies it at once (no Apply step).
+    auto_apply: bool,
     replacer: ModelReplacer,
     config_rules: Vec<ConfigRule>,
     /// Label of the currently selected `.glb` file(s) for the primary rule (for UI display).
@@ -1726,7 +1728,32 @@ impl FrontendState {
         }
     }
 
+    /// A `.glb` picked earlier stays the (only) config rule when an in-game model, an Appearance
+    /// Menu preset or forced clothing becomes the primary rule by a path that does not rewrite the
+    /// config rules. The stale `.glb` rule then kept its in-game build (and its hide) on the
+    /// character, and while that build is active the replacer does not tick, so in-game model
+    /// changes, presets and forced/removed clothing never reached the character. Makes the config
+    /// rule follow the primary in-game rule and takes the `.glb` build off.
+    fn drop_stale_glb_config(&mut self, g: &Game<'_>) {
+        if self.config_rules.len() != 1 || !matches!(self.config_rules.first(), Some(ConfigRule::ExternalGlb { .. })) {
+            return;
+        }
+        let Some(Rule { target, replacement: Replacement::InGame { model, clothing } }) = self.replacer.rules().first().cloned()
+        else {
+            return;
+        };
+        viper::log!(
+            "model-replacement: in-game model {} replaced the '.glb' rule; taking the custom model off",
+            model_label(model),
+        );
+        self.config_rules = vec![ConfigRule::InGame { target, model, clothing }];
+        self.primary_glb_label.clear();
+        self.restore_native_swap(g);
+        self.release_overlay_hide();
+    }
+
     fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
+        self.drop_stale_glb_config(g);
         if !self.prefer_native_mesh || !self.replacer.is_enabled() {
             if self.avatar_swap.is_some() || self.native_swap.is_some() {
                 self.restore_native_swap(g);
@@ -2340,6 +2367,7 @@ pub fn register(m: &mut Mod) {
         body_packs: body_packs::BodyPackManager::new(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
+        auto_apply: m.setting_bool(AUTO_APPLY_KEY).unwrap_or(false),
         entity_dress: None,
         entity_dressed: None,
         swap_failed: None,
@@ -4445,6 +4473,20 @@ fn toml_remember(text: &str) -> bool {
 
 /// Turns "Remember rules between sessions" on or off: written to the config file (where the
 /// launcher page shows it too) without reloading the rules from it.
+/// `viper_model_replacement.toml` key of the menu's "Auto apply" option.
+const AUTO_APPLY_KEY: &str = "auto_apply";
+
+fn set_auto_apply(s: &mut FrontendState, on: bool) -> Result<()> {
+    s.auto_apply = on;
+    let text = read_config_toml().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let new = saved::set_mod_key(&text, AUTO_APPLY_KEY, if on { "true" } else { "false" });
+    if !write_config_toml(new.as_bytes()) {
+        return Err(Error::InvalidArgument("could not write mods/viper_model_replacement.toml"));
+    }
+    s.last_toml_hash = fnv1a_64(new.as_bytes());
+    Ok(())
+}
+
 fn set_remember(s: &mut FrontendState, on: bool) -> Result<()> {
     s.remember = on;
     let text = read_config_toml().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
@@ -4628,6 +4670,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
 
     let enabled = get_bool("enabled").unwrap_or(s.replacer.is_enabled());
     s.remember = get_bool(saved::REMEMBER_KEY).unwrap_or(true);
+    s.auto_apply = get_bool(AUTO_APPLY_KEY).unwrap_or(s.auto_apply);
     if let Some(b) = get_bool("native_mesh") {
         s.prefer_native_mesh = b;
     }
@@ -5225,6 +5268,7 @@ const MAIN_AM_PRESET: usize = 13;
 const MAIN_SAVE: usize = 14;
 const MAIN_REMEMBER: usize = 15;
 const MAIN_CLEAR_SAVED: usize = 16;
+const MAIN_AUTO_APPLY: usize = 17;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -5614,7 +5658,19 @@ impl ReplaceMenu {
         viper::log!("model-replacement: target picked, not applied yet: {label}");
         self.staged_target = Some((target, String::from(label)));
         self.back_to_main(menu);
+        if self.shared.borrow().auto_apply {
+            self.auto_apply_staged(g, menu);
+            return;
+        }
         let _ = g.notify(&TR.f("notify.target_staged", &[("target", label)]));
+    }
+
+    /// "Auto apply": applies what was just picked. With nothing to keep from (no rule yet) and
+    /// only one side picked, it waits for the other side like Apply does.
+    fn auto_apply_staged(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        if let Err(e) = self.apply_staged(g, menu) {
+            let _ = g.notify(&e.localized());
+        }
     }
 
     /// Picks the replacement without applying it.
@@ -5623,6 +5679,10 @@ impl ReplaceMenu {
         viper::log!("model-replacement: replacement picked, not applied yet: {label}");
         self.staged_to = Some(to);
         self.back_to_main(menu);
+        if self.shared.borrow().auto_apply {
+            self.auto_apply_staged(g, menu);
+            return;
+        }
         let _ = g.notify(&TR.f("notify.replacement_staged", &[("replacement", &label)]));
     }
 
@@ -5891,6 +5951,7 @@ impl ReplaceMenu {
             Row::action(TR.t("main.save")).description(TR.t("main.save_desc")),
             Row::toggle(TR.t("main.remember"), s.remember).description(TR.t("main.remember_desc")),
             Row::action(TR.t("main.clear_saved")).description(TR.t("main.clear_saved_desc")),
+            Row::toggle(TR.t("main.auto_apply"), s.auto_apply).description(TR.t("main.auto_apply_desc")),
         ]
     }
 
@@ -6519,6 +6580,13 @@ impl MenuHandler for ReplaceMenu {
                     Ok(()) => TR.t("notify.remember_off"),
                     Err(e) => TR.f("notify.remember_failed", &[("error", &e.localized())]),
                 });
+            }
+            Event::Toggled { page: PAGE_MAIN, row: MAIN_AUTO_APPLY, on } => {
+                let res = set_auto_apply(&mut self.shared.borrow_mut(), on);
+                self.refresh_main(menu);
+                if let Err(e) = res {
+                    let _ = g.notify(&TR.f("notify.remember_failed", &[("error", &e.localized())]));
+                }
             }
             Event::Selected { page: PAGE_MAIN, row: MAIN_CLEAR_SAVED } => {
                 clear_saved_state(g)?;

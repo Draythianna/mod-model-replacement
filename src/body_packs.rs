@@ -42,7 +42,7 @@ use crate::avatar_swap::{
     find_exact_palette_maps, force_opaque_rgba8_alpha, grow_rd_active_bones_for_specs,
     host_buffer_room, inspect_sg_summary, install_native_skin_remap_buffer,
     is_uncovered_head_palette, layout_compatible, pal_mem_writable_unaligned,
-    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents,
+    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents, revert_rebuilt_rd_palette,
     restore_active_bone_buffers, restore_gpu_skin_u16_backup, restore_gpu_skin_u32_backup,
     restore_native_skin_remap_buffers, sanitize_ped_meta_entry, select_shader_lender,
     should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
@@ -1151,6 +1151,42 @@ pub(crate) fn recompute_smooth_normals_welded(
     }
 }
 
+/// A skin vertex normal further than this from the welded, area-weighted smooth normal is a hard
+/// (flat or seam-split) normal, which shades a body as visible facets (bobinson's breasts).
+pub(crate) const SPLIT_NORMAL_DEG: f32 = 25.0;
+/// `cos(SPLIT_NORMAL_DEG)`.
+const SPLIT_NORMAL_COS: f32 = 0.906_307_8;
+
+/// Replaces every vertex normal more than [`SPLIT_NORMAL_DEG`] away from the welded smooth normal
+/// (flat-shaded exports, normals split across UV/geograft seams), keeping the file's normals
+/// elsewhere. Returns how many were replaced.
+pub(crate) fn smooth_split_normals(positions: &[[f32; 3]], indices: &[u32], normals: &mut [[f32; 3]]) -> usize {
+    if normals.len() != positions.len() {
+        return 0;
+    }
+    let mut smooth = normals.to_vec();
+    recompute_smooth_normals_welded(positions, indices, &mut smooth);
+    let cos_max = SPLIT_NORMAL_COS;
+    let mut replaced = 0usize;
+    for (n, sm) in normals.iter_mut().zip(smooth.iter()) {
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        let s2 = sm[0] * sm[0] + sm[1] * sm[1] + sm[2] * sm[2];
+        if s2 < 1e-12 {
+            continue;
+        }
+        let dot = if l2 > 1e-12 {
+            (n[0] * sm[0] + n[1] * sm[1] + n[2] * sm[2]) / crate::fallback_raster::sqrt_f32(l2 * s2)
+        } else {
+            -1.0
+        };
+        if !(dot >= cos_max) {
+            *n = *sm;
+            replaced += 1;
+        }
+    }
+    replaced
+}
+
 /// Computes the exact component indices to keep visible (`hide_ped_components_keep`) for `mode`.
 pub fn compute_keep_indices(
     roles: &[(usize, ComponentRole)],
@@ -1787,6 +1823,7 @@ struct SavedModelPalette {
     orig_u16: Vec<u16>,
     merged_u16: Vec<u16>,
     pmaps: Vec<(usize, Vec<u16>)>,
+    comp_idx: usize,
 }
 
 struct LoadedPackAssets {
@@ -1912,6 +1949,8 @@ impl PedPackSwap {
             for (drw, orig_bmask) in self.saved_bucket_masks.drain(..) {
                 let _ = try_write(drw + nm::DRAWABLE_BUCKET_MASKS, orig_bmask);
             }
+            let mut revert_flush: Vec<(usize, &'static str)> = Vec::new();
+            let mut reverted = (0usize, 0usize);
             for sp in self.saved_palettes.drain(..) {
                 if same_rd {
                     for (pm, orig) in sp.pmaps {
@@ -1923,21 +1962,37 @@ impl PedPackSwap {
                     }
                 } else if plausible(cur_dh) && !sp.merged_u16.is_empty() && sp.orig_u16.len() == sp.merged_u16.len() {
                     // Outfit was rebuilt while `model->palette` still held `merged`: RAGE9 built
-                    // the NEW `CPedRenderData`'s `pmaps` from `merged`, so revert those NEW `pmaps`
-                    // back to `orig_u16` right alongside restoring `model->palette`!
-                    for pm in find_exact_palette_maps(cur_dh, &sp.merged_u16) {
-                        if pal_mem_writable_unaligned(pm, sp.orig_u16.len() * 2) {
-                            for (k, &bi) in sp.orig_u16.iter().enumerate() {
-                                let _ = try_write(pm + k * 2, bi);
-                            }
-                        }
-                    }
+                    // the NEW `CPedRenderData`'s `pmaps` AND its GPU skin remap from `merged`.
+                    // Revert both (the remap was left pointing at the merged bones, which the
+                    // next install then saved as "original": spikes on the vanilla body).
+                    let (p, r) = unsafe {
+                        revert_rebuilt_rd_palette(
+                            cur_dh,
+                            sp.comp_idx,
+                            &sp.orig_u16,
+                            &sp.merged_u16,
+                            &self.skel_parents,
+                            &self.glb_fallback_parents,
+                            self.pelvis_bi,
+                            &mut revert_flush,
+                        )
+                    };
+                    reverted.0 += p;
+                    reverted.1 += r;
                 }
                 if readable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                     for (k, &id) in sp.orig_ids.iter().enumerate() {
                         let _ = try_write(sp.pal_ptr + k * 4, id);
                     }
                 }
+            }
+            if reverted != (0, 0) {
+                viper::log!(
+                    "body_packs: outfit was rebuilt under the pack: pointed {} palette map(s) and {} skin remap slot(s) of the new render data back at the original bones",
+                    reverted.0,
+                    reverted.1,
+                );
+                let _ = sga_flush::flush_buffers(&revert_flush, "body_pack_restore_remap_revert");
             }
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
@@ -2565,6 +2620,13 @@ fn install_pack_on_ped(
         .collect();
     if was_simplified || asset.normals.len() != n {
         recompute_smooth_normals_welded(&pos_bind, &asset.indices, &mut norm_bind);
+    } else {
+        let replaced = smooth_split_normals(&pos_bind, &asset.indices, &mut norm_bind);
+        if replaced > 0 {
+            viper::log!(
+                "body_packs: smoothed {replaced} faceted/split vertex normal(s) (>{SPLIT_NORMAL_DEG:.0} deg off the welded smooth normal)"
+            );
+        }
     }
     let glb_joints_bind: Vec<[f32; 3]> = glb_joints.iter().map(|&p| map.apply(p)).collect();
     let recognised: Vec<bool> = joint_ids.iter().map(Option::is_some).collect();
@@ -3214,6 +3276,7 @@ fn install_pack_on_ped(
                                 orig_u16,
                                 merged_u16,
                                 pmaps: pmap_backups,
+                                comp_idx: cand.idx,
                             });
                             pal_tag = "own_pal_inplace";
                         }
@@ -4687,6 +4750,21 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_normals_on_a_smooth_cap_are_replaced_and_smooth_ones_kept() {
+        use super::smooth_split_normals;
+        // A flat quad (smooth normal +Z everywhere); vertex 3 carries a hard, 45 deg-off normal.
+        let pos = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
+        let idx = [0u32, 1, 2, 1, 3, 2];
+        let mut nrm = [[0.0f32, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.7071, 0.7071]];
+        assert_eq!(smooth_split_normals(&pos, &idx, &mut nrm), 1);
+        assert!((nrm[3][2] - 1.0).abs() < 1e-4);
+        // A normal within the threshold is kept as the file had it.
+        let mut nrm2 = [[0.0f32, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.2588, 0.9659]];
+        assert_eq!(smooth_split_normals(&pos, &idx, &mut nrm2), 0);
+        assert!((nrm2[3][1] - 0.2588).abs() < 1e-4);
+    }
+
     use super::*;
 
     #[test]

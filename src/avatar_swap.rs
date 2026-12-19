@@ -973,6 +973,59 @@ struct SavedModelPalette {
     pal_ptr: usize,
     orig_ids: Vec<u32>,
     pmaps: Vec<(usize, Vec<u16>)>,
+    comp_idx: usize,
+    orig_u16: Vec<u16>,
+    merged_u16: Vec<u16>,
+}
+
+/// After the game rebuilt a ped's render data while a host model still held its extended
+/// (merged) bone palette, the NEW render data's palette maps (`pmaps`) and GPU skin remap
+/// (`rd + 0xA8`, built by `CPedRenderData_BuildSkinRemap` from the model palettes) point the
+/// changed slots at the merged bones. Restoring only the model palette left them that way, so the
+/// original pieces came back skinned to the wrong bones (spikes on the vanilla hands). Points the
+/// changed slots back at the original bones on every render data `dh` holds now. Returns
+/// `(pmaps reverted, remap slots reverted)` and adds the touched remap buffers to `flush`.
+pub(crate) unsafe fn revert_rebuilt_rd_palette(
+    dh: usize,
+    comp_idx: usize,
+    orig_u16: &[u16],
+    merged_u16: &[u16],
+    skel_parents: &[Option<usize>],
+    fallback_parents: &[Option<usize>],
+    pelvis_bi: Option<u16>,
+    flush: &mut Vec<(usize, &'static str)>,
+) -> (usize, usize) {
+    if !plausible(dh) || orig_u16.is_empty() || orig_u16.len() != merged_u16.len() || orig_u16 == merged_u16 {
+        return (0, 0);
+    }
+    let mut pmaps = 0usize;
+    for pm in find_exact_palette_maps(dh, merged_u16) {
+        if pal_mem_writable_unaligned(pm, orig_u16.len() * 2) {
+            for (k, &bi) in orig_u16.iter().enumerate() {
+                wr::<u16>(pm + k * 2, bi);
+            }
+            pmaps += 1;
+        }
+    }
+    let slot_bones: Vec<(usize, u16)> = orig_u16
+        .iter()
+        .zip(merged_u16)
+        .enumerate()
+        .filter(|(_, (o, m))| o != m)
+        .map(|(k, (&o, _))| (k, o))
+        .collect();
+    let spec = GpuSkinSpec { comp_idx, pal_len: orig_u16.len(), slot_bones };
+    let mut remap = 0usize;
+    for rdp in render_data_ptrs(dh) {
+        let st = patch_rd_gpu_skin_remap(rdp, &spec, skel_parents, fallback_parents, pelvis_bi, None, None);
+        if st.remap_writes > 0 {
+            remap += st.remap_writes;
+            if plausible(st.a8_buf) && !flush.iter().any(|&(b, _)| b == st.a8_buf) {
+                flush.push((st.a8_buf, "skin_remap"));
+            }
+        }
+    }
+    (pmaps, remap)
 }
 
 /// Pure full-length cached palette-map matcher (replaces `viper`'s 8-element prefix check so two
@@ -1236,6 +1289,8 @@ pub struct EnhancedAvatarSwap {
     hide_logged: bool,
     /// Host mask already reported as having had the game's alternate drawable suppressed.
     alt_logged: usize,
+    /// Render data last handed to the alternate-drawable hook.
+    alt_rds: Vec<usize>,
     shader_guard: ShaderSlotGuard,
     tex_backup: ShaderTextureBackup,
     pending_diffuse: Option<RuntimeTexture>,
@@ -2740,10 +2795,17 @@ impl EnhancedAvatarSwap {
                                         wr::<u32>(pal_ptr + k * 4, id);
                                     }
                                 }
+                                let orig_u16: Vec<u16> = orig_ids
+                                    .iter()
+                                    .map(|&id| skeleton_bone_index(skel, id).unwrap_or(0) as u16)
+                                    .collect();
                                 saved_palettes.push(SavedModelPalette {
                                     pal_ptr,
                                     orig_ids,
                                     pmaps: pmap_backups,
+                                    comp_idx: cand.idx,
+                                    orig_u16,
+                                    merged_u16: merged_u16.clone(),
                                 });
                                 pal_tag = "own_pal";
                             } else if pmaps_written == 0 {
@@ -3291,7 +3353,7 @@ impl EnhancedAvatarSwap {
                 let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
                 crate::ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
                 crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
-                crate::ped_tex::set_alt_suppress(&render_data_ptrs(dh), host_mask_of(&hosts_used));
+                crate::ped_tex::set_alt_suppress(&render_data_ptrs(dh), host_mask_of(&hosts_used), &host_drws);
                 viper::log!(
                     "model-replacement: hosts {:?} always draw the custom model (game's alternate drawables suppressed: {})",
                     hosts_used,
@@ -3395,6 +3457,7 @@ impl EnhancedAvatarSwap {
             keep_hidden: HideOriginal::new(false),
             hide_logged: false,
             alt_logged: 0,
+            alt_rds: render_data_ptrs(dh),
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
             pending_diffuse,
@@ -3529,7 +3592,10 @@ impl EnhancedAvatarSwap {
                 viper::log!("model-replacement: hide original: re-hid {rewrites} field(s) the game showed again");
             }
             if self.used_ped_tex_hooks {
-                crate::ped_tex::set_alt_suppress(&rds, host_mask_of(&self.hosts));
+                if rds != self.alt_rds {
+                    crate::ped_tex::set_alt_suppress(&rds, host_mask_of(&self.hosts), &self.host_drws);
+                    self.alt_rds = rds.clone();
+                }
                 let hit = crate::ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
                 if hit & !self.alt_logged != 0 {
                     self.alt_logged |= hit;
@@ -3755,7 +3821,7 @@ impl EnhancedAvatarSwap {
     pub fn restore(&mut self, g: &Game<'_>) {
         // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
         if self.used_ped_tex_hooks {
-            crate::ped_tex::set_alt_suppress(&[], 0);
+            crate::ped_tex::set_alt_suppress(&[], 0, &[]);
             crate::ped_tex::set_pack_sg_map(&[]);
             crate::ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
             for &sg in &self.host_sgs {
@@ -3828,6 +3894,8 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
+            let mut revert_flush: Vec<(usize, &'static str)> = Vec::new();
+            let mut reverted = (0usize, 0usize);
             for sp in self.saved_palettes.drain(..) {
                 unsafe {
                     if same_rd {
@@ -3838,6 +3906,19 @@ impl EnhancedAvatarSwap {
                                 }
                             }
                         }
+                    } else {
+                        let (p, r) = revert_rebuilt_rd_palette(
+                            self.dh,
+                            sp.comp_idx,
+                            &sp.orig_u16,
+                            &sp.merged_u16,
+                            &self.skel_parents,
+                            &self.glb_fallback_parents,
+                            self.pelvis_bi,
+                            &mut revert_flush,
+                        );
+                        reverted.0 += p;
+                        reverted.1 += r;
                     }
                     if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                         for (k, &id) in sp.orig_ids.iter().enumerate() {
@@ -3845,6 +3926,14 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 }
+            }
+            if reverted != (0, 0) {
+                viper::log!(
+                    "model-replacement: outfit was rebuilt under the swap: pointed {} palette map(s) and {} skin remap slot(s) of the new render data back at the original bones",
+                    reverted.0,
+                    reverted.1,
+                );
+                let _ = sga_flush::flush_buffers(&revert_flush, "avatar_restore_remap_revert");
             }
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!

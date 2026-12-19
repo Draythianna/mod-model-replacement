@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.2-beta.24
+
+- **Fixed: white garment texture on the custom model's head, flickering over it (reported by Anna / Draythianna) (`src/ped_tex.rs`, `src/avatar_swap.rs`).**
+  - **Root cause**: beta.22 stopped the game's alternate drawable only when the lookup list was a host part's own list. An alternate node can also carry a host part's drawable (the one holding the custom model) from another list; the game then drew the custom model a second time with the original garment's shader group, so its white fabric texture fought the properly shaded model.
+  - **Fix**: any alternate node whose drawable is one of the custom model's host drawables is refused too, so those parts are always drawn once, with the custom model's materials.
+- **Fixed: in-game model switching, Appearance Menu presets and forced clothing (including removing captured items) doing nothing after a `.glb` had been used (reported by Anna) (`src/lib.rs`).**
+  - **Root cause**: only "Replace with" (in-game model) rewrote the config rule in beta.23. A preset, forced clothing or any other path that made an in-game model the primary rule left the `.glb` as the config rule: its in-game build stayed on the character, and while that build runs the replacer does not tick, so model changes, presets and clothing changes never reached the character.
+  - **Fix**: whenever the primary rule is an in-game model while the only config rule is a `.glb`, the config rule follows the in-game model and the `.glb` build and hide come off (logged: `in-game model ... replaced the '.glb' rule`).
+- **Added: "Auto apply" in the main menu (requested by Anna; off by default, saved as `auto_apply` in `mods/viper_model_replacement.toml`): picking a target, a replacement or an Appearance Menu preset applies it at once, without the Apply step.**
+- **Fixed: spikes on the vanilla body after switching a body pack (or a custom model) back, after the game had rebuilt the outfit under it (reported by bobinson) (`src/avatar_swap.rs`, `src/body_packs.rs`).**
+  - **Root cause**: when the game rebuilt the ped's render data while a host model still held the extended bone palette, the new render data's palette maps and GPU skin remap were built from the extended palette. Restore put the model palette back but left the new render data's skin remap pointing at the extended bones (the next install then saved those as "original"), so the original pieces came back skinned to the wrong bones.
+  - **Fix**: on such a restore, the changed palette slots of every current render data (palette maps and skin remap) are pointed back at the original bones and flushed (logged: `outfit was rebuilt under the ...: pointed N palette map(s) and M skin remap slot(s) ... back`).
+- **Fixed: faceted, jagged shading on body pack breasts (reported by bobinson) (`src/body_packs.rs`).** Vertex normals more than 25 degrees off the welded, area-weighted smooth normal (flat-shaded exports, normals split across seams) are replaced by the smooth normal; the file's other normals are kept (logged: `smoothed N faceted/split vertex normal(s)`).
+
 ## 0.4.2-beta.23
 
 - **Fixed: the custom model shattering into large dark shards when the character's clothes were taken off before applying it (reported by Anna / Draythianna) (`src/avatar_swap.rs`).**
