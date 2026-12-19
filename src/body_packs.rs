@@ -4792,7 +4792,7 @@ fn tick_swap_textures(
         .iter()
         .map(|&r| (r, unsafe { [core::ptr::read_unaligned((r + 0xA8) as *const u64), core::ptr::read_unaligned((r + 0xB0) as *const u64), core::ptr::read_unaligned((r + 0xB8) as *const u64)] }))
         .collect();
-    let skin_sync_due = skin_sig != swap.skin_sync_sig || swap.skin_sync_wrote || now_ms.saturating_sub(swap.skin_sync_ms) >= 250;
+    let skin_sync_due = skin_sig != swap.skin_sync_sig || swap.skin_sync_wrote || now_ms.saturating_sub(swap.skin_sync_ms) >= 2000;
     let walk_due = now_ms.saturating_sub(swap.last_walk_ms) >= 500;
     if !skin_sync_due && !walk_due {
         let t = viper_rt::sys::now_us().saturating_sub(t_start);

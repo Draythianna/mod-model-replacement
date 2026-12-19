@@ -3930,7 +3930,7 @@ impl EnhancedAvatarSwap {
                 && rds.contains(&self.rd_ptr)
                 && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
             // The skin-table sync (compare-before-write) runs when the tables moved, after it
-            // last wrote, and otherwise four times a second.
+            // last wrote, and otherwise every 2 s.
             let now_sync = g.now_ms();
             let skin_sig: Vec<(usize, [u64; 3])> = rds
                 .iter()
@@ -3938,7 +3938,7 @@ impl EnhancedAvatarSwap {
                 .collect();
             let skin_sync_due = skin_sig != self.skin_sync_sig
                 || self.skin_sync_wrote
-                || now_sync.saturating_sub(self.skin_sync_ms) >= 250;
+                || now_sync.saturating_sub(self.skin_sync_ms) >= 2000;
             if skin_sync_due {
                 self.skin_sync_sig = skin_sig;
                 self.skin_sync_ms = now_sync;
