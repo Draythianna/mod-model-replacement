@@ -78,7 +78,13 @@ fn texture_dump(tex: usize) -> String {
 
 /// Every shader group of the ped's pieces that has the skin-only slots, with its component.
 fn skin_sgs(dh: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+    all_sgs(dh).into_iter().filter(|(_, _, h)| SKIN_ONLY_HASHES.iter().any(|x| h.contains(x))).map(|(c, s, _)| (c, s)).collect()
+}
+
+/// Every shader group of the ped's pieces (render table, HD/MID/LOW), with its component and
+/// texture sampler hashes.
+fn all_sgs(dh: usize) -> Vec<(usize, usize, Vec<u32>)> {
+    let mut out: Vec<(usize, usize, Vec<u32>)> = Vec::new();
     for rdp in render_data_ptrs(dh) {
         let Some(cc) = readable(rdp + nm::RD_COMP_COUNT, 4)
             .then(|| unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
@@ -92,13 +98,10 @@ fn skin_sgs(dh: usize) -> Vec<(usize, usize)> {
         for c in 0..cc.min(MAX_COMPS) {
             for off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
                 let sg = unsafe { core::ptr::read_unaligned((ep + c * nm::COMP_ENTRY_STRIDE + off) as *const usize) };
-                if !readable(sg, 0x20) || out.iter().any(|&(_, s)| s == sg) {
+                if !readable(sg, 0x20) || out.iter().any(|(_, s, _)| *s == sg) {
                     continue;
                 }
-                let hashes = collect_sg_texture_hashes(sg);
-                if SKIN_ONLY_HASHES.iter().any(|h| hashes.contains(h)) {
-                    out.push((c, sg));
-                }
+                out.push((c, sg, collect_sg_texture_hashes(sg)));
             }
         }
     }
@@ -146,7 +149,15 @@ impl SkinProbe {
                     viper::log!("skin_probe: ours {name} tex {p:#x}: {}", texture_dump(p));
                 }
             }
-            viper::log!("skin_probe: lucia {:#x} skin sgs (comp, sg) {:x?}", lucia.entity().address(), sgs);
+            viper::log!(
+                "skin_probe: lucia {:#x} dh {dh:#x} rds {:x?} skin sgs (comp, sg) {:x?}",
+                lucia.entity().address(),
+                render_data_ptrs(dh),
+                sgs,
+            );
+            for (c, sg, h) in all_sgs(dh) {
+                viper::log!("skin_probe: comp[{c}] sg {sg:#x} textures={h:08x?}");
+            }
             for &(c, sg) in sgs.iter().take(6) {
                 viper::log!(
                     "skin_probe: comp[{c}] sg {sg:#x} params: {} textures={:08x?}",
