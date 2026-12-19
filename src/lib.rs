@@ -4914,9 +4914,6 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             body_packs::set_tex_debug(None, None);
         }
     }
-    if let Some(b) = get_bool("keep_eye_shell") {
-        tex_atlas::KEEP_OVERLAY_SHELLS.store(b, core::sync::atomic::Ordering::Relaxed);
-    }
     for (key, flag) in [
         ("bp_probe_textures", &skin_probe::PROBE_TEXTURES),
         ("bp_probe_zero_skin", &skin_probe::PROBE_ZERO_SKIN),
