@@ -100,37 +100,6 @@ pub(crate) fn comp_material_block(dh: usize, comp: usize) -> Option<Vec<f32>> {
     Some((0..COMP_MATERIAL_STRIDE / 4).map(|k| unsafe { rd::<f32>(at + k * 4) }).collect())
 }
 
-/// `viper::native_mesh::shader_var_slot` with every read checked and no call into the game:
-/// the effect's variable table walked here (`grcEffectVars_LookupVar` 0x144F29860: count `u8 @ +4`,
-/// 16-byte locals at `*(+0x50)`: hash `+0`, slot `u16 +8`, type `u8 +12`). For per-frame checks on
-/// shader groups that the game may have freed and reused meanwhile.
-pub(crate) fn var_slot_checked(shader: usize, hash: u32, var_type: u8) -> Option<u16> {
-    if !readable(shader + nm::SHADER_TEMPLATE, 8) {
-        return None;
-    }
-    let tpl = unsafe { rd::<usize>(shader + nm::SHADER_TEMPLATE) };
-    if !readable(tpl, 8) {
-        return None;
-    }
-    let eff = unsafe { rd::<usize>(tpl) };
-    if !readable(eff, nm::EFFECT_LOCALS + 8) {
-        return None;
-    }
-    let n = unsafe { rd::<u8>(eff + nm::EFFECT_LOCAL_COUNT) } as usize;
-    let locals = unsafe { rd::<usize>(eff + nm::EFFECT_LOCALS) };
-    if n == 0 || !readable(locals, n * 16) {
-        return None;
-    }
-    var_slot_in_locals(|k| unsafe { rd::<[u8; 16]>(locals + k * 16) }, n, hash, var_type)
-}
-
-/// The slot of local `(hash, type)` among `n` 16-byte effect locals read by `local(k)`.
-pub(crate) fn var_slot_in_locals(local: impl Fn(usize) -> [u8; 16], n: usize, hash: u32, var_type: u8) -> Option<u16> {
-    (0..n).map(local).find_map(|l| {
-        (u32::from_le_bytes([l[0], l[1], l[2], l[3]]) == hash && l[12] == var_type).then(|| u16::from_le_bytes([l[8], l[9]]))
-    })
-}
-
 /// The texture bound to sampler `hash` on the first shader of `sg` that has it, and its first
 /// 0x60 bytes in hex (for comparing a mod texture's format/flags with a retail one).
 pub(crate) fn texture_slot_dump(sg: usize, hash: u32) -> Option<(usize, String)> {
@@ -173,26 +142,4 @@ pub(crate) fn format_params(params: &[(u32, Vec<f32>)]) -> String {
 pub(crate) fn format_floats(v: &[f32]) -> String {
     let vals: Vec<String> = v.iter().map(|x| format!("{x:.3}")).collect();
     vals.join(",")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::var_slot_in_locals;
-
-    #[test]
-    fn var_slot_matches_hash_and_type_like_the_game_lookup() {
-        let mk = |h: u32, slot: u16, ty: u8| {
-            let mut l = [0u8; 16];
-            l[0..4].copy_from_slice(&h.to_le_bytes());
-            l[8..10].copy_from_slice(&slot.to_le_bytes());
-            l[12] = ty;
-            l
-        };
-        let locals = [mk(0xC8E8_C282, 7, 3), mk(0xC8E8_C282, 2, 0), mk(0xD7C3_8241, 5, 0)];
-        let at = |k: usize| locals[k];
-        assert_eq!(var_slot_in_locals(at, 3, 0xC8E8_C282, 0), Some(2));
-        assert_eq!(var_slot_in_locals(at, 3, 0xD7C3_8241, 0), Some(5));
-        assert_eq!(var_slot_in_locals(at, 3, 0x1234_5678, 0), None);
-        assert_eq!(var_slot_in_locals(at, 2, 0xD7C3_8241, 0), None);
-    }
 }

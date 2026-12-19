@@ -3,8 +3,8 @@
 ## 0.4.2-beta.38
 
 - **Fixed: 1 fps once a body pack is applied (reported by bobinson on beta.37) (`src/body_packs.rs`, `src/live_ptrs.rs`).** beta.37 took the slow memory checks out of the custom-model path only. The body-pack upkeep (ten times a second) still checked every texture slot, outfit table and buffer through the system, which is slow under VODKA/LARP. It now does what the custom-model path does: texture check twice a second with sampler slots looked up once per shader, skin-table sync when the tables move, plain reads of the live tables, the outfit signature and the "pack still in place" check without system calls while the outfit is unchanged.
-- **Changed: the player's draw handler and render data are read once and re-checked only when they change** (`src/live_ptrs.rs`), for every per-frame path; the skin-table fallback check runs every 2 s.
-- **Added: memory checks per frame in the perf lines** (`texture upkeep` / `body_packs: upkeep`; steady state on our test: 0-1 per frame, from the 2 s skin-table check), and a `body_packs: upkeep` line every 10 s.
+- **Changed: no memory checks per frame in steady state for custom models either** (`src/live_ptrs.rs`, `src/avatar_swap.rs`): the player's draw handler and render data are read once and checked again only when they change; the skin-table sync (which runs every frame while the game keeps rewriting the remap) skips its buffer checks on tables checked less than 2 s ago with the same pointers; the "is the outfit still ours" test reads the live tables directly; a shader's sampler slots come from the game's own lookup once per shader. On our test: about 12 checks a second in steady state (the 2-second full re-check), against several thousand before; an outfit rebuild (rifle on the back) costs about 500.
+- **Added: memory checks in the perf lines, with their busiest call sites** (`texture upkeep` / `body_packs: upkeep`), and a `body_packs: upkeep` line every 10 s.
 - **Added (test only):** `bp_apply = "<pack folder>[:player]"` applies a body pack from the config file (for automated tests; no key, nothing happens).
 
 ## 0.4.2-beta.37
