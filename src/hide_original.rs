@@ -300,6 +300,96 @@ impl HideOriginal {
     }
 }
 
+/// What a [`HideOriginal`] changed, as the visibility the ped had before it: handed to the custom
+/// model build so the original stays hidden while it builds (CrAcKy: Jason showed for the ~8 s of
+/// the build) and the build still sees, and later restores, the true originals.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PreHide {
+    /// Entry flag byte addresses whose bit 0 the hide cleared, with their component.
+    flags: Vec<(usize, usize)>,
+    /// Components the build must see as hidden anyway (Strip clothes: the clothes it hides).
+    build_hidden: Vec<usize>,
+    /// Per render data: hidden-mask bits the hide set and bits it cleared.
+    masks: Vec<(usize, [u32; 2], [u32; 2])>,
+    /// Per render data: the strand-hair mask before the hide zeroed it.
+    hair: Vec<(usize, [u32; 2])>,
+}
+
+impl PreHide {
+    /// Whether the entry whose flag byte is at `flag_addr` (now `cur`) drew before the hide, as
+    /// the build should see it.
+    pub(crate) fn was_visible(&self, flag_addr: usize, cur: u8) -> bool {
+        cur & 1 != 0 || self.flags.iter().any(|&(a, c)| a == flag_addr && !self.build_hidden.contains(&c))
+    }
+
+    /// Components the build sees as hidden although they drew (they stay so in the backup).
+    pub(crate) fn hide_for_build(&mut self, comps: impl IntoIterator<Item = usize>) {
+        self.build_hidden.extend(comps);
+    }
+
+    /// Turns a visibility backup taken while hidden into the one from before the hide: entry
+    /// flags, hidden mask and hair mask as they were.
+    pub(crate) fn unhide_backup(&self, b: &mut viper::native_mesh::RenderDataBackup) {
+        for (entry, orig) in b.entry_flags.iter_mut() {
+            if self.flags.iter().any(|&(a, _)| a == *entry + nm::COMP_FLAGS) {
+                *orig |= 1;
+            }
+        }
+        if let Some(&(_, set, cleared)) = self.masks.iter().find(|m| m.0 == b.render_data) {
+            b.hidden_mask = [(b.hidden_mask[0] & !set[0]) | cleared[0], (b.hidden_mask[1] & !set[1]) | cleared[1]];
+        }
+        if let Some(&(_, h)) = self.hair.iter().find(|h| h.0 == b.render_data) {
+            if b.hair_active_mask == [0, 0] {
+                b.hair_active_mask = h;
+            }
+        }
+    }
+}
+
+impl HideOriginal {
+    /// The visibility from before this hide (see [`PreHide`]).
+    pub(crate) fn pre_hide(&self) -> PreHide {
+        let mut p = PreHide::default();
+        for h in &self.rds {
+            let l = h.layout;
+            p.flags.extend(h.flags.iter().map(|&a| {
+                let comp = if l.main != 0 && a >= l.main && a < l.main + l.main_count * COMP_MAIN_STRIDE {
+                    (a - l.main) / COMP_MAIN_STRIDE
+                } else if l.render != 0 && a >= l.render {
+                    (a - l.render) / nm::COMP_ENTRY_STRIDE
+                } else {
+                    usize::MAX
+                };
+                (a, comp)
+            }));
+            p.masks.push((h.layout.rdp, h.mask_bits, h.shown_bits));
+            if let Some(hair) = h.hair {
+                p.hair.push((h.layout.rdp, hair));
+            }
+        }
+        p
+    }
+
+    /// Puts back only the cloth-pass skip bits (the entry flags keep the pieces hidden): the
+    /// custom model build syncs that array from the lender itself.
+    pub(crate) fn restore_meta_only(&mut self) {
+        for h in &mut self.rds {
+            for a in h.meta.drain(..) {
+                if readable(a, 1) {
+                    let cur = unsafe { rd::<u8>(a) };
+                    unsafe { wr::<u8>(a, cur & !META_SKIP_CLOTH) };
+                }
+            }
+        }
+    }
+
+    /// Drops what this hide changed without restoring it: another owner (the custom model's
+    /// own visibility guard, given [`Self::pre_hide`]) restores the originals now.
+    pub(crate) fn hand_off(&mut self) {
+        self.rds.clear();
+    }
+}
+
 /// `cur` with the bits of every component in `keep` cleared (they must draw).
 pub(crate) fn shown_mask_for(cur: [u32; 2], keep: &[usize]) -> [u32; 2] {
     let mut m = cur;
@@ -311,7 +401,50 @@ pub(crate) fn shown_mask_for(cur: [u32; 2], keep: &[usize]) -> [u32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden_mask_for, shown_mask_for};
+    use super::{PreHide, hidden_mask_for, shown_mask_for};
+    use alloc::vec;
+    use viper::native_mesh::RenderDataBackup;
+    use viper_rt::layout::game::native_mesh as nm;
+
+    #[test]
+    fn pre_hide_hands_the_true_originals_to_the_build() {
+        // Components 0 and 1 drew; the hide cleared their flags (main table entries at 0x1000 and
+        // 0x1050), set their hidden-mask bits and zeroed the hair mask. Component 2 was already
+        // hidden by the game and stays so.
+        let rdp = 0x8000;
+        let pre = PreHide {
+            flags: vec![(0x1000 + nm::COMP_FLAGS, 0), (0x1050 + nm::COMP_FLAGS, 1)],
+            build_hidden: vec![],
+            masks: vec![(rdp, [0b011, 0], [0, 0])],
+            hair: vec![(rdp, [0x84e09, 0])],
+        };
+        assert!(pre.was_visible(0x1000 + nm::COMP_FLAGS, 0x10));
+        assert!(!pre.was_visible(0x10A0 + nm::COMP_FLAGS, 0x10));
+        assert!(pre.was_visible(0x10A0 + nm::COMP_FLAGS, 0x11));
+        // Strip clothes: component 1 is clothing; the build sees it hidden, the backup still
+        // restores it.
+        let mut strip = pre.clone();
+        strip.hide_for_build([1]);
+        assert!(strip.was_visible(0x1000 + nm::COMP_FLAGS, 0x10));
+        assert!(!strip.was_visible(0x1050 + nm::COMP_FLAGS, 0x30));
+        // The build's guard saw everything hidden.
+        let mut b = RenderDataBackup {
+            render_data: rdp,
+            hair_active_mask: [0, 0],
+            hidden_mask: [0b111, 0],
+            low_lod_count: 0,
+            entry_flags: vec![(0x1000, 0x10), (0x1050, 0x30), (0x10A0, 0x10)],
+        };
+        pre.unhide_backup(&mut b);
+        assert_eq!(b.entry_flags, vec![(0x1000, 0x11), (0x1050, 0x31), (0x10A0, 0x10)]);
+        assert_eq!(b.hidden_mask, [0b100, 0]);
+        assert_eq!(b.hair_active_mask, [0x84e09, 0]);
+        // Another render data is left alone.
+        let mut other = RenderDataBackup { render_data: 0x9000, hidden_mask: [0b111, 0], ..b.clone() };
+        other.entry_flags.clear();
+        pre.unhide_backup(&mut other);
+        assert_eq!(other.hidden_mask, [0b111, 0]);
+    }
 
     #[test]
     fn kept_components_are_never_left_hidden() {

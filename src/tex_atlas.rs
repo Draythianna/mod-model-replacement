@@ -232,6 +232,12 @@ fn is_mostly_transparent_texture(tex: &DecodedTexture) -> bool {
     clear.saturating_mul(100) > tex.pixels.len().saturating_mul(85)
 }
 
+/// Test toggle (`keep_eye_shell` in `viper_model_replacement.toml`, off by default): transparent
+/// overlay shells (eye "Specular" / cornea / tearline) keep their triangles with an all-zero atlas
+/// tile instead of being dropped (CrAcKy: dark shadow on the eyes once the shell was dropped).
+/// Their material then takes a cell of the atlas (4 materials + shell: 3x3 grid, smaller cells).
+pub static KEEP_OVERLAY_SHELLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Classifies whether `mat` is a pure transparent overlay shell that should be skipped when baking
 /// into GTA VI's opaque ped shader so it never turns matte grey and covers opaque eyes/body beneath.
 pub fn is_transparent_overlay_material(
@@ -493,9 +499,16 @@ pub fn build_material_atlas_with_blend(
     let mut skipped_overlay_names: Vec<String> = Vec::new();
     let mut active_mats: Vec<(u16, usize)> = Vec::with_capacity(all_active.len());
 
+    let keep_shells = KEEP_OVERLAY_SHELLS.load(core::sync::atomic::Ordering::Relaxed);
+    let mut zero_tile_mats: Vec<u16> = Vec::new();
     if opaque_count > 0 {
         for (&(mi, tris), &is_ov) in all_active.iter().zip(overlay_flags.iter()) {
-            if is_ov {
+            if is_ov && keep_shells {
+                // A/B: keep the shell's triangles (and so the eye mesh exactly as authored), with
+                // an all-zero tile instead of skipping the material.
+                zero_tile_mats.push(mi);
+                active_mats.push((mi, tris));
+            } else if is_ov {
                 skipped_mats.push(mi);
                 skipped_overlay_tris += tris;
                 let nm = asset.materials[mi as usize].name.trim();
@@ -601,7 +614,9 @@ pub fn build_material_atlas_with_blend(
         let cell_y = row * cell_size;
 
         let mat = &asset.materials[mat_idx as usize];
-        let tile_px = if let Some(dec) = decoded_cache.get(&mat_idx) {
+        let tile_px = if zero_tile_mats.contains(&mat_idx) {
+            vec![[0u8, 0, 0, 0]; (inner_size * inner_size) as usize]
+        } else if let Some(dec) = decoded_cache.get(&mat_idx) {
             decoded_textures += 1;
             resample_tile(dec, inner_size, inner_size, Some(mat.base_color_factor), true)
         } else {

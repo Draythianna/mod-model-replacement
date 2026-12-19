@@ -1911,8 +1911,21 @@ impl FrontendState {
         });
         let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
         // The swap install saves the ped's visibility as "original" and hides what it must
-        // itself: give it the real originals, not our pending-swap hide.
-        self.release_overlay_hide();
+        // itself. It used to get the real originals by showing the character again first, which
+        // showed it for the whole build (seconds, CrAcKy). Now the pending-swap hide stays on and
+        // hands the build the visibility from before it.
+        let pre_hide = if use_multi && self.overlay_hide.is_active() && self.overlay_hide_dh == dh {
+            let mut pre = self.overlay_hide.pre_hide();
+            if self.strip_hide.is_active() && self.strip_dh == dh {
+                let keep = self.strip_keep.clone();
+                pre.hide_for_build((0..64).filter(|c| !keep.contains(c)));
+            }
+            self.overlay_hide.restore_meta_only();
+            Some(pre)
+        } else {
+            self.release_overlay_hide();
+            None
+        };
         if use_multi {
             match avatar_swap::EnhancedAvatarSwap::install(
                 g,
@@ -1924,8 +1937,14 @@ impl FrontendState {
                 facing,
                 is_vrm0,
                 match_joints,
+                pre_hide.as_ref(),
             ) {
                 Ok(swap) => {
+                    if pre_hide.is_some() {
+                        // The model's own visibility guard holds the originals now.
+                        self.overlay_hide.hand_off();
+                        self.overlay_hide_dh = 0;
+                    }
                     let _ = me.reset_alpha();
                     scene3d::clear();
                     let note = &swap.install_note;
@@ -4894,6 +4913,9 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             flag.store(b, core::sync::atomic::Ordering::Relaxed);
             body_packs::set_tex_debug(None, None);
         }
+    }
+    if let Some(b) = get_bool("keep_eye_shell") {
+        tex_atlas::KEEP_OVERLAY_SHELLS.store(b, core::sync::atomic::Ordering::Relaxed);
     }
     for (key, flag) in [
         ("bp_probe_textures", &skin_probe::PROBE_TEXTURES),

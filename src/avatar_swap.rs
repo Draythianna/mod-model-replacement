@@ -1775,6 +1775,7 @@ impl EnhancedAvatarSwap {
         facing: FacingMode,
         is_vrm0: bool,
         match_joints: bool,
+        pre_hide: Option<&crate::hide_original::PreHide>,
     ) -> Result<Self, String> {
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
@@ -1959,7 +1960,9 @@ impl EnhancedAvatarSwap {
         for i in 0..comp_count {
             let entry = entries_ptr + i * nm::COMP_ENTRY_STRIDE;
             let flags = unsafe { rd::<u8>(entry + nm::COMP_FLAGS) };
-            let visible = (flags & 1) != 0;
+            // While "Hide original entity" keeps the character hidden during the build, what it
+            // drew before that hide.
+            let visible = pre_hide.map_or(flags & 1 != 0, |p| p.was_visible(entry + nm::COMP_FLAGS, flags));
             let drw = unsafe { rd::<usize>(entry + comp_slot) };
             if !plausible(drw) {
                 continue;
@@ -3086,12 +3089,18 @@ impl EnhancedAvatarSwap {
         // 8. Hide non-host components, select clean full-RGB DiffuseTex shader group (borrowing
         //    from the cleanest host for any non-DiffuseTex / cloth-knit / skin host component!),
         //    repoint MID/LOW LODs to HD, and hide strand hair grooms (`smhGroom`) cleanly!
-        let Some(comp_guard) = hide_ped_components_keep(ped, &hosts_used) else {
+        let Some(mut comp_guard) = hide_ped_components_keep(ped, &hosts_used) else {
             for p in &parts {
                 p.restore();
             }
             return Err(String::from("failed to hide superseded ped components"));
         };
+        if let Some(pre) = pre_hide {
+            // Saved while our pending-swap hide was on: restore the pieces as they were before it.
+            for b in &mut comp_guard.backups {
+                pre.unhide_backup(b);
+            }
+        }
 
         // Pick the cleanest opaque `st20 == 4`, tangent-bearing `DiffuseTex` shader group among
         // used hosts (e.g. Jason's uncovered Head `comp[12]`, `pal=195`, `mask=0x2f7330411`) and
