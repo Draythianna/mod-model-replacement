@@ -100,6 +100,34 @@ pub(crate) fn comp_material_block(dh: usize, comp: usize) -> Option<Vec<f32>> {
     Some((0..COMP_MATERIAL_STRIDE / 4).map(|k| unsafe { rd::<f32>(at + k * 4) }).collect())
 }
 
+/// The texture bound to sampler `hash` on the first shader of `sg` that has it, and its first
+/// 0x60 bytes in hex (for comparing a mod texture's format/flags with a retail one).
+pub(crate) fn texture_slot_dump(sg: usize, hash: u32) -> Option<(usize, String)> {
+    if !readable(sg, 0x20) {
+        return None;
+    }
+    let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+    let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(MAX_SHADERS);
+    if !readable(sh_arr, sh_cnt.max(1) * 8) {
+        return None;
+    }
+    for si in 0..sh_cnt {
+        let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
+        if !readable(sh, 0x20) {
+            continue;
+        }
+        let Some(slot) = viper::native_mesh::shader_var_slot(sh, hash, 0) else { continue };
+        let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
+        let tex = viper::native_mesh::instance_get_texture_view(data, slot);
+        if !readable(tex, 0x60) {
+            continue;
+        }
+        let bytes: Vec<String> = (0..0x60).map(|k| format!("{:02x}", unsafe { rd::<u8>(tex + k) })).collect();
+        return Some((tex, bytes.join("")));
+    }
+    None
+}
+
 /// One line: `hash=v[,v..]` per parameter.
 pub(crate) fn format_params(params: &[(u32, Vec<f32>)]) -> String {
     let mut s = String::new();

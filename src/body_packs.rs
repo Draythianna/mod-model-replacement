@@ -4513,7 +4513,8 @@ fn bind_all_pack_textures_on_sg(
             alt_ptr,
             n_detail.unwrap_or(0),
             n_bump.unwrap_or(0),
-            n_zero.unwrap_or(0),
+            // With the skin maps borrowed from the head, the per-draw zeroing must not undo them.
+            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) { 0 } else { n_zero.unwrap_or(0) },
         );
     }
     total
@@ -4523,9 +4524,23 @@ fn bind_all_pack_textures_on_sg(
 /// (the head kept in Hybrid): each shader's float parameters and each piece's material block.
 /// For tracing over-bright skin (bobinson's white patches in sunlight).
 fn log_shading_comparison(swap: &PedPackSwap) {
-    use crate::shader_dump::{comp_material_block, format_floats, format_params, shader_scalar_params};
+    use crate::shader_dump::{comp_material_block, format_floats, format_params, shader_scalar_params, texture_slot_dump};
     for (i, &sg) in swap.host_sgs.iter().enumerate().take(4) {
         viper::log!("body_packs: shading pack sg[{i}] {sg:#x}: {}", format_params(&shader_scalar_params(sg)));
+    }
+    if let Some(&sg) = swap.host_sgs.first() {
+        for h in [HASH_DIFFUSE_TEX, HASH_BUMP_TEX] {
+            if let Some((t, hex)) = texture_slot_dump(sg, h) {
+                viper::log!("body_packs: shading pack texture {h:08x} {t:#x}: {hex}");
+            }
+        }
+    }
+    if let Some(hsg) = retail_head_sg(swap) {
+        for h in [HASH_DIFFUSE_TEX, HASH_BUMP_TEX].into_iter().chain(SKIN_ONLY_HASHES) {
+            if let Some((t, hex)) = texture_slot_dump(hsg, h) {
+                viper::log!("body_packs: shading retail head texture {h:08x} {t:#x}: {hex}");
+            }
+        }
     }
     for &c in &swap.hosts {
         if let Some(m) = comp_material_block(swap.dh, c) {
@@ -4553,6 +4568,57 @@ fn log_shading_comparison(swap: &PedPackSwap) {
             }
         }
     }
+}
+
+/// The retail head piece's HD shader group (Hybrid: the skin piece the body borrows from).
+fn retail_head_sg(swap: &PedPackSwap) -> Option<usize> {
+    let head = swap.mat_lender_comp?;
+    let rdp = *render_data_ptrs(swap.dh).first()?;
+    let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).filter(|&p| plausible(p))?;
+    try_read::<usize>(ep + head * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD).filter(|&p| plausible(p))
+}
+
+/// The three sampler slots only the skin shader has (part of `HASH_ZERO_OVERLAYS`; MR fills them
+/// with a zero texture, which may be what kills the skin's soft light wrap).
+const SKIN_ONLY_HASHES: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
+
+/// Test-only A/B switches (`viper_model_replacement.toml`), off by default, for the skin shading
+/// verification run: `bp_linear_diffuse` converts the pack's colour texture from sRGB to linear on
+/// load (in case the game reads our uncompressed texture as linear where its own are sRGB);
+/// `bp_skin_maps_from_head` binds the retail head's own textures to the skin-only slots instead
+/// of the zero texture.
+pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static AB_SKIN_MAPS_FROM_HEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// sRGB-encoded 8-bit value to linear 8-bit (exact piecewise sRGB curve).
+pub(crate) fn srgb_to_linear_u8(v: u8) -> u8 {
+    let c = v as f32 / 255.0;
+    let l = if c <= 0.04045 { c / 12.92 } else { powf_approx((c + 0.055) / 1.055, 2.4) };
+    (l * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// `x^p` for `x` in `(0, 1]` via exp2/log2 series (no libm in the mod).
+fn powf_approx(x: f32, p: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let bits = x.to_bits();
+    let e = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // [1, 2)
+    // log2(m) on [1, 2): atanh-based series.
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let ln_m = 2.0 * t * (1.0 + t2 / 3.0 + t2 * t2 / 5.0 + t2 * t2 * t2 / 7.0 + t2 * t2 * t2 * t2 / 9.0);
+    let log2x = e as f32 + ln_m * core::f32::consts::LOG2_E;
+    let y = log2x * p;
+    let yi = { let t = y as i32 as f32; if t > y { t - 1.0 } else { t } };
+    let f = (y - yi) * core::f32::consts::LN_2;
+    let ef = 1.0 + f * (1.0 + f * (0.5 + f * (1.0 / 6.0 + f * (1.0 / 24.0 + f / 120.0))));
+    let yi = yi as i32;
+    if yi < -126 {
+        return 0.0;
+    }
+    ef * f32::from_bits(((yi + 127) as u32) << 23)
 }
 
 /// Body-pack texture A/B toggles (menu, default off). Bumping [`TEX_DEBUG_GEN`] rebinds.
@@ -4631,6 +4697,15 @@ fn tick_swap_textures(
             total += bind_all_pack_textures_on_sg(
                 swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
             );
+            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
+                if let Some(hsg) = retail_head_sg(swap) {
+                    for h in SKIN_ONLY_HASHES {
+                        if let Some((t, _)) = crate::shader_dump::texture_slot_dump(hsg, h) {
+                            total += bind_shader_group_texture_hashes(sg, &[h], t, &mut swap.tex_backup);
+                        }
+                    }
+                }
+            }
             if no_overlays {
                 // A/B: every other texture slot of the shader (game overlays the known lists
                 // don't name) gets the flat grey neutral too.
@@ -4968,6 +5043,14 @@ impl BodyPackManager {
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
+            if AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed) {
+                for px in rgba.chunks_exact_mut(4) {
+                    for c in px.iter_mut().take(3) {
+                        *c = srgb_to_linear_u8(*c);
+                    }
+                }
+                viper::log!("body_packs: A/B: pack colour texture converted sRGB -> linear");
+            }
             viper::log!(
                 "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised})",
                 pack.folder_name
@@ -5445,6 +5528,16 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn srgb_to_linear_matches_the_srgb_curve() {
+        use super::srgb_to_linear_u8;
+        assert_eq!(srgb_to_linear_u8(0), 0);
+        assert_eq!(srgb_to_linear_u8(255), 255);
+        // sRGB 188 is linear 0.5; sRGB 128 is linear 0.2158.
+        assert!((srgb_to_linear_u8(188) as i32 - 128).abs() <= 1, "{}", srgb_to_linear_u8(188));
+        assert!((srgb_to_linear_u8(128) as i32 - 55).abs() <= 1, "{}", srgb_to_linear_u8(128));
+    }
+
     #[test]
     fn meshlet_triangles_decode_from_the_packed_layout() {
         // 1 meshlet, 4 verts, 2 prims; prims at word 7, vertex list (u16 pairs) at word 9.

@@ -2567,7 +2567,11 @@ pub fn register(m: &mut Mod) {
                 if probe_delay <= 0.0 {
                     probed_native = true;
                     if let Ok(me) = g.player() {
-                        viper::bone_rig::BoneRig::log_skeleton(&me);
+                        // 24 log lines in one tick: a ~0.7 s hitch where the log pipe is slow
+                        // (bobinson's AM session). Diagnostic only.
+                        if viper::debug::enabled() {
+                            viper::bone_rig::BoneRig::log_skeleton(&me);
+                        }
                         if s.prefer_native_mesh {
                             viper::native_mesh::probe_ped(g, &me);
                         }
@@ -4877,6 +4881,16 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     s.remember = get_bool(saved::REMEMBER_KEY).unwrap_or(true);
     s.auto_apply = get_bool(AUTO_APPLY_KEY).unwrap_or(s.auto_apply);
     s.strip_clothes = get_bool(STRIP_CLOTHES_KEY).unwrap_or(s.strip_clothes);
+    // Skin shading verification switches (test only, off by default).
+    for (key, flag) in [
+        ("bp_linear_diffuse", &body_packs::AB_LINEAR_DIFFUSE),
+        ("bp_skin_maps_from_head", &body_packs::AB_SKIN_MAPS_FROM_HEAD),
+    ] {
+        if let Some(b) = get_bool(key) {
+            flag.store(b, core::sync::atomic::Ordering::Relaxed);
+            body_packs::set_tex_debug(None, None);
+        }
+    }
     if let Some(b) = get_bool("native_mesh") {
         s.prefer_native_mesh = b;
     }
