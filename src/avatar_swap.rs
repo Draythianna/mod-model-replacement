@@ -1546,7 +1546,7 @@ pub(crate) struct SlotCache {
 
 impl SlotCache {
     /// The shader's sampler slots. `shader` must be live (a group the ped draws with now); a
-    /// new shader or a changed effect is looked up once with checked reads, then plain reads.
+    /// new shader or a changed effect is looked up once, then reused.
     pub(crate) fn slots(&mut self, shader: usize) -> [Option<u16>; PED_SAMPLER_HASHES.len()] {
         let tpl = unsafe { rd::<usize>(shader + nm::SHADER_TEMPLATE) };
         let eff = if plausible(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
@@ -1554,8 +1554,9 @@ impl SlotCache {
             return e.2;
         }
         let mut slots = [None; PED_SAMPLER_HASHES.len()];
+        // A shader of a group the ped draws with now: the game's own lookup, no system calls.
         for (k, &h) in PED_SAMPLER_HASHES.iter().enumerate() {
-            slots[k] = crate::shader_dump::var_slot_checked(shader, h, VAR_TYPE_TEXTURE);
+            slots[k] = viper::native_mesh::shader_var_slot(shader, h, VAR_TYPE_TEXTURE);
         }
         self.entries.retain(|e| e.0 != shader);
         if self.entries.len() >= 256 {
