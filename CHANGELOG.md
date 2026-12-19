@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.2
+
+Stable release of the 0.4.2 betas (beta.1 to beta.38; the code is beta.38's). Thanks to bobinson, CrAcKy and Anna (Draythianna) for testing every round.
+
+- **New: Custom Body & Character Pack loader** (`mods\body_packs\<Pack>\body_pack.json`): Hybrid and Full packs on Jason or Lucia, with their own textures, limb pivots on the game's joints, the neck snapped onto the retail head's edge loop, and a debug overlay in the Body Packs menu. Packs are found under Vodka, AppData and separate game folders too.
+- **New: `.fbx` models** (binary and ASCII FBX, with textures from a `<model name>/` folder next to the file), beside `.glb` and `.vrm`.
+- **New: "Auto apply"** in the main menu (off by default), "Match game joints" for custom models, "Hide clothes & accessories", a live Facing toggle for VRM 0.x models, and a searchable Custom Model Scanner list.
+- **Fixed: custom models and body packs exploding into spikes, detached hands and feet, stretched or T-posed arms, missing legs and waist, and holes in the mesh**, on Vodka, Darner and the other runtimes (GPU skinning tables and bone palettes now match the game's, and the game's buffers are uploaded after every change).
+- **Fixed: crashes when a long gun goes on the back (or any other outfit rebuild) with a custom model or body pack on**, and the crash on live hairstyle previews.
+- **Fixed: the original character's clothes drawing through or over the custom model with "Hide original entity" on**, and the original showing while the model is built.
+- **Fixed: in-game model switching, Appearance Menu presets and forced clothing doing nothing after a `.glb` had been used.**
+- **Fixed: texture and shading problems**: white patches in sunlight on body-pack skin, black or white eyes, garment textures on the model's head, dark bands at the collarbone, the shoulder/deltoid stretch.
+- **Fixed: low fps (down to 1 fps) with a custom model or a body pack under VODKA/LARP**: the per-frame upkeep no longer makes slow memory checks; their cost shows in the perf lines of the log.
+
 ## 0.4.2-beta.38
 
 - **Fixed: 1 fps once a body pack is applied (reported by bobinson on beta.37) (`src/body_packs.rs`, `src/live_ptrs.rs`).** beta.37 took the slow memory checks out of the custom-model path only. The body-pack upkeep (ten times a second) still checked every texture slot, outfit table and buffer through the system, which is slow under VODKA/LARP. It now does what the custom-model path does: texture check twice a second with sampler slots looked up once per shader, skin-table sync when the tables move, plain reads of the live tables, the outfit signature and the "pack still in place" check without system calls while the outfit is unchanged.
