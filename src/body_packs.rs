@@ -4580,7 +4580,7 @@ fn retail_head_sg(swap: &PedPackSwap) -> Option<usize> {
 
 /// The three sampler slots only the skin shader has (part of `HASH_ZERO_OVERLAYS`; MR fills them
 /// with a zero texture, which may be what kills the skin's soft light wrap).
-const SKIN_ONLY_HASHES: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
+use crate::skin_probe::SKIN_ONLY_HASHES;
 
 /// Test-only A/B switches (`viper_model_replacement.toml`), off by default, for the skin shading
 /// verification run: `bp_linear_diffuse` converts the pack's colour texture from sRGB to linear on

@@ -64,6 +64,7 @@ mod saved;
 mod sga_flush;
 mod shader_dump;
 mod shader_restore;
+mod skin_probe;
 mod soldiers;
 mod tex_atlas;
 mod tex_decode;
@@ -691,6 +692,7 @@ struct FrontendState {
     saved_protagonist: Option<(Model, protagonist_swap::VoiceMode)>,
     /// Custom Body & Character Pack loader (`mods\body_packs\*\body_pack.json`, Hybrid & Full).
     body_packs: body_packs::BodyPackManager,
+    skin_probe: skin_probe::SkinProbe,
     first_toml_poll: bool,
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
     /// rule saved with Save settings at startup.
@@ -2501,6 +2503,7 @@ pub fn register(m: &mut Mod) {
         protagonist,
         saved_protagonist: None,
         body_packs: body_packs::BodyPackManager::new(),
+        skin_probe: skin_probe::SkinProbe::default(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
         auto_apply: m.setting_bool(AUTO_APPLY_KEY).unwrap_or(false),
@@ -2588,6 +2591,7 @@ pub fn register(m: &mut Mod) {
             s.tick_lipsync(g);
             s.npcs.tick(g);
             s.body_packs.tick(g);
+            s.skin_probe.tick(g);
             for note in model_file::take_notes() {
                 let _ = g.notify(&note);
             }
@@ -4889,6 +4893,15 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         if let Some(b) = get_bool(key) {
             flag.store(b, core::sync::atomic::Ordering::Relaxed);
             body_packs::set_tex_debug(None, None);
+        }
+    }
+    for (key, flag) in [
+        ("bp_probe_textures", &skin_probe::PROBE_TEXTURES),
+        ("bp_probe_zero_skin", &skin_probe::PROBE_ZERO_SKIN),
+    ] {
+        if let Some(b) = get_bool(key) {
+            flag.store(b, core::sync::atomic::Ordering::Relaxed);
+            skin_probe::PROBE_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
     if let Some(b) = get_bool("native_mesh") {
