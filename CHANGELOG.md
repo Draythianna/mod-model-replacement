@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2-beta.31
+
+- **Fixed: shoulder/deltoid distortion on body packs and custom models (reported by bobinson, measured by the converter agent) (`src/rest_pose.rs`).** The beta.25 limb fit stretched each segment uniformly from its proximal joint (bobinson's upper arm x1.12), which pulled the deltoid along with the elbow. The stretch is now spread along the segment with a smoothstep: no stretch at the shoulder/hip or at the elbow/knee (both joints keep their shape), the extra length lands mid-segment (locally at most 1 + 1.5 x the stretch, 1.18 for x1.12), and the elbow, wrist, knee and ankle still land exactly on the game's pivots. On a synthetic 28 cm upper arm at x1.12 a deltoid vertex 2 cm from the shoulder now moves 0.5 mm instead of 2.4 mm.
+
 ## 0.4.2-beta.30
 
 - **Fixed: crash a few seconds after holstering a long gun on the back with a custom model or body pack on (reported by CrAcKy) (`src/avatar_swap.rs`, `src/body_packs.rs`).**

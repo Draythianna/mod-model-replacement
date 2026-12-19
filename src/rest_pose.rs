@@ -209,7 +209,32 @@ struct BoneAffine {
     axis: [f32; 3],
     s_axial: f32,
     s_radial: f32,
+    /// Pivot-matching stretch only: the segment's length along `axis` (target space). Non-zero
+    /// spreads the stretch with a smoothstep along the segment instead of scaling it uniformly
+    /// from the proximal joint (see [`stretch_offset`]).
+    seg_len: f32,
     active: bool,
+}
+
+/// Smoothstep `3u^2 - 2u^3` on `[0, 1]`.
+#[inline]
+fn smoothstep01(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Extra length along the segment axis for a point `ax` along a segment of length `seg_len`
+/// stretched by `s` overall: `(s - 1) * seg_len * smoothstep(ax / seg_len)`. Zero at the proximal
+/// joint and with zero slope there and at the distal joint, so the shoulder/deltoid and the elbow
+/// keep their shape (a uniform x1.12 from the shoulder pulled the deltoid along); the whole extra
+/// length lands mid-segment (locally at most `1 + 1.5 * (s - 1)`), and the distal joint still
+/// lands exactly on the game's pivot.
+#[inline]
+pub(crate) fn stretch_offset(ax: f32, seg_len: f32, s: f32) -> f32 {
+    if seg_len <= 1e-5 {
+        return 0.0;
+    }
+    (s - 1.0) * seg_len * smoothstep01(ax / seg_len)
 }
 
 impl BoneAffine {
@@ -220,6 +245,7 @@ impl BoneAffine {
         axis: [0.0, 0.0, 1.0],
         s_axial: 1.0,
         s_radial: 1.0,
+        seg_len: 0.0,
         active: false,
     };
 
@@ -229,6 +255,11 @@ impl BoneAffine {
             return x;
         }
         let d = self.rot.rotate(v_sub(x, self.src_origin));
+        if self.seg_len > 0.0 && (self.s_radial - 1.0).abs() < 1e-6 {
+            let ax = v_dot(d, self.axis);
+            let extra = stretch_offset(ax, self.seg_len, self.s_axial);
+            return v_add(self.dst_origin, v_add(d, v_scale(self.axis, extra)));
+        }
         if (self.s_axial - self.s_radial).abs() < 1e-4 {
             return v_add(self.dst_origin, v_scale(d, self.s_axial));
         }
@@ -259,8 +290,9 @@ impl BoneAffine {
         v_norm(v_add(n_ax, n_perp)).unwrap_or(rn)
     }
 
-    /// Rotation plus a stretch of `s_axial` along `axis` (target space), thickness unchanged.
-    fn stretched(src_origin: [f32; 3], dst_origin: [f32; 3], rot: Quat, axis: [f32; 3], s_axial: f32) -> Self {
+    /// Rotation plus a stretch of `s_axial` along `axis` (target space) over a segment of
+    /// `seg_len`, spread with [`stretch_offset`]; thickness unchanged.
+    fn stretched(src_origin: [f32; 3], dst_origin: [f32; 3], rot: Quat, axis: [f32; 3], s_axial: f32, seg_len: f32) -> Self {
         Self {
             src_origin,
             dst_origin,
@@ -268,6 +300,7 @@ impl BoneAffine {
             axis,
             s_axial,
             s_radial: 1.0,
+            seg_len,
             active: true,
         }
     }
@@ -282,6 +315,7 @@ impl BoneAffine {
             axis: [0.0, 0.0, 1.0],
             s_axial: 1.0,
             s_radial: 1.0,
+            seg_len: 0.0,
             active: true,
         }
     }
@@ -395,7 +429,7 @@ where
         xforms[j_arm] = if match_pivots {
             let (axis, s) = pivot_stretch(q_arm.rotate(u_arm), v_len(v_sub(dst_fore, src_arm)), v_len(u_arm));
             *out_arm_scale = s;
-            BoneAffine::stretched(src_arm, src_arm, q_arm, axis, s)
+            BoneAffine::stretched(src_arm, src_arm, q_arm, axis, s, v_len(u_arm))
         } else {
             *out_arm_scale = 1.0;
             BoneAffine::rigid(src_arm, src_arm, q_arm)
@@ -418,7 +452,7 @@ where
         let q_fore = q_fore_rel.mul(q_arm);
         xforms[j_fore] = if match_pivots {
             let (axis, s) = pivot_stretch(q_fore.rotate(u_fore), v_len(v_fore), v_len(u_fore));
-            BoneAffine::stretched(src_fore, rot_fore, q_fore, axis, s)
+            BoneAffine::stretched(src_fore, rot_fore, q_fore, axis, s, v_len(u_fore))
         } else {
             BoneAffine::rigid(src_fore, rot_fore, q_fore)
         };
@@ -479,7 +513,7 @@ where
         xforms[j_thigh] = if match_pivots {
             let (axis, s) = pivot_stretch(q_th.rotate(u_th), v_len(v_th), v_len(u_th));
             stats.leg_scale = s;
-            BoneAffine::stretched(src_thigh, src_thigh, q_th, axis, s)
+            BoneAffine::stretched(src_thigh, src_thigh, q_th, axis, s, v_len(u_th))
         } else {
             stats.leg_scale = 1.0;
             BoneAffine::rigid(src_thigh, src_thigh, q_th)
@@ -500,7 +534,7 @@ where
         let q_ca = q_ca_rel.mul(q_th);
         xforms[j_calf] = if match_pivots {
             let (axis, s) = pivot_stretch(q_ca.rotate(u_ca), v_len(v_ca), v_len(u_ca));
-            BoneAffine::stretched(src_calf, rot_calf, q_ca, axis, s)
+            BoneAffine::stretched(src_calf, rot_calf, q_ca, axis, s, v_len(u_ca))
         } else {
             BoneAffine::rigid(src_calf, rot_calf, q_ca)
         };
@@ -687,6 +721,27 @@ pub fn merge_sorted_host_palette(stock_pal: &[u32], needed: &[u32]) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pivot_stretch_leaves_the_shoulder_and_elbow_unstretched_and_spreads_it_mid_arm() {
+        // bobinson's upper arm: x1.12 over 0.28 m.
+        let (l, s) = (0.28f32, 1.12f32);
+        let at = |ax: f32| ax + stretch_offset(ax, l, s);
+        // The elbow lands exactly where a uniform stretch put it.
+        assert!((at(l) - l * s).abs() < 1e-6);
+        // Deltoid vertex 2 cm from the shoulder: moved 0.5 mm (a uniform stretch moved it 2.4 mm).
+        let deltoid = at(0.02) - 0.02;
+        assert!(deltoid.abs() < 0.0006, "deltoid moved {deltoid}");
+        assert!(0.02 * (s - 1.0) > 0.0023);
+        // Local stretch: ~1 at both joints, at most 1 + 1.5 * (s - 1) = 1.18 mid-arm.
+        let local = |ax: f32| (at(ax + 1e-3) - at(ax)) / 1e-3;
+        assert!((local(0.0) - 1.0).abs() < 0.01, "shoulder {}", local(0.0));
+        assert!((local(l - 1e-3) - 1.0).abs() < 0.01, "elbow {}", local(l - 1e-3));
+        assert!(local(l * 0.5) <= 1.0 + 1.5 * (s - 1.0) + 1e-3);
+        // Past the joints: no stretch behind the shoulder, a plain shift past the elbow.
+        assert_eq!(stretch_offset(-0.03, l, s), 0.0);
+        assert!((stretch_offset(l + 0.05, l, s) - (s - 1.0) * l).abs() < 1e-6);
+    }
 
     #[test]
     fn pivot_matching_puts_a_short_arms_elbow_and_wrist_on_the_game_joints() {
