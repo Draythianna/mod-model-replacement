@@ -27,7 +27,7 @@ use viper::native_mesh::{
     hide_ped_components_keep, inspect_geometry, inspect_model, instance_get_texture_view,
     map_to_palette, model_palette, ped_draw_handler, ped_skeleton, plausible, render_data_ptrs,
     resolve_runtime_texture_ptr, restore_ped_components, set_all_geometry_shaders,
-    sg_diffuse_shader, shader_var_slot, skeleton_bone_index, sort_triangles_spatially,
+    sg_diffuse_shader, skeleton_bone_index, sort_triangles_spatially,
 };
 use viper::textures::RuntimeTexture;
 use viper::{Game, Ped};

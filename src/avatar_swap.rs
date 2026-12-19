@@ -29,7 +29,7 @@ use viper::native_mesh::{
     glb_joint_positions, hide_ped_components_keep, inspect_geometry, instance_get_texture_view,
     map_to_palette, model_palette, native_joint_ids, OUR_VIEWS, ped_draw_handler, ped_skeleton,
     plausible, render_data_ptrs, resolve_runtime_texture_ptr, restore_ped_components,
-    set_all_geometry_shaders, sg_diffuse_shader, shader_var_slot, skeleton_bone_index,
+    set_all_geometry_shaders, sg_diffuse_shader, skeleton_bone_index,
     sort_triangles_spatially,
 };
 use viper::textures::RuntimeTexture;
