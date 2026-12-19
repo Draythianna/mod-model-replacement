@@ -4935,18 +4935,23 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
     // Test only: `bp_apply = "<pack folder>"` applies that body pack to Lucia (the player or the
     // nearest Lucia ped) once per change of the value; no key, nothing happens.
-    if let Some(folder) = get("bp_apply") {
-        let folder = folder.trim().trim_matches('"');
-        if !folder.is_empty() && s.bp_apply_done.as_deref() != Some(folder) {
+    if let Some(raw) = get("bp_apply") {
+        let raw = raw.trim().trim_matches('"');
+        // `<folder>` (Lucia) or `<folder>:player` (the current player).
+        let (folder, target) = match raw.split_once(':') {
+            Some((f, "player")) => (f, body_packs::TargetSlot::CurrentPlayer),
+            _ => (raw, body_packs::TargetSlot::Lucia),
+        };
+        if !folder.is_empty() && s.bp_apply_done.as_deref() != Some(raw) {
             s.body_packs.ensure_scanned();
             let idx = s.body_packs.packs().iter().position(|p| p.folder_name == folder).or_else(|| {
                 let dir = alloc::format!("{}body_packs\\{folder}", mods_folder().unwrap_or_default());
                 s.body_packs.add_pack_dir(&dir, folder)
             });
             if let Some(idx) = idx {
-                let r = s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia);
-                viper::log!("body_packs: bp_apply '{folder}' -> {:?}", r);
-                s.bp_apply_done = Some(alloc::string::String::from(folder));
+                let r = s.body_packs.apply_pack(g, idx, target);
+                viper::log!("body_packs: bp_apply '{raw}' -> {:?}", r);
+                s.bp_apply_done = Some(alloc::string::String::from(raw));
             }
         }
     }
