@@ -5419,9 +5419,26 @@ impl BodyPackManager {
     }
 }
 
-/// Lucia for the skin probe: the player when she is the player, else the first live Lucia ped.
+/// Lucia for the skin probe: the player when she is the player, else the live Lucia ped nearest
+/// the player (the story keeps a hidden Lucia with no drawn pieces elsewhere).
 pub(crate) fn probe_lucia<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
-    resolve_target_ped(g, TargetSlot::Lucia, 0, false)
+    let me = g.player().ok()?;
+    if ped_model_key(&me) == LUCIA_MODEL_KEY {
+        return Some(*me);
+    }
+    let at = me.entity().position().ok()?;
+    let mut best: Option<(f32, Ped<'g>)> = None;
+    for ped in g.peds() {
+        if !ped.is_alive() || ped_model_key(&ped) != LUCIA_MODEL_KEY {
+            continue;
+        }
+        let Ok(p) = ped.entity().position() else { continue };
+        let d = (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z);
+        if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, ped));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn resolve_target_ped<'g>(
