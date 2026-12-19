@@ -926,9 +926,12 @@ pub(crate) fn is_sparse_outfit(room_tris: usize, total_tris: usize) -> bool {
     room_tris < SPARSE_ROOM_TRIS && room_tris * 100 < total_tris * MIN_ROOM_PERCENT
 }
 
-/// An accessory garment part: no DiffuseTex shader and at most 3 texture samplers.
+/// A part whose shader has no DiffuseTex: it draws the custom model with the garment's own colour
+/// texture (white on Lucia's head accessories, white on Jason's body), so it is only used when the
+/// other parts can't hold the model. `tex_cnt` is kept for the log.
 pub(crate) fn is_weak_host(has_diff: bool, tex_cnt: usize) -> bool {
-    !has_diff && tex_cnt <= 3
+    let _ = tex_cnt;
+    !has_diff
 }
 
 /// Bit `i` set for every host component `i` below 64.
@@ -1309,8 +1312,6 @@ pub struct EnhancedAvatarSwap {
     hide_logged: bool,
     /// Host mask already reported as having had the game's alternate drawable suppressed.
     alt_logged: usize,
-    /// Render data last handed to the alternate-drawable hook.
-    alt_rds: Vec<usize>,
     shader_guard: ShaderSlotGuard,
     tex_backup: ShaderTextureBackup,
     pending_diffuse: Option<RuntimeTexture>,
@@ -2070,7 +2071,7 @@ impl EnhancedAvatarSwap {
         let weak: Vec<usize> = cands.iter().filter(|c| is_weak_host(c.has_diff, c.tex_cnt)).map(|c| c.idx).collect();
         let room_tris = if !weak.is_empty() && strong_room * 4 >= total_tris * 3 {
             viper::log!(
-                "model-replacement: not using accessory part(s) comp{weak:?} as hosts (no DiffuseTex shader; they drew the model with their garment texture)"
+                "model-replacement: not using part(s) comp{weak:?} as hosts (no DiffuseTex shader; they drew the model with their garment texture)"
             );
             strong_room
         } else {
@@ -3404,7 +3405,7 @@ impl EnhancedAvatarSwap {
                 let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
                 crate::ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
                 crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
-                crate::ped_tex::set_alt_suppress(&render_data_ptrs(dh), host_mask_of(&hosts_used), &host_drws);
+                crate::ped_tex::set_alt_suppress(host_mask_of(&hosts_used), &host_drws);
                 viper::log!(
                     "model-replacement: hosts {:?} always draw the custom model (game's alternate drawables suppressed: {})",
                     hosts_used,
@@ -3508,7 +3509,6 @@ impl EnhancedAvatarSwap {
             keep_hidden: HideOriginal::new(false),
             hide_logged: false,
             alt_logged: 0,
-            alt_rds: render_data_ptrs(dh),
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
             pending_diffuse,
@@ -3643,9 +3643,23 @@ impl EnhancedAvatarSwap {
                 viper::log!("model-replacement: hide original: re-hid {rewrites} field(s) the game showed again");
             }
             if self.used_ped_tex_hooks {
-                if rds != self.alt_rds {
-                    crate::ped_tex::set_alt_suppress(&rds, host_mask_of(&self.hosts), &self.host_drws);
-                    self.alt_rds = rds.clone();
+                // Snapshot the hosts' alternate-drawable list heads here, on the game thread, with
+                // checked reads; the render-thread hook only compares values.
+                for &rdp in &rds {
+                    if !viper::native_vehicle::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+                        continue;
+                    }
+                    let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+                    let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+                    if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
+                        continue;
+                    }
+                    for &h in &self.hosts {
+                        if h < cc {
+                            let head = unsafe { rd::<usize>(ep + h * nm::COMP_ENTRY_STRIDE + crate::ped_tex::RENDER_ENTRY_ALT_LIST) };
+                            crate::ped_tex::note_alt_list(head, h);
+                        }
+                    }
                 }
                 let hit = crate::ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
                 if hit & !self.alt_logged != 0 {
@@ -3872,7 +3886,7 @@ impl EnhancedAvatarSwap {
     pub fn restore(&mut self, g: &Game<'_>) {
         // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
         if self.used_ped_tex_hooks {
-            crate::ped_tex::set_alt_suppress(&[], 0, &[]);
+            crate::ped_tex::set_alt_suppress(0, &[]);
             crate::ped_tex::set_pack_sg_map(&[]);
             crate::ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
             for &sg in &self.host_sgs {
@@ -3896,7 +3910,12 @@ impl EnhancedAvatarSwap {
         // 1. Restore all captured shader slots BEFORE releasing custom runtime textures (only if
         //    `CPedRenderData` is still intact; otherwise discard to release streaming refs safely).
         self.tex_backup.slots.clear();
-        if same_rd {
+        // After an outfit change the host drawables (and their shader groups) may already be
+        // streamed out and freed: writing saved texture slots into them corrupted freed memory
+        // (crash right after a clothing change). Only restore into drawables still holding our
+        // parts.
+        let all_live = self.is_live();
+        if same_rd && all_live {
             self.shader_guard.restore();
         } else {
             self.shader_guard.discard();
@@ -3917,7 +3936,6 @@ impl EnhancedAvatarSwap {
 
         // 2. Restore patched geometry shader indices, frustum bounds, bone palettes + cached
         //    `pmaps`, VBs + MDs, LODs + HD shader groups, and visibility mask.
-        let all_live = self.is_live();
         if all_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 if pal_mem_writable(drw + DRAWABLE_CULL_SPHERE, 48) {
@@ -4042,6 +4060,13 @@ impl EnhancedAvatarSwap {
             // part holding the custom model: those shared garment drawables then showed pieces of
             // it on whoever wore them next (a piece floating by the next model). Restore each part
             // that is still ours, and flush its buffers.
+            // Read before the parts are restored (a restored part no longer reads as ours).
+            let live_pals: Vec<usize> = self
+                .parts
+                .iter()
+                .filter(|p| p.live() && plausible(p.model) && viper::native_vehicle::is_readable(p.model + MODEL_BONE_PALETTE, 8))
+                .map(|p| unsafe { rd::<usize>(p.model + MODEL_BONE_PALETTE) })
+                .collect();
             let mut restored = 0usize;
             let mut bufs: Vec<(usize, &'static str)> = Vec::new();
             for p in &self.parts {
@@ -4055,8 +4080,12 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
-            // Their bone palettes go back too, or the original pieces skin to the model's bones.
+            // Their bone palettes go back too, or the original pieces skin to the model's bones
+            // (only for models of parts still ours: the others may be freed).
             for sp in self.saved_palettes.drain(..) {
+                if !live_pals.contains(&sp.pal_ptr) {
+                    continue;
+                }
                 if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                     for (k, &id) in sp.orig_ids.iter().enumerate() {
                         unsafe { wr::<u32>(sp.pal_ptr + k * 4, id) };
@@ -4746,7 +4775,8 @@ mod tests {
         // Lucia's comp[15]/comp[16]: no DiffuseTex shader, 3 samplers.
         assert!(super::is_weak_host(false, 3));
         assert!(!super::is_weak_host(true, 3));
-        assert!(!super::is_weak_host(false, 9));
+        // Any part without a DiffuseTex shader (Jason's white body hosts too).
+        assert!(super::is_weak_host(false, 9));
     }
 
     #[test]

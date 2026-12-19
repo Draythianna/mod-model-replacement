@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.27";
+pub const MOD_VERSION: &str = "0.4.2-beta.28";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -594,6 +594,13 @@ struct FrontendState {
     auto_enable: bool,
     /// Picking a target or a replacement in the menu applies it at once (no Apply step).
     auto_apply: bool,
+    /// "Hide clothes & accessories": while a replacement is on the player, every non-skin piece
+    /// of the character is kept from drawing (skin pieces kept shown).
+    strip_clothes: bool,
+    strip_hide: hide_original::HideOriginal,
+    strip_dh: usize,
+    strip_keep: Vec<usize>,
+    strip_timer: u32,
     replacer: ModelReplacer,
     config_rules: Vec<ConfigRule>,
     /// Label of the currently selected `.glb` file(s) for the primary rule (for UI display).
@@ -2082,6 +2089,45 @@ impl FrontendState {
         }
     }
 
+    /// "Hide clothes & accessories": while the replacer is on and the player is not a custom
+    /// model (that hides every original piece itself), keeps every piece of the player whose
+    /// shader is not skin from drawing, and the skin pieces shown (the game hides skin it
+    /// considers covered). Recomputed every half second; undone when off.
+    fn tick_strip_clothes(&mut self, g: &Game<'_>, native_active: bool) {
+        let want = self.strip_clothes && self.replacer.is_enabled() && !native_active && !g.cutscene_active();
+        let me = if want { g.player().ok() } else { None };
+        let dh = me.as_ref().map(|p| viper::native_mesh::ped_draw_handler(p)).unwrap_or(0);
+        if dh == 0 {
+            if self.strip_hide.is_active() {
+                self.strip_hide.restore(self.strip_dh);
+                viper::log!("model-replacement: clothes & accessories shown again");
+            }
+            self.strip_dh = 0;
+            return;
+        }
+        if dh != self.strip_dh {
+            if self.strip_dh != 0 {
+                self.strip_hide.restore(self.strip_dh);
+            }
+            self.strip_dh = dh;
+            self.strip_timer = 0;
+        }
+        if self.strip_timer == 0 {
+            self.strip_timer = 30;
+            let keep = skin_components(dh);
+            if keep != self.strip_keep {
+                viper::log!("model-replacement: hiding clothes & accessories (skin pieces kept: {keep:?})");
+                // A piece that became clothing must be hidden, one that became skin shown.
+                self.strip_hide.restore(dh);
+                self.strip_keep = keep;
+            }
+        } else {
+            self.strip_timer -= 1;
+        }
+        let keep = self.strip_keep.clone();
+        self.strip_hide.enforce(dh, &keep);
+    }
+
     /// Undoes [`Self::tick_overlay_hide`]'s hide on the player's ped.
     fn release_overlay_hide(&mut self) {
         if self.overlay_hide.is_active() {
@@ -2457,6 +2503,11 @@ pub fn register(m: &mut Mod) {
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
         auto_apply: m.setting_bool(AUTO_APPLY_KEY).unwrap_or(false),
+        strip_clothes: m.setting_bool(STRIP_CLOTHES_KEY).unwrap_or(false),
+        strip_hide: hide_original::HideOriginal::new(false),
+        strip_dh: 0,
+        strip_keep: Vec::new(),
+        strip_timer: 0,
         entity_dress: None,
         entity_dressed: None,
         swap_failed: None,
@@ -2617,6 +2668,7 @@ pub fn register(m: &mut Mod) {
                 fallback_d3d12::clear();
             }
             s.tick_overlay_hide(g, native_active);
+            s.tick_strip_clothes(g, native_active);
             s.tick_facial(g, dt);
             s.tick_body(g, dt);
             s.tick_debug_camera(g);
@@ -2639,6 +2691,10 @@ pub fn register(m: &mut Mod) {
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
         s.release_overlay_hide();
+        if s.strip_hide.is_active() {
+            let d = s.strip_dh;
+            s.strip_hide.restore(d);
+        }
         s.undress_room(g);
         s.veh.restore_all();
         if let Some(cam) = s.veh.cam.take() {
@@ -4053,6 +4109,41 @@ impl FrontendState {
     }
 }
 
+/// The components of the ped behind `dh` whose shader group is a skin shader (the body itself).
+fn skin_components(dh: usize) -> Vec<usize> {
+    use viper::native_mesh::{plausible, render_data_ptrs};
+    use viper_rt::layout::game::native_mesh as nm;
+    let mut out = Vec::new();
+    let Some(&rdp) = render_data_ptrs(dh).first() else { return out };
+    if !viper::native_vehicle::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+        return out;
+    }
+    let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(64);
+    let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
+    if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
+        return out;
+    }
+    for i in 0..cc {
+        let e = ep + i * nm::COMP_ENTRY_STRIDE;
+        let sg = unsafe { core::ptr::read_unaligned((e + nm::COMP_SG_HD) as *const usize) };
+        let drw = unsafe { core::ptr::read_unaligned((e + nm::COMP_DRW_HD) as *const usize) };
+        let mut sgs = Vec::new();
+        if plausible(sg) {
+            sgs.push(sg);
+        }
+        if plausible(drw) && viper::native_vehicle::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8) {
+            let dsg = unsafe { core::ptr::read_unaligned((drw + nm::DRAWABLE_SHADER_GROUP) as *const usize) };
+            if plausible(dsg) {
+                sgs.push(dsg);
+            }
+        }
+        if avatar_swap::inspect_sg_summary(&sgs).2 {
+            out.push(i);
+        }
+    }
+    out
+}
+
 fn libm_sin(mut x: f32) -> f32 {
     while x > core::f32::consts::PI {
         x -= core::f32::consts::TAU;
@@ -4568,6 +4659,23 @@ fn toml_remember(text: &str) -> bool {
 /// launcher page shows it too) without reloading the rules from it.
 /// `viper_model_replacement.toml` key of the menu's "Auto apply" option.
 const AUTO_APPLY_KEY: &str = "auto_apply";
+/// `viper_model_replacement.toml` key of the menu's "Hide clothes & accessories" option.
+const STRIP_CLOTHES_KEY: &str = "strip_clothes";
+
+fn set_strip_clothes(s: &mut FrontendState, on: bool) -> Result<()> {
+    s.strip_clothes = on;
+    set_mod_bool(s, STRIP_CLOTHES_KEY, on)
+}
+
+fn set_mod_bool(s: &mut FrontendState, key: &str, on: bool) -> Result<()> {
+    let text = read_config_toml().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let new = saved::set_mod_key(&text, key, if on { "true" } else { "false" });
+    if !write_config_toml(new.as_bytes()) {
+        return Err(Error::InvalidArgument("could not write mods/viper_model_replacement.toml"));
+    }
+    s.last_toml_hash = fnv1a_64(new.as_bytes());
+    Ok(())
+}
 
 fn set_auto_apply(s: &mut FrontendState, on: bool) -> Result<()> {
     s.auto_apply = on;
@@ -4767,6 +4875,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     let enabled = get_bool("enabled").unwrap_or(s.replacer.is_enabled());
     s.remember = get_bool(saved::REMEMBER_KEY).unwrap_or(true);
     s.auto_apply = get_bool(AUTO_APPLY_KEY).unwrap_or(s.auto_apply);
+    s.strip_clothes = get_bool(STRIP_CLOTHES_KEY).unwrap_or(s.strip_clothes);
     if let Some(b) = get_bool("native_mesh") {
         s.prefer_native_mesh = b;
     }
@@ -5365,6 +5474,7 @@ const MAIN_SAVE: usize = 14;
 const MAIN_REMEMBER: usize = 15;
 const MAIN_CLEAR_SAVED: usize = 16;
 const MAIN_AUTO_APPLY: usize = 17;
+const MAIN_STRIP_CLOTHES: usize = 18;
 
 /// Forced clothing page rows.
 const CLOTHING_SAVE: usize = 6;
@@ -6048,6 +6158,7 @@ impl ReplaceMenu {
             Row::toggle(TR.t("main.remember"), s.remember).description(TR.t("main.remember_desc")),
             Row::action(TR.t("main.clear_saved")).description(TR.t("main.clear_saved_desc")),
             Row::toggle(TR.t("main.auto_apply"), s.auto_apply).description(TR.t("main.auto_apply_desc")),
+            Row::toggle(TR.t("main.strip_clothes"), s.strip_clothes).description(TR.t("main.strip_clothes_desc")),
         ]
     }
 
@@ -6678,6 +6789,13 @@ impl MenuHandler for ReplaceMenu {
                     Ok(()) => TR.t("notify.remember_off"),
                     Err(e) => TR.f("notify.remember_failed", &[("error", &e.localized())]),
                 });
+            }
+            Event::Toggled { page: PAGE_MAIN, row: MAIN_STRIP_CLOTHES, on } => {
+                let res = set_strip_clothes(&mut self.shared.borrow_mut(), on);
+                self.refresh_main(menu);
+                if let Err(e) = res {
+                    let _ = g.notify(&TR.f("notify.remember_failed", &[("error", &e.localized())]));
+                }
             }
             Event::Toggled { page: PAGE_MAIN, row: MAIN_AUTO_APPLY, on } => {
                 let res = set_auto_apply(&mut self.shared.borrow_mut(), on);

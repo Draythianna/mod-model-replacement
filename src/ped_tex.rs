@@ -91,7 +91,11 @@ const ALT_DRW_CALL_SITES: [u32; 1] = [0x027A_5CE1];
 static ALT_DRW_SAVED: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Render data whose host components must never take the alternate drawable, and the host mask.
-static ALT_RDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Alternate-drawable list heads `(head, component)` of host components, snapshotted by the game
+/// thread (see [`note_alt_list`]).
+const ALT_LIST_SLOTS: usize = 64;
+static ALT_LISTS: [[AtomicUsize; 2]; ALT_LIST_SLOTS] = [const { [const { AtomicUsize::new(0) }; 2] }; ALT_LIST_SLOTS];
+static ALT_LIST_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
 /// The host drawables holding the custom model, with their component: a node whose drawable is one
 /// of these draws the custom model with the garment's own shader group (its white fabric texture,
@@ -422,36 +426,22 @@ pub fn match_pack_comp_override(
 
 type AltDrw = unsafe extern "C" fn(usize, i32, u32) -> usize;
 
-/// `true` when `list` is the alternate-drawable list of a host component on one of `rds`.
-/// Returns the host component index.
-fn alt_list_host(list: usize, rds: [usize; 2], mask: u64) -> Option<usize> {
-    if list < 0x1_0000 || mask == 0 {
+/// The host component whose alternate-drawable list head is `list`, from the snapshot the game
+/// thread takes every tick (value compares only: the render thread never dereferences render data,
+/// which an outfit change can free under it).
+fn alt_list_host(list: usize) -> Option<usize> {
+    if list < 0x1_0000 {
         return None;
     }
-    for rd in rds {
-        if rd < 0x1_0000 {
-            continue;
-        }
-        let entries = unsafe { *((rd + RD_RENDER_ENTRIES) as *const usize) };
-        if entries < 0x1_0000 {
-            continue;
-        }
-        let mut m = mask;
-        while m != 0 {
-            let h = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let head = unsafe { *((entries + h * RENDER_ENTRY_STRIDE + RENDER_ENTRY_ALT_LIST) as *const usize) };
-            if head == list {
-                return Some(h);
-            }
-        }
-    }
-    None
+    let n = ALT_LIST_COUNT.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
+    ALT_LISTS[..n]
+        .iter()
+        .find(|slot| slot[0].load(Relaxed) == list)
+        .map(|slot| slot[1].load(Relaxed))
 }
 
-const RD_RENDER_ENTRIES: usize = 0x48;
-const RENDER_ENTRY_STRIDE: usize = 0x60;
-const RENDER_ENTRY_ALT_LIST: usize = 0x50;
+/// Render entry field holding a component's alternate-drawable list (`*(rd + 0x48) + i * 0x60`).
+pub(crate) const RENDER_ENTRY_ALT_LIST: usize = 0x50;
 
 unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
     let base = GAME_BASE.load(Relaxed);
@@ -465,8 +455,7 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
     if mask == 0 {
         return r;
     }
-    let rds = [ALT_RDS[0].load(Relaxed), ALT_RDS[1].load(Relaxed)];
-    if let Some(h) = alt_list_host(list, rds, mask) {
+    if let Some(h) = alt_list_host(list) {
         ALT_HIT_MASK.fetch_or(1usize << h, Relaxed);
         ALT_HITS.fetch_add(1, Relaxed);
         return 0;
@@ -490,11 +479,10 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
 
 /// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
 /// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
-pub fn set_alt_suppress(rds: &[usize], host_mask: u64, host_drws: &[(usize, usize)]) {
+pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
     ALT_HOST_MASK.store(0, Ordering::Release);
     ALT_DRW_COUNT.store(0, Ordering::Release);
-    ALT_RDS[0].store(rds.first().copied().unwrap_or(0), Relaxed);
-    ALT_RDS[1].store(rds.get(1).copied().unwrap_or(0), Relaxed);
+    ALT_LIST_COUNT.store(0, Ordering::Release);
     let mut n = 0usize;
     for &(comp, drw) in host_drws.iter().take(ALT_DRW_SLOTS) {
         ALT_DRWS[n][0].store(drw, Relaxed);
@@ -503,6 +491,24 @@ pub fn set_alt_suppress(rds: &[usize], host_mask: u64, host_drws: &[(usize, usiz
     }
     ALT_DRW_COUNT.store(n, Ordering::Release);
     ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
+}
+
+/// Records a host component's alternate-drawable list head read on the game thread (kept until
+/// the next [`set_alt_suppress`]; a full table keeps the newest by overwriting the oldest).
+pub fn note_alt_list(head: usize, comp: usize) {
+    if head < 0x1_0000 {
+        return;
+    }
+    let n = ALT_LIST_COUNT.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
+    if ALT_LISTS[..n].iter().any(|slot| slot[0].load(Relaxed) == head) {
+        return;
+    }
+    let idx = if n < ALT_LIST_SLOTS { n } else { head % ALT_LIST_SLOTS };
+    ALT_LISTS[idx][1].store(comp, Relaxed);
+    ALT_LISTS[idx][0].store(head, Relaxed);
+    if n < ALT_LIST_SLOTS {
+        ALT_LIST_COUNT.store(n + 1, Ordering::Release);
+    }
 }
 
 /// `true` once the alternate-drawable hook is in place.
@@ -962,9 +968,7 @@ pub fn uninstall() {
     MAT_NEXT.store(0, Ordering::Release);
     GET_COMP_NEXT.store(0, Ordering::Release);
     ALT_HOST_MASK.store(0, Ordering::Release);
-    for r in &ALT_RDS {
-        r.store(0, Relaxed);
-    }
+    ALT_LIST_COUNT.store(0, Ordering::Release);
     for m in &MAP {
         m[0].store(0, Relaxed);
     }

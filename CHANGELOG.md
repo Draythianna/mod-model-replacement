@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2-beta.28
+
+- **Fixed: crashes after the character's outfit changed while a custom model was on (reported by CrAcKy) (`src/avatar_swap.rs`, `src/ped_tex.rs`).**
+  - Since beta.21 an outfit change takes the custom model off and builds it again. Taking it off wrote the saved shader texture slots back into the old host drawables, which the game may already have streamed out and freed (same render data, new pieces): writes into freed memory. Shader slots, bone palettes and drawable fields are now written back only into parts that still hold the custom model.
+  - The render-thread hook from beta.22 read the ped's render data to find the custom model's parts; an outfit change can free that render data under it. It now compares values only (list heads snapshotted on the game thread).
+- **Fixed: white garment colour on custom models with Jason (reported by Anna) (`src/avatar_swap.rs`).** beta.27 skipped accessory parts without a DiffuseTex shader only when they had at most 3 texture samplers; every part without a DiffuseTex shader is now skipped as a host while the other parts can hold 3/4 of the model.
+- **Added: "Hide clothes & accessories" in the main menu (requested by CrAcKy; off by default, `strip_clothes`).** While the replacer is on, every non-skin piece of the player is hidden and the body's skin pieces are kept shown; a custom 3D model already hides everything itself.
+- **Changed: body pack neck seam (reported by bobinson) (`src/body_packs.rs`).** The neck snap now accepts a ring up to 8 cm from the retail head's (his pack was refused at 4 cm), blends the rows below over 1.5x the largest move, and the log gives the measured distance when it refuses.
+
 ## 0.4.2-beta.27
 
 - **Fixed: white garment texture over the custom model's head (reported by Anna / Draythianna) (`src/avatar_swap.rs`).** Her log shows the head carried by two accessory parts of Lucia's outfit (`comp[15]`/`comp[16]`) whose shader has no DiffuseTex and only 3 texture samplers; every other host has a full skin/clothing shader. These parts are no longer used as hosts while the other parts can hold at least 3/4 of the model (the model is simplified a little more instead), and the log names them (`not using accessory part(s) ...`).

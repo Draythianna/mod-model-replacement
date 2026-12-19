@@ -146,6 +146,8 @@ main.clear_saved = "Clear saved rules"
 main.clear_saved_desc = "Forgets the rule saved with Save settings (back to mods/viper_model_replacement.toml)."
 main.auto_apply = "Auto apply"
 main.auto_apply_desc = "On: picking a target, a replacement or a preset applies it at once (no Apply step)."
+main.strip_clothes = "Hide clothes & accessories"
+main.strip_clothes_desc = "While a replacement is on the player: every clothing and accessory piece is hidden and the body's skin pieces stay shown. A custom 3D model hides everything itself."
 
 # Shared rows of the pickers.
 pick.browse_peds = "Browse all ped models..."

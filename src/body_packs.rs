@@ -1163,8 +1163,10 @@ const NECK_SEARCH_ABOVE: f32 = 0.06;
 /// The pack's top ring: open-edge vertices within this height of the highest one (m).
 const NECK_RING_BAND: f32 = 0.015;
 /// A ring vertex further than this from its retail target means the meshes don't match: no snap.
-const NECK_MAX_MOVE: f32 = 0.04;
-/// Pack vertices this far below the ring follow it with a linear falloff (m).
+/// (bobinson's 0.2.5 pack was refused at 4 cm.)
+const NECK_MAX_MOVE: f32 = 0.08;
+/// Pack vertices below the ring follow it with a linear falloff over at least this height (m),
+/// and over 1.5x the largest move when that is more, so a bigger snap doesn't stretch one row.
 const NECK_BLEND: f32 = 0.04;
 
 #[derive(Debug, Default, PartialEq)]
@@ -1192,19 +1194,19 @@ pub(crate) fn snap_neck_ring(
     indices: &[u32],
     retail: &[[f32; 3]],
     axis: [f32; 2],
-) -> Result<NeckSnap, &'static str> {
+) -> Result<NeckSnap, String> {
     // 1. Retail lower ring.
     let near: Vec<([f32; 2], f32, f32)> = retail
         .iter()
         .filter_map(|&p| hdir(p, axis).filter(|&(_, r)| r < NECK_RADIUS).map(|(d, r)| (d, r, p[2])))
         .collect();
     if near.len() < 8 {
-        return Err("no retail neck geometry around the neck axis");
+        return Err(String::from("no retail neck geometry around the neck axis"));
     }
     let z_min = near.iter().map(|n| n.2).fold(f32::MAX, f32::min);
     let ring: Vec<([f32; 2], f32, f32)> = near.into_iter().filter(|n| n.2 <= z_min + NECK_RETAIL_BAND).collect();
     if ring.len() < 6 {
-        return Err("the retail head's lower neck ring is too small");
+        return Err(String::from("the retail head's lower neck ring is too small"));
     }
     let target = |dir: [f32; 2]| -> (f32, f32) {
         let mut best = [(f32::MIN, 0.0f32, 0.0f32); 2];
@@ -1262,7 +1264,7 @@ pub(crate) fn snap_neck_ring(
         }
     }
     if ring_v.len() < 6 {
-        return Err("no open neck ring found on the pack");
+        return Err(String::from("no open neck ring found on the pack"));
     }
 
     // 3. Targets for the ring, refusing a mismatch.
@@ -1279,8 +1281,13 @@ pub(crate) fn snap_neck_ring(
         moves.push((v, dir, d));
     }
     if max_move > NECK_MAX_MOVE {
-        return Err("the pack's neck ring is more than 4 cm from the retail head's (different neck): kept");
+        return Err(format!(
+            "the pack's neck ring is {:.1} cm from the retail head's (over {:.0} cm: a different neck), kept",
+            max_move * 100.0,
+            NECK_MAX_MOVE * 100.0,
+        ));
     }
+    let blend = NECK_BLEND.max(max_move * 1.5);
     let ring_z = moves.iter().map(|&(v, _, _)| pos[v as usize][2]).sum::<f32>() / moves.len().max(1) as f32;
 
     // 4. Falloff band below the ring (computed from the unmoved positions).
@@ -1291,7 +1298,7 @@ pub(crate) fn snap_neck_ring(
             continue;
         }
         let dz = ring_z - p[2];
-        if !(0.0..NECK_BLEND).contains(&dz) {
+        if !(0.0..blend).contains(&dz) {
             continue;
         }
         let Some((dir, r)) = hdir(p, axis) else { continue };
@@ -1307,7 +1314,7 @@ pub(crate) fn snap_neck_ring(
             })
             .map(|m| m.2);
         if let Some(d) = best {
-            let f = 1.0 - dz / NECK_BLEND;
+            let f = 1.0 - dz / blend;
             band.push((i, [d[0] * f, d[1] * f, d[2] * f]));
         }
     }
@@ -5152,8 +5159,8 @@ mod tests {
             assert!((r - 0.060).abs() < 2e-3, "r {r}");
         }
         assert!(st.ring >= seg && st.max_move < 0.04);
-        // A retail ring 10 cm away is a different neck: refused, nothing moved.
-        let far: alloc::vec::Vec<[f32; 3]> = retail.iter().map(|p| [p[0], p[1], p[2] + 0.10]).collect();
+        // A retail ring 12 cm away is a different neck: refused, nothing moved.
+        let far: alloc::vec::Vec<[f32; 3]> = retail.iter().map(|p| [p[0], p[1], p[2] + 0.12]).collect();
         let mut pos2 = mk();
         let before = pos2.clone();
         assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0]).is_err());
