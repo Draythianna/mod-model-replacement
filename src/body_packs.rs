@@ -5419,6 +5419,11 @@ impl BodyPackManager {
     }
 }
 
+/// Lucia for the skin probe: the player when she is the player, else the first live Lucia ped.
+pub(crate) fn probe_lucia<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
+    resolve_target_ped(g, TargetSlot::Lucia, 0, false)
+}
+
 fn resolve_target_ped<'g>(
     g: &'g Game<'g>,
     target: TargetSlot,

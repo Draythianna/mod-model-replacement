@@ -7,7 +7,8 @@
 //! - `bp_probe_zero_skin = true` binds the zero texture (what body packs bind there) onto the
 //!   skin-only slots of the retail ped's own skin shaders; `false` restores the retail textures.
 //!
-//! Both are read from `viper_model_replacement.toml` and act on the current player only.
+//! Both are read from `viper_model_replacement.toml` and act on retail Lucia: the player when she is the
+//! player, else the first Lucia ped in the world (e.g. one spawned with debugctl).
 
 use alloc::format;
 use alloc::string::String;
@@ -75,7 +76,7 @@ fn texture_dump(tex: usize) -> String {
     s
 }
 
-/// Every shader group of the player's pieces that has the skin-only slots, with its component.
+/// Every shader group of the ped's pieces that has the skin-only slots, with its component.
 fn skin_sgs(dh: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for rdp in render_data_ptrs(dh) {
@@ -111,8 +112,8 @@ impl SkinProbe {
         if !want_tex && !want_zero && !self.zero_bound {
             return;
         }
-        let Ok(me) = g.player() else { return };
-        let dh = ped_draw_handler(&me);
+        let Some(lucia) = crate::body_packs::probe_lucia(g) else { return };
+        let dh = ped_draw_handler(&lucia);
         if !plausible(dh) {
             return;
         }
@@ -145,7 +146,7 @@ impl SkinProbe {
                     viper::log!("skin_probe: ours {name} tex {p:#x}: {}", texture_dump(p));
                 }
             }
-            viper::log!("skin_probe: player skin sgs (comp, sg) {:x?}", sgs);
+            viper::log!("skin_probe: lucia {:#x} skin sgs (comp, sg) {:x?}", lucia.entity().address(), sgs);
             for &(c, sg) in sgs.iter().take(6) {
                 viper::log!(
                     "skin_probe: comp[{c}] sg {sg:#x} params: {} textures={:08x?}",
