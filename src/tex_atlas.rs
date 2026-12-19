@@ -1089,5 +1089,8 @@ mod fidelity {
         fs::create_dir_all(&out).unwrap();
         fs::write(std::format!("{out}/atlas.ppm"), ppm).unwrap();
         fs::write(std::format!("{out}/atlas_alpha.pgm"), pgm).unwrap();
+        // The remapped UVs (f32 pairs), to match against a live dump of the game's vertex buffers.
+        let uv_bytes: Vec<u8> = res.asset.uvs.iter().flat_map(|uv| uv.iter().flat_map(|f| f.to_le_bytes())).collect();
+        fs::write(std::format!("{out}/atlas_uvs.f32"), uv_bytes).unwrap();
     }
 }
