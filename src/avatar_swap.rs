@@ -1737,6 +1737,9 @@ impl EnhancedAvatarSwap {
                     atlas.skipped_overlay_names,
                 );
             }
+            for note in &atlas.material_notes {
+                viper::log!("model-replacement:   material {note}");
+            }
             if atlas.material_count > 1 {
                 if let Some((w, h, _)) = atlas.diffuse {
                     viper::log!(
@@ -3356,18 +3359,20 @@ impl EnhancedAvatarSwap {
             // worker (`0x053F_AEF9` -> `grmShaderGroup::~grmShaderGroup`) to double-free the same
             // `grmShaderGroup*` on hairstyle previews or outfit rebuilds! Both LOD-0 pinning and
             // borrowed-SG substitution are handled cleanly at draw time in `ped_tex::get_comp_hook`.
-            for (table_off, stride) in [
-                (RD_COMP_ENTRIES_MAIN, COMP_MAIN_STRIDE),
-                (nm::RD_COMP_ENTRIES, nm::COMP_ENTRY_STRIDE),
+            for (table_off, count_off, stride) in [
+                (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
+                (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
             ] {
                 if !viper::native_vehicle::is_readable(rdp + table_off, 8) {
                     continue;
                 }
                 let ep = unsafe { rd::<usize>(rdp + table_off) };
-                if cc == 0 || !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * stride) {
+                // Each table's own entry count (it can lag `+0x1C` while the game adds a piece).
+                let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(cc);
+                if n == 0 || !plausible(ep) || !viper::native_vehicle::is_readable(ep, n * stride) {
                     continue;
                 }
-                for i in 0..cc {
+                for i in 0..n {
                     let entry_addr = ep + i * stride;
                     let orig_f = unsafe { rd::<u8>(entry_addr + nm::COMP_FLAGS) };
                     let want_f = if hosts_used.contains(&i) {
@@ -4035,8 +4040,26 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 }
+                // Only into the component tables the render data holds NOW (a table the game grew
+                // since was reallocated; its old copy is freed).
+                let mut tables: Vec<(usize, usize)> = Vec::new();
+                for rdp in render_data_ptrs(self.dh) {
+                    for (table_off, count_off, stride) in [
+                        (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
+                        (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
+                    ] {
+                        if viper::native_vehicle::is_readable(rdp + table_off, 8) {
+                            let ep = unsafe { rd::<usize>(rdp + table_off) };
+                            let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(MAX_PED_COMPONENTS);
+                            if plausible(ep) {
+                                tables.push((ep, ep + n * stride));
+                            }
+                        }
+                    }
+                }
                 for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    if valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, 1) {
+                    let in_table = tables.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
+                    if in_table && valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, 1) {
                         unsafe { wr::<u8>(addr, orig_f) };
                     }
                 }

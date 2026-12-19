@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2-beta.29
+
+- **Fixed: crash when holstering a long gun on the back with a custom model on (reported by CrAcKy) (`src/hide_original.rs`, `src/avatar_swap.rs`).**
+  - **Root cause**: the per-frame hide (beta.21) wrote each component's draw flag in both component tables up to the ped's component count (`render data + 0x1C`). A holstered rifle adds a piece: that count grows at once, but the render table (`+0x48`) only grows when `CPedRenderData_SyncMainToRenderTable` (`0x14523B0A0`, tables `{count @ +4, entries @ +8}` at `+0x28` and `+0x40`) next runs, so the writes for the new piece landed past the end of the render table (his log: `re-hid 46 field(s)`, then the crash).
+  - **Fix**: every write is bounded by that table's own entry count (`+0x2C` main, `+0x44` render), at install, every frame and on restore; restore writes saved flags only into the tables the render data holds now.
+- **Added: one log line per material of a custom model (for CrAcKy's white eyes) (`src/tex_atlas.rs`).** `material '<name>' <tris>t: <format> WxH | no texture | <format> texture COULD NOT BE READ, drawn in its base colour, base colour (r,g,b,a)[, transparent overlay]`. A material whose image is WebP/KTX2 (glTF extensions MR can't decode) or has no texture is drawn in its plain base colour, which for eyes is usually white.
+
 ## 0.4.2-beta.28
 
 - **Fixed: crashes after the character's outfit changed while a custom model was on (reported by CrAcKy) (`src/avatar_swap.rs`, `src/ped_tex.rs`).**

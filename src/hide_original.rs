@@ -43,6 +43,14 @@ fn readable(addr: usize, len: usize) -> bool {
     plausible(addr) && viper::native_vehicle::is_readable(addr, len)
 }
 
+/// Entry counts of the two component tables (`CPedRenderData_SyncMainToRenderTable` `0x14523B0A0`
+/// is called with `rcx = rd + 0x40`, `rdx = rd + 0x28`; each table is `{.., u32 count @ +4,
+/// entries* @ +8}`). The render table grows only when that sync runs, so while the game adds a
+/// piece (a rifle holstered on the back) the component count at `+0x1C` can already be larger
+/// than the render table: writing up to `+0x1C` went past its end (crash).
+const RD_MAIN_TABLE_COUNT: usize = 0x2C;
+const RD_RENDER_TABLE_COUNT: usize = 0x44;
+
 /// The tables of one `CPedRenderData` as they were when we started hiding on it. If the game swaps
 /// any of them out (an outfit rebuild), the old addresses are forgotten, never written again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +58,9 @@ struct RdLayout {
     rdp: usize,
     count: usize,
     main: usize,
+    main_count: usize,
     render: usize,
+    render_count: usize,
     meta: usize,
 }
 
@@ -63,13 +73,17 @@ impl RdLayout {
         let main = unsafe { rd::<usize>(rdp + RD_COMP_ENTRIES_MAIN) };
         let render = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
         let meta = unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) };
-        let ok = |p: usize, stride: usize| count > 0 && readable(p, count * stride);
+        let main_count = (unsafe { rd::<u32>(rdp + RD_MAIN_TABLE_COUNT) } as usize).min(count);
+        let render_count = (unsafe { rd::<u32>(rdp + RD_RENDER_TABLE_COUNT) } as usize).min(count);
+        let ok = |p: usize, n: usize, stride: usize| n > 0 && readable(p, n * stride);
         Some(Self {
             rdp,
             count,
-            main: if ok(main, COMP_MAIN_STRIDE) { main } else { 0 },
-            render: if ok(render, nm::COMP_ENTRY_STRIDE) { render } else { 0 },
-            meta: if ok(meta, META_STRIDE) { meta } else { 0 },
+            main: if ok(main, main_count, COMP_MAIN_STRIDE) { main } else { 0 },
+            main_count,
+            render: if ok(render, render_count, nm::COMP_ENTRY_STRIDE) { render } else { 0 },
+            render_count,
+            meta: if ok(meta, count, META_STRIDE) { meta } else { 0 },
         })
     }
 }
@@ -171,8 +185,11 @@ impl HideOriginal {
             for i in 0..layout.count {
                 if keep.contains(&i) {
                     // A kept component carries the replacement: the game must not hide it.
-                    for (table, stride) in [(layout.main, COMP_MAIN_STRIDE), (layout.render, nm::COMP_ENTRY_STRIDE)] {
-                        if table == 0 {
+                    for (table, n, stride) in [
+                        (layout.main, layout.main_count, COMP_MAIN_STRIDE),
+                        (layout.render, layout.render_count, nm::COMP_ENTRY_STRIDE),
+                    ] {
+                        if table == 0 || i >= n {
                             continue;
                         }
                         let a = table + i * stride + nm::COMP_FLAGS;
@@ -187,8 +204,11 @@ impl HideOriginal {
                     }
                     continue;
                 }
-                for (table, stride) in [(layout.main, COMP_MAIN_STRIDE), (layout.render, nm::COMP_ENTRY_STRIDE)] {
-                    if table == 0 {
+                for (table, n, stride) in [
+                    (layout.main, layout.main_count, COMP_MAIN_STRIDE),
+                    (layout.render, layout.render_count, nm::COMP_ENTRY_STRIDE),
+                ] {
+                    if table == 0 || i >= n {
                         continue;
                     }
                     let a = table + i * stride + nm::COMP_FLAGS;
@@ -201,7 +221,7 @@ impl HideOriginal {
                         writes += 1;
                     }
                 }
-                if layout.meta != 0 {
+                if layout.meta != 0 && i < layout.main_count.min(layout.render_count) {
                     let a = layout.meta + i * META_STRIDE + META_SKIP_BYTE;
                     let cur = unsafe { rd::<u8>(a) };
                     if cur & META_SKIP_CLOTH == 0 {

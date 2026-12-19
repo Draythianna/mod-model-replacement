@@ -49,6 +49,29 @@ pub struct MaterialAtlasResult {
     pub skipped_overlay_tris: usize,
     /// Names of skipped transparent overlay materials (for diagnostic logging).
     pub skipped_overlay_names: Vec<String>,
+    /// One line per material the model uses: name, triangles, its texture (format, size, or why
+    /// it could not be read) and base colour, so a white/flat part can be traced to its material.
+    pub material_notes: Vec<String>,
+}
+
+/// The image format by its first bytes (glTF images may be PNG, JPEG or, with extensions,
+/// WebP / KTX2, which MR can't decode).
+pub(crate) fn sniff_image_format(b: &[u8]) -> &'static str {
+    if b.len() >= 8 && &b[..8] == b"\x89PNG\r\n\x1a\n" {
+        "PNG"
+    } else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
+        "JPEG"
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        "WebP"
+    } else if b.len() >= 12 && &b[1..7] == b"KTX 20" {
+        "KTX2"
+    } else if b.len() >= 4 && &b[..4] == b"DDS " {
+        "DDS"
+    } else if b.len() >= 2 && &b[..2] == b"BM" {
+        "BMP"
+    } else {
+        "unknown"
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +412,7 @@ pub fn build_material_atlas_with_blend(
             skipped_overlay_materials: 0,
             skipped_overlay_tris: 0,
             skipped_overlay_names: Vec::new(),
+            material_notes: Vec::new(),
         };
     }
 
@@ -408,7 +432,8 @@ pub fn build_material_atlas_with_blend(
     // and classify transparent overlay shells (cornea / tearline / BLEND / >85% clear alpha).
     let mut decoded_cache: BTreeMap<u16, DecodedTexture> = BTreeMap::new();
     let mut overlay_flags: Vec<bool> = Vec::with_capacity(all_active.len());
-    for &(mi, _) in &all_active {
+    let mut material_notes: Vec<String> = Vec::with_capacity(all_active.len());
+    for &(mi, tris) in &all_active {
         let mat = &asset.materials[mi as usize];
         let hint = blend_hints.get(mi as usize).copied().unwrap_or(false);
         let dec = mat
@@ -416,6 +441,25 @@ pub fn build_material_atlas_with_blend(
             .as_ref()
             .and_then(|img| tex_decode::decode_image_rgba8_max(&img.bytes, 2048));
         let is_overlay = is_transparent_overlay_material(mat, hint, dec.as_ref());
+        let name = if mat.name.trim().is_empty() { alloc::format!("mat_{mi}") } else { mat.name.trim().to_string() };
+        let c = mat.base_color_factor;
+        let tex = match (&mat.base_color_image, &dec) {
+            (None, _) => String::from("no texture (base colour only)"),
+            (Some(img), Some(d)) => alloc::format!("{} {}x{}", sniff_image_format(&img.bytes), d.width, d.height),
+            (Some(img), None) => alloc::format!(
+                "{} texture ({} bytes) COULD NOT BE READ, drawn in its base colour",
+                sniff_image_format(&img.bytes),
+                img.bytes.len()
+            ),
+        };
+        material_notes.push(alloc::format!(
+            "'{name}' {tris}t: {tex}, base colour ({:.2},{:.2},{:.2},{:.2}){}",
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            if is_overlay { ", transparent overlay (BLEND/cornea/tearline)" } else { "" }
+        ));
         if let Some(d) = dec {
             decoded_cache.insert(mi, d);
         }
@@ -498,6 +542,7 @@ pub fn build_material_atlas_with_blend(
             skipped_overlay_materials: skipped_mats.len(),
             skipped_overlay_tris,
             skipped_overlay_names,
+            material_notes: material_notes.clone(),
         };
     }
 
@@ -603,6 +648,7 @@ pub fn build_material_atlas_with_blend(
         skipped_overlay_materials: skipped_mats.len(),
         skipped_overlay_tris,
         skipped_overlay_names,
+        material_notes,
     }
 }
 
