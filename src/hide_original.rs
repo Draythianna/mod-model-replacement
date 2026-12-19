@@ -328,7 +328,7 @@ impl PreHide {
     }
 
     /// Turns a visibility backup taken while hidden into the one from before the hide: entry
-    /// flags, hidden mask and hair mask as they were.
+    /// flags and hidden mask as they were.
     pub(crate) fn unhide_backup(&self, b: &mut viper::native_mesh::RenderDataBackup) {
         for (entry, orig) in b.entry_flags.iter_mut() {
             if self.flags.iter().any(|&(a, _)| a == *entry + nm::COMP_FLAGS) {
@@ -338,11 +338,11 @@ impl PreHide {
         if let Some(&(_, set, cleared)) = self.masks.iter().find(|m| m.0 == b.render_data) {
             b.hidden_mask = [(b.hidden_mask[0] & !set[0]) | cleared[0], (b.hidden_mask[1] & !set[1]) | cleared[1]];
         }
-        if let Some(&(_, h)) = self.hair.iter().find(|h| h.0 == b.render_data) {
-            if b.hair_active_mask == [0, 0] {
-                b.hair_active_mask = h;
-            }
-        }
+    }
+
+    /// The strand-hair mask of render data `rdp` from before the hide, if the hide zeroed it.
+    pub(crate) fn hair_before(&self, rdp: usize) -> Option<[u32; 2]> {
+        self.hair.iter().find(|h| h.0 == rdp).map(|h| h.1)
     }
 }
 
@@ -430,7 +430,6 @@ mod tests {
         // The build's guard saw everything hidden.
         let mut b = RenderDataBackup {
             render_data: rdp,
-            hair_active_mask: [0, 0],
             hidden_mask: [0b111, 0],
             low_lod_count: 0,
             entry_flags: vec![(0x1000, 0x10), (0x1050, 0x30), (0x10A0, 0x10)],
@@ -438,7 +437,8 @@ mod tests {
         pre.unhide_backup(&mut b);
         assert_eq!(b.entry_flags, vec![(0x1000, 0x11), (0x1050, 0x31), (0x10A0, 0x10)]);
         assert_eq!(b.hidden_mask, [0b100, 0]);
-        assert_eq!(b.hair_active_mask, [0x84e09, 0]);
+        assert_eq!(pre.hair_before(rdp), Some([0x84e09, 0]));
+        assert_eq!(pre.hair_before(0x9000), None);
         // Another render data is left alone.
         let mut other = RenderDataBackup { render_data: 0x9000, hidden_mask: [0b111, 0], ..b.clone() };
         other.entry_flags.clear();

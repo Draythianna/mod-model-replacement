@@ -3365,7 +3365,10 @@ impl EnhancedAvatarSwap {
             // Hide strand hair grooms (`smhGroom`) cleanly without touching `RD_HAS_HAIR_FLAG` (+0x3AC)!
             if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
                 unsafe {
-                    let orig_mask = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
+                    let cur = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
+                    // Our pending-swap hide may have zeroed it already: save the mask from before.
+                    let before = pre_hide.and_then(|p| p.hair_before(rdp)).filter(|_| cur == [0, 0]);
+                    let orig_mask = before.unwrap_or(cur);
                     saved_hair_masks.push((rdp, orig_mask));
                     if orig_mask != [0, 0] {
                         wr::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK, [0, 0]);
