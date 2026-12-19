@@ -2373,6 +2373,7 @@ struct PedPackSwap {
     skin_sync_sig: Vec<(usize, [u64; 3])>,
     skin_sync_ms: u64,
     skin_sync_wrote: bool,
+    skin_check_ms: u64,
     upkeep_perf: crate::avatar_swap::UpkeepPerf,
     tex_bound: bool,
     used_ped_tex_hooks: bool,
@@ -4496,6 +4497,7 @@ fn install_pack_on_ped(
         skin_sync_sig: Vec::new(),
         skin_sync_ms: 0,
         skin_sync_wrote: false,
+        skin_check_ms: 0,
         upkeep_perf: crate::avatar_swap::UpkeepPerf::default(),
         tex_bound: false,
         used_ped_tex_hooks,
@@ -4809,11 +4811,16 @@ fn tick_swap_textures(
     };
     // Compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`):
     // 0 writes when intact; immediately re-syncs + flushes `a8` if RAGE9 rebuilds the remap!
+    let trusted = skin_sig == swap.skin_sync_sig && now_ms.saturating_sub(swap.skin_check_ms) < 2000;
     if skin_sync_due {
+        if !trusted {
+            swap.skin_check_ms = now_ms;
+        }
         swap.skin_sync_sig = skin_sig;
         swap.skin_sync_ms = now_ms;
         swap.skin_sync_wrote = false;
     }
+    crate::avatar_swap::SKIN_TRUST.store(skin_sync_due && trusted, core::sync::atomic::Ordering::Relaxed);
     if skin_sync_due && swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
         let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
         for rdp in crate::live_ptrs::render_data_ptrs(dh) {
@@ -4862,6 +4869,7 @@ fn tick_swap_textures(
             let _ = sga_flush::flush_buffers(&remap_flush, "body_pack_remap_resync");
         }
     }
+    crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
     let t_a = viper_rt::sys::now_us();
     if !walk_due {
         if let Some(line) = swap.upkeep_perf.record(now_ms, t_a.saturating_sub(t_start), None) {

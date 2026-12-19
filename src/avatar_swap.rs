@@ -170,10 +170,23 @@ pub(crate) struct GpuSkinPatchStats {
     pub snap_or_miss_sample: Vec<(u16, u16)>,
 }
 
+/// Set while the skin-table sync runs on tables it already checked with these same pointers
+/// (`EnhancedAvatarSwap::tick_textures`, body-pack upkeep): the buffer checks below then skip the
+/// system call (they ran every frame: the game rewrites the remap, so the sync runs each frame).
+pub(crate) static SKIN_TRUST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn skin_trusted() -> bool {
+    SKIN_TRUST.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[inline]
 fn valid_u16_readable(addr: usize, len: usize) -> bool {
     if len == 0 || (addr & 1) != 0 {
         return false;
+    }
+    if skin_trusted() {
+        return valid_user_addr(addr);
     }
     #[cfg(all(test, not(target_os = "windows")))]
     {
@@ -203,6 +216,9 @@ pub(crate) fn sga_u16_writable(addr: usize, len: usize) -> bool {
         if !valid_user_addr(addr) {
             return false;
         }
+        if skin_trusted() {
+            return true;
+        }
         if let Some(r) = viper_rt::sys::query(addr) {
             r.committed
                 && (r.writable() || r.protect == 0x02)
@@ -223,7 +239,7 @@ fn rd_ptr_readable(addr: usize, len: usize) -> bool {
     }
     #[cfg(not(all(test, not(target_os = "windows"))))]
     {
-        plausible(addr) && crate::live_ptrs::is_readable(addr, len)
+        plausible(addr) && (skin_trusted() || crate::live_ptrs::is_readable(addr, len))
     }
 }
 
@@ -1387,6 +1403,8 @@ pub struct EnhancedAvatarSwap {
     skin_sync_sig: Vec<(usize, [u64; 3])>,
     skin_sync_ms: u64,
     skin_sync_wrote: bool,
+    /// When the last checked (untrusted) skin-table sync ran.
+    skin_check_ms: u64,
     /// Host mask already reported as having had the game's alternate drawable suppressed.
     alt_logged: usize,
     shader_guard: ShaderSlotGuard,
@@ -3725,6 +3743,7 @@ impl EnhancedAvatarSwap {
             skin_sync_sig: Vec::new(),
             skin_sync_ms: 0,
             skin_sync_wrote: false,
+            skin_check_ms: 0,
             alt_logged: 0,
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
@@ -3940,7 +3959,13 @@ impl EnhancedAvatarSwap {
             let skin_sync_due = skin_sig != self.skin_sync_sig
                 || self.skin_sync_wrote
                 || now_sync.saturating_sub(self.skin_sync_ms) >= 2000;
+            // Same tables as a checked run less than 2 s ago: no system call per buffer check.
+            let trusted = skin_sig == self.skin_sync_sig && now_sync.saturating_sub(self.skin_check_ms) < 2000;
+            SKIN_TRUST.store(skin_sync_due && trusted, core::sync::atomic::Ordering::Relaxed);
             if skin_sync_due {
+                if !trusted {
+                    self.skin_check_ms = now_sync;
+                }
                 self.skin_sync_sig = skin_sig;
                 self.skin_sync_ms = now_sync;
                 self.skin_sync_wrote = false;
@@ -3992,6 +4017,7 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
+            SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
             if !remap_flush.is_empty() {
                 self.skin_sync_wrote = true;
                 let _ = sga_flush::flush_buffers(&remap_flush, "avatar_remap_resync");
