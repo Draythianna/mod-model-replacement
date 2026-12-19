@@ -911,6 +911,40 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_eye_shell_keeps_the_eyes_uvs_on_their_texture() {
+        // CrAcKy's avatar: Body, Misc, Fluff, Eyes and an untextured "Specular" shell drawn over
+        // the eyes on the very same vertices. Dropping the shell must leave every eye UV where it
+        // was on the Eyes texture: the same spot inside the Eyes tile.
+        let mut asset = dummy_asset_with_mats(5);
+        for (i, n) in ["Body", "Misc", "Fluff", "Eyes", "Specular"].iter().enumerate() {
+            asset.materials[i].name = String::from(*n);
+        }
+        asset.materials[4].base_color_factor = [1.0, 1.0, 1.0, 1.0];
+        let eye_tri: Vec<u32> = asset.indices[9..12].to_vec();
+        asset.indices.truncate(12);
+        asset.indices.extend_from_slice(&eye_tri); // the shell reuses the eyes' vertices
+        let eye_uvs = [[0.10, 0.20], [0.62, 0.35], [0.91, 0.88]];
+        for (k, &v) in eye_tri.iter().enumerate() {
+            asset.uvs[v as usize] = eye_uvs[k];
+        }
+        let res = build_material_atlas_with_blend(&asset, &[false, false, false, false, true]);
+        assert_eq!(res.skipped_overlay_materials, 1);
+        assert_eq!(res.grid_side, 2);
+        assert_eq!(res.asset.indices.len(), 12, "only the shell's triangle is dropped");
+        // Eyes = 4th kept material -> tile 3 = column 1, row 1 of the 2x2 grid.
+        let dim = 2048.0f32;
+        let cell = 1024.0f32;
+        let pad = ATLAS_PAD_PX as f32;
+        let inner = cell - 2.0 * pad;
+        for k in 0..3 {
+            let uv = res.asset.uvs[res.asset.indices[9 + k] as usize];
+            let local = [(uv[0] * dim - cell - pad) / inner, (uv[1] * dim - cell - pad) / inner];
+            assert!((local[0] - eye_uvs[k][0]).abs() < 1e-4 && (local[1] - eye_uvs[k][1]).abs() < 1e-4,
+                "eye vertex {k}: {local:?} vs {:?}", eye_uvs[k]);
+        }
+    }
+
+    #[test]
     fn blend_cornea_and_mostly_clear_overlays_are_skipped_while_untextured_colors_bake() {
         let mut asset = dummy_asset_with_mats(5);
         // Mat 0: opaque fur body
