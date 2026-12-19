@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2-beta.25
+
+- **Fixed: body pack hands, forearms and lower legs turning about the wrong point (reported by bobinson) (`src/rest_pose.rs`, `src/body_packs.rs`).**
+  - **Root cause**: body packs keep their own limb lengths, but the game turns each limb about its own skeleton's joints. With an arm a few cm shorter than the game's, the hand turned about a point ~6 cm up the forearm from the pack's wrist (the same at elbows, knees and ankles).
+  - **Fix**: for body packs, each upper arm, forearm, thigh and calf is aimed at the game's next joint and stretched along its own axis (thickness unchanged, 0.80x to 1.25x) so elbows, wrists, knees and ankles sit on the game's pivots; hands and feet move rigidly with the wrist/ankle. The log's `rest_pose retargeted` line shows the factors. Custom `.glb` models (not body packs) are unchanged.
+- **Fixed: gap at the neck between a Hybrid body pack and the kept retail head (reported by bobinson) (`src/body_packs.rs`).** MR now reads the retail head's lower neck ring from the character and snaps the pack's open top neck ring onto it (each vertex keeps its direction around the neck and takes the retail ring's radius and height there); the rows just below follow with a 4 cm falloff. A ring more than 4 cm away is treated as a different neck and left as exported. Logged: `neck seam: snapped N top-ring vert(s) ...` or `neck seam left as exported: <why>`.
+- **Fixed: body pack parts that share GPU bone palette maps could be built against a palette that was then refused at install (the same bug fixed for custom models in beta.23) (`src/body_packs.rs`).** They now share one palette, extended in place without moving any slot a sibling uses; a host with no room left is not used. Logged: `comp[...] share one bone palette`.
+
 ## 0.4.2-beta.24
 
 - **Fixed: white garment texture on the custom model's head, flickering over it (reported by Anna / Draythianna) (`src/ped_tex.rs`, `src/avatar_swap.rs`).**

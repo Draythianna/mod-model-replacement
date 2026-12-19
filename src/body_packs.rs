@@ -1151,6 +1151,261 @@ pub(crate) fn recompute_smooth_normals_welded(
     }
 }
 
+/// Most retail head vertices read when looking for its lower neck ring.
+const NECK_MAX_HEAD_VERTS: usize = 40_000;
+/// Horizontal reach around the neck axis for both neck rings (m).
+const NECK_RADIUS: f32 = 0.10;
+/// Retail ring: vertices within this height of the head mesh's lowest neck vertex (m).
+const NECK_RETAIL_BAND: f32 = 0.008;
+/// The pack's top ring may sit this far below / above the retail ring (m).
+const NECK_SEARCH_BELOW: f32 = 0.08;
+const NECK_SEARCH_ABOVE: f32 = 0.06;
+/// The pack's top ring: open-edge vertices within this height of the highest one (m).
+const NECK_RING_BAND: f32 = 0.015;
+/// A ring vertex further than this from its retail target means the meshes don't match: no snap.
+const NECK_MAX_MOVE: f32 = 0.04;
+/// Pack vertices this far below the ring follow it with a linear falloff (m).
+const NECK_BLEND: f32 = 0.04;
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct NeckSnap {
+    pub ring: usize,
+    pub retail_ring: usize,
+    pub ring_z: f32,
+    pub blended: usize,
+    pub max_move: f32,
+}
+
+fn hdir(p: [f32; 3], axis: [f32; 2]) -> Option<([f32; 2], f32)> {
+    let d = [p[0] - axis[0], p[1] - axis[1]];
+    let r = crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1]);
+    (r > 1e-5).then(|| ([d[0] / r, d[1] / r], r))
+}
+
+/// Snaps the open top ring of the pack's neck (boundary edges near the neck axis) onto the retail
+/// head's lowest neck ring: each ring vertex keeps its own direction around the neck and takes the
+/// radius and height of the retail ring there (from the two retail ring vertices closest in
+/// direction). Vertices just below follow with a falloff so no single row stretches. Bind space,
+/// Z up; `retail` are the kept head mesh's bind positions.
+pub(crate) fn snap_neck_ring(
+    pos: &mut [[f32; 3]],
+    indices: &[u32],
+    retail: &[[f32; 3]],
+    axis: [f32; 2],
+) -> Result<NeckSnap, &'static str> {
+    // 1. Retail lower ring.
+    let near: Vec<([f32; 2], f32, f32)> = retail
+        .iter()
+        .filter_map(|&p| hdir(p, axis).filter(|&(_, r)| r < NECK_RADIUS).map(|(d, r)| (d, r, p[2])))
+        .collect();
+    if near.len() < 8 {
+        return Err("no retail neck geometry around the neck axis");
+    }
+    let z_min = near.iter().map(|n| n.2).fold(f32::MAX, f32::min);
+    let ring: Vec<([f32; 2], f32, f32)> = near.into_iter().filter(|n| n.2 <= z_min + NECK_RETAIL_BAND).collect();
+    if ring.len() < 6 {
+        return Err("the retail head's lower neck ring is too small");
+    }
+    let target = |dir: [f32; 2]| -> (f32, f32) {
+        let mut best = [(f32::MIN, 0.0f32, 0.0f32); 2];
+        for &(d, r, z) in &ring {
+            let dot = d[0] * dir[0] + d[1] * dir[1];
+            if dot > best[0].0 {
+                best[1] = best[0];
+                best[0] = (dot, r, z);
+            } else if dot > best[1].0 {
+                best[1] = (dot, r, z);
+            }
+        }
+        if best[1].0 == f32::MIN {
+            return (best[0].1, best[0].2);
+        }
+        let w0 = (best[0].0 + 1.0).max(1e-4);
+        let w1 = (best[1].0 + 1.0).max(1e-4);
+        ((best[0].1 * w0 + best[1].1 * w1) / (w0 + w1), (best[0].2 * w0 + best[1].2 * w1) / (w0 + w1))
+    };
+
+    // 2. The pack's open top ring: boundary-edge vertices around the neck near that height.
+    let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    let in_zone = |p: [f32; 3]| {
+        p[2] > z_min - NECK_SEARCH_BELOW
+            && p[2] < z_min + NECK_SEARCH_ABOVE
+            && hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * 1.1)
+    };
+    let mut ring_v: Vec<u32> = Vec::new();
+    for (&(a, b), &c) in &edges {
+        if c != 1 {
+            continue;
+        }
+        for v in [a, b] {
+            if let Some(&p) = pos.get(v as usize) {
+                if in_zone(p) && !ring_v.contains(&v) {
+                    ring_v.push(v);
+                }
+            }
+        }
+    }
+    // Only the topmost open loop is the neck opening (a lower open edge is some other seam).
+    let z_top = ring_v.iter().map(|&v| pos[v as usize][2]).fold(f32::MIN, f32::max);
+    ring_v.retain(|&v| pos[v as usize][2] >= z_top - NECK_RING_BAND);
+    // Seam duplicates sitting on a ring vertex move with it.
+    let q = |p: [f32; 3]| ((p[0] * 10_000.0) as i32, (p[1] * 10_000.0) as i32, (p[2] * 10_000.0) as i32);
+    let ring_keys: Vec<(i32, i32, i32)> = ring_v.iter().map(|&v| q(pos[v as usize])).collect();
+    for (i, &p) in pos.iter().enumerate() {
+        if in_zone(p) && ring_keys.contains(&q(p)) && !ring_v.contains(&(i as u32)) {
+            ring_v.push(i as u32);
+        }
+    }
+    if ring_v.len() < 6 {
+        return Err("no open neck ring found on the pack");
+    }
+
+    // 3. Targets for the ring, refusing a mismatch.
+    let mut moves: Vec<(u32, [f32; 2], [f32; 3])> = Vec::with_capacity(ring_v.len());
+    let mut max_move = 0.0f32;
+    for &v in &ring_v {
+        let p = pos[v as usize];
+        let Some((dir, _)) = hdir(p, axis) else { continue };
+        let (r, z) = target(dir);
+        let t = [axis[0] + dir[0] * r, axis[1] + dir[1] * r, z];
+        let d = [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
+        let m = crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        max_move = max_move.max(m);
+        moves.push((v, dir, d));
+    }
+    if max_move > NECK_MAX_MOVE {
+        return Err("the pack's neck ring is more than 4 cm from the retail head's (different neck): kept");
+    }
+    let ring_z = moves.iter().map(|&(v, _, _)| pos[v as usize][2]).sum::<f32>() / moves.len().max(1) as f32;
+
+    // 4. Falloff band below the ring (computed from the unmoved positions).
+    let mut blended = 0usize;
+    let mut band: Vec<(usize, [f32; 3])> = Vec::new();
+    for (i, &p) in pos.iter().enumerate() {
+        if ring_v.contains(&(i as u32)) {
+            continue;
+        }
+        let dz = ring_z - p[2];
+        if !(0.0..NECK_BLEND).contains(&dz) {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, axis) else { continue };
+        if r > NECK_RADIUS * 1.2 {
+            continue;
+        }
+        let best = moves
+            .iter()
+            .max_by(|a, b| {
+                let da = a.1[0] * dir[0] + a.1[1] * dir[1];
+                let db = b.1[0] * dir[0] + b.1[1] * dir[1];
+                da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+            })
+            .map(|m| m.2);
+        if let Some(d) = best {
+            let f = 1.0 - dz / NECK_BLEND;
+            band.push((i, [d[0] * f, d[1] * f, d[2] * f]));
+        }
+    }
+    for (i, d) in band {
+        let p = &mut pos[i];
+        *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+        blended += 1;
+    }
+    for &(v, _, d) in &moves {
+        let p = &mut pos[v as usize];
+        *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+    }
+    Ok(NeckSnap { ring: moves.len(), retail_ring: ring.len(), ring_z, blended, max_move })
+}
+
+/// Hosts sharing GPU palette maps, and the one palette they all hold.
+pub(crate) struct PackPalGroup {
+    pub pmaps: Vec<usize>,
+    pub palette: Vec<u32>,
+    /// Bones whose slot must never move (used by a member's built vertices).
+    pub needed: Vec<u32>,
+    pub comps: Vec<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum PalPlan {
+    /// Build against the untouched stock palette.
+    Stock,
+    /// Build against this palette (written for the whole group).
+    Merged(Vec<u32>),
+    /// The shared palette has no room for this part's bones too (the other members listed).
+    NoRoom(Vec<usize>),
+}
+
+fn union_into(dst: &mut Vec<u32>, src: &[u32]) {
+    for &b in src {
+        if !dst.contains(&b) {
+            dst.push(b);
+        }
+    }
+}
+
+/// Plans one host's palette given the groups planned so far (see [`PackPalGroup`]).
+/// `stock_used` are the bones at the stock slots the part uses via `stock_map` when it keeps the
+/// stock palette.
+pub(crate) fn plan_shared_palette(
+    groups: &mut Vec<PackPalGroup>,
+    comp: usize,
+    pmaps: &[usize],
+    stock_pal: &[u32],
+    wants_stock: bool,
+    part_needed: &[u32],
+    stock_used: &[u32],
+) -> PalPlan {
+    let Some(gi) = groups.iter().position(|g| g.pmaps.iter().any(|pm| pmaps.contains(pm))) else {
+        let merged = if wants_stock { None } else { patch_host_palette_in_place(stock_pal, part_needed) };
+        let (palette, needed, plan) = match merged {
+            Some(m) => (m.clone(), part_needed.to_vec(), PalPlan::Merged(m)),
+            None => (stock_pal.to_vec(), stock_used.to_vec(), PalPlan::Stock),
+        };
+        groups.push(PackPalGroup { pmaps: pmaps.to_vec(), palette, needed, comps: vec![comp] });
+        return plan;
+    };
+    let g = &mut groups[gi];
+    if g.palette.len() != stock_pal.len() {
+        return PalPlan::NoRoom(g.comps.clone());
+    }
+    // A stock-palette part can stay on stock only while the slots it uses still hold their stock
+    // bones in the shared palette.
+    let stock_intact = stock_used
+        .iter()
+        .all(|b| stock_pal.iter().position(|p| p == b).is_some_and(|k| g.palette.get(k) == Some(b)));
+    let plan = if wants_stock && stock_intact {
+        let mut needed = g.needed.clone();
+        union_into(&mut needed, stock_used);
+        g.needed = needed;
+        PalPlan::Stock
+    } else {
+        let mut needed = g.needed.clone();
+        union_into(&mut needed, part_needed);
+        match patch_host_palette_in_place(&g.palette, &needed) {
+            Some(m) => {
+                g.palette = m.clone();
+                g.needed = needed;
+                PalPlan::Merged(m)
+            }
+            None => return PalPlan::NoRoom(g.comps.clone()),
+        }
+    };
+    g.comps.push(comp);
+    for pm in pmaps {
+        if !g.pmaps.contains(pm) {
+            g.pmaps.push(*pm);
+        }
+    }
+    plan
+}
+
 /// A skin vertex normal further than this from the welded, area-weighted smooth normal is a hard
 /// (flat or seam-split) normal, which shades a body as visible facets (bobinson's breasts).
 pub(crate) const SPLIT_NORMAL_DEG: f32 = 25.0;
@@ -2286,6 +2541,9 @@ fn install_pack_on_ped(
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
     let mut uncovered_head_comp: Option<usize> = None;
+    // Hybrid: the retail head/neck geometry kept on the character `(vb cpu, pos offset, verts)`,
+    // read to close the neck seam onto its lower ring.
+    let mut kept_head_geoms: Vec<(usize, usize, usize)> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -2410,6 +2668,13 @@ fn install_pack_on_ped(
         }
 
         if mode == PackMode::Hybrid && role == ComponentRole::HeadOrHair {
+            if visible && pos_stride == 8 && plausible(gd.vb_gpu_addr) {
+                let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                let n = (vert_cap as usize).min(NECK_MAX_HEAD_VERTS);
+                if n > 0 && readable(gd.vb_gpu_addr, off0 + n * 8) {
+                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n));
+                }
+            }
             continue;
         }
         if vert_cap < TARGETED_SLOT_MIN_VERTS || pos_stride != 8 || (st20 != 16 && st20 != 4) || stock_pal.is_empty() {
@@ -2663,6 +2928,10 @@ fn install_pack_on_ped(
         &joint_ids,
         &recognised,
         &asset.joint_parents,
+        // Body packs keep their own limb lengths, but the game turns each limb about ITS joints:
+        // stretch each segment along its axis so elbows, wrists, knees and ankles sit on the
+        // game's pivots (a wrist ~6 cm off made the hand turn about a point in the forearm).
+        true,
         |bone_id| {
             let bi = skeleton_bone_index(skel, bone_id)? as usize;
             binds.get(bi).copied().flatten()
@@ -2680,6 +2949,33 @@ fn install_pack_on_ped(
         rp_stats.max_leg_deg,
         rp_stats.leg_scale,
     );
+
+    // Hybrid: close the neck seam onto the retail head's lower neck ring (the converter cannot see
+    // the retail head; MR can read it from the character).
+    if mode == PackMode::Hybrid && !kept_head_geoms.is_empty() {
+        let neck_xy = [nm::BONE_NECK0, nm::BONE_HEAD]
+            .into_iter()
+            .find_map(|id| skeleton_bone_index(skel, id).and_then(|bi| binds.get(bi as usize).copied().flatten()))
+            .map(|p| [p[0], p[1]]);
+        if let Some(axis) = neck_xy {
+            let mut retail: Vec<[f32; 3]> = Vec::new();
+            for &(vb, off0, n) in &kept_head_geoms {
+                for i in 0..n {
+                    let v = viper::native_mesh::decode_position(vb, off0, i);
+                    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                        retail.push([v[2], v[1], v[0]]);
+                    }
+                }
+            }
+            match snap_neck_ring(&mut pos_bind, &asset.indices, &retail, axis) {
+                Ok(st) => viper::log!(
+                    "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's lower ring ({} verts at z={:.3}), blended {} below, max move {:.1} mm",
+                    st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0,
+                ),
+                Err(why) => viper::log!("body_packs: neck seam left as exported: {why}"),
+            }
+        }
+    }
 
     let mut vs_lo = [f32::MAX; 3];
     let mut vs_hi = [f32::MIN; 3];
@@ -2833,6 +3129,10 @@ fn install_pack_on_ped(
         };
         built_parts.clear();
         let mut overflow = false;
+        // Hosts that share GPU palette maps hold ONE bone palette (as in the avatar build since
+        // beta.23): every member is built against the group's palette, extended in place so the
+        // slots a sibling already uses never move.
+        let mut pal_groups: Vec<PackPalGroup> = Vec::new();
 
         for (ci, cand) in cands.iter().enumerate() {
             let tris: Vec<[u32; 3]> = asset
@@ -2902,10 +3202,37 @@ fn install_pack_on_ped(
                 })
                 .collect();
 
-            let part_merged_pal = if should_prefer_stock_palette(stock_wc) {
-                None
-            } else if !cand.pmaps.is_empty() && cand.pal_writable {
-                patch_host_palette_in_place(&cand.stock_pal, &part_needed)
+            let wants_stock = should_prefer_stock_palette(stock_wc);
+            let part_merged_pal = if !cand.pmaps.is_empty() && cand.pal_writable {
+                // Bones at the stock slots this part's vertices use when it keeps the stock palette.
+                let mut stock_used: Vec<u32> = Vec::new();
+                for &ov in &order {
+                    let (ws, js) = wsorted[ov as usize];
+                    for k in 0..4 {
+                        if ws[k] > 0.0 {
+                            let slot = cand.map.get(js[k] as usize).copied().unwrap_or(0) as usize;
+                            if let Some(&bid) = cand.stock_pal.get(slot) {
+                                if !stock_used.contains(&bid) {
+                                    stock_used.push(bid);
+                                }
+                            }
+                        }
+                    }
+                }
+                match plan_shared_palette(&mut pal_groups, cand.idx, &cand.pmaps, &cand.stock_pal, wants_stock, &part_needed, &stock_used) {
+                    PalPlan::Stock => None,
+                    PalPlan::Merged(m) => Some(m),
+                    PalPlan::NoRoom(with) => {
+                        viper::log!(
+                            "body_packs: comp[{}] shares a bone palette with comp{:?} without room for both parts' bones; not used as a host",
+                            cand.idx,
+                            with,
+                        );
+                        scale[ci] = 0.0;
+                        overflow = true;
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -3004,7 +3331,22 @@ fn install_pack_on_ped(
                 top_bones,
             });
         }
+        for bp in built_parts.iter_mut() {
+            let idx = cands[bp.ci].idx;
+            if bp.part_merged_pal.is_some() {
+                if let Some(gr) = pal_groups.iter().find(|gr| gr.comps.len() > 1 && gr.comps.contains(&idx)) {
+                    bp.part_merged_pal = Some(gr.palette.clone());
+                }
+            }
+        }
         if !overflow && !built_parts.is_empty() {
+            for gr in pal_groups.iter().filter(|gr| gr.comps.len() > 1) {
+                viper::log!(
+                    "body_packs: comp{:?} share one bone palette; all built against it ({} bones kept in place)",
+                    gr.comps,
+                    gr.needed.len(),
+                );
+            }
             fitted = true;
             break;
         }
@@ -4750,6 +5092,95 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn neck_ring_snaps_onto_the_retail_ring_and_refuses_a_far_mismatch() {
+        use super::snap_neck_ring;
+        let seg = 16usize;
+        let ang = |k: usize| (k as f32) * core::f32::consts::TAU / seg as f32;
+        let cs = |a: f32| {
+            // cos/sin without libm: rotate a unit vector step by step.
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let n = 64;
+            let (dc, ds) = {
+                let t = a / n as f32;
+                (1.0 - t * t / 2.0, t - t * t * t / 6.0)
+            };
+            for _ in 0..n {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            (c, s)
+        };
+        // Retail head: lower ring r=0.060 at z=0.400, plus a ring above it.
+        let mut retail = alloc::vec::Vec::new();
+        for (r, z) in [(0.060f32, 0.400f32), (0.058, 0.430)] {
+            for k in 0..seg {
+                let (c, s) = cs(ang(k));
+                retail.push([r * c, r * s, z]);
+            }
+        }
+        // Pack neck tube: rows at z=0.33 and 0.37 (top, open), r=0.066.
+        let mk = || {
+            let mut pos = alloc::vec::Vec::new();
+            for z in [0.33f32, 0.37] {
+                for k in 0..seg {
+                    let (c, s) = cs(ang(k));
+                    pos.push([0.066 * c, 0.066 * s, z]);
+                }
+            }
+            pos
+        };
+        let mut idx = alloc::vec::Vec::new();
+        for k in 0..seg as u32 {
+            let k1 = (k + 1) % seg as u32;
+            let (a, b, c, d) = (k, k1, k + seg as u32, k1 + seg as u32);
+            idx.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+        let mut pos = mk();
+        let st = snap_neck_ring(&mut pos, &idx, &retail, [0.0, 0.0]).expect("snap");
+        // Both open rows are boundary rows; the top one lands on the retail ring.
+        for k in seg..2 * seg {
+            let p = pos[k];
+            let r = crate::fallback_raster::sqrt_f32(p[0] * p[0] + p[1] * p[1]);
+            assert!((p[2] - 0.400).abs() < 2e-3, "z {}", p[2]);
+            assert!((r - 0.060).abs() < 2e-3, "r {r}");
+        }
+        assert!(st.ring >= seg && st.max_move < 0.04);
+        // A retail ring 10 cm away is a different neck: refused, nothing moved.
+        let far: alloc::vec::Vec<[f32; 3]> = retail.iter().map(|p| [p[0], p[1], p[2] + 0.10]).collect();
+        let mut pos2 = mk();
+        let before = pos2.clone();
+        assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0]).is_err());
+        assert_eq!(pos2, before);
+    }
+
+    #[test]
+    fn shared_palette_plan_keeps_sibling_slots_and_drops_hosts_without_room() {
+        use super::{plan_shared_palette, PalPlan};
+        let stock: Vec<u32> = (1..=8).collect();
+        let pm = [0x1000usize];
+        let mut groups = alloc::vec::Vec::new();
+        // First host keeps stock, using bones 1 and 2.
+        assert_eq!(plan_shared_palette(&mut groups, 4, &pm, &stock, true, &[1, 2], &[1, 2]), PalPlan::Stock);
+        // Second host needs bones 100/101: the shared palette grows without moving 1 and 2.
+        let PalPlan::Merged(m) = plan_shared_palette(&mut groups, 5, &pm, &stock, false, &[3, 100, 101], &[3]) else {
+            panic!("expected merged");
+        };
+        assert_eq!(m[0], 1);
+        assert_eq!(m[1], 2);
+        assert!(m.contains(&100) && m.contains(&101) && m.contains(&3));
+        // A third host whose stock slots were replaced must use the shared palette, not stock.
+        let replaced: alloc::vec::Vec<u32> = stock.iter().copied().filter(|b| !m.contains(b)).collect();
+        assert!(!replaced.is_empty());
+        let plan = plan_shared_palette(&mut groups, 6, &pm, &stock, true, &[replaced[0]], &[replaced[0]]);
+        assert!(matches!(plan, PalPlan::Merged(_)), "{plan:?}");
+        // No room left: dropped, never built on a palette that will not be written.
+        let big: alloc::vec::Vec<u32> = (200..210).collect();
+        assert_eq!(plan_shared_palette(&mut groups, 7, &pm, &stock, false, &big, &[]), PalPlan::NoRoom(alloc::vec![4, 5, 6]));
+    }
+
     #[test]
     fn split_normals_on_a_smooth_cap_are_replaced_and_smooth_ones_kept() {
         use super::smooth_split_normals;

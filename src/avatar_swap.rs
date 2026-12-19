@@ -2134,6 +2134,7 @@ impl EnhancedAvatarSwap {
             &joint_ids,
             &recognised,
             &work_asset.joint_parents,
+            false,
             |bone_id| {
                 let bi = skeleton_bone_index(skel, bone_id)? as usize;
                 binds.get(bi).copied().flatten()

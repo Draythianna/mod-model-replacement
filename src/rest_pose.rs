@@ -259,6 +259,19 @@ impl BoneAffine {
         v_norm(v_add(n_ax, n_perp)).unwrap_or(rn)
     }
 
+    /// Rotation plus a stretch of `s_axial` along `axis` (target space), thickness unchanged.
+    fn stretched(src_origin: [f32; 3], dst_origin: [f32; 3], rot: Quat, axis: [f32; 3], s_axial: f32) -> Self {
+        Self {
+            src_origin,
+            dst_origin,
+            rot,
+            axis,
+            s_axial,
+            s_radial: 1.0,
+            active: true,
+        }
+    }
+
     /// Pure length-preserving rigid transform (`scale = 1.0`):
     /// `T(x) = dst_origin + rot * (x - src_origin)`.
     fn rigid(src_origin: [f32; 3], dst_origin: [f32; 3], rot: Quat) -> Self {
@@ -272,6 +285,20 @@ impl BoneAffine {
             active: true,
         }
     }
+}
+
+/// Longest stretch or shrink applied to a limb segment when matching the game's joint pivots.
+pub const PIVOT_STRETCH_MIN: f32 = 0.80;
+pub const PIVOT_STRETCH_MAX: f32 = 1.25;
+
+/// Unit axis of a rotated segment and the length factor that makes it reach `want_len`
+/// (clamped to [`PIVOT_STRETCH_MIN`]..[`PIVOT_STRETCH_MAX`]).
+fn pivot_stretch(rotated_seg: [f32; 3], want_len: f32, src_len: f32) -> ([f32; 3], f32) {
+    let axis = v_norm(rotated_seg).unwrap_or([0.0, 0.0, 1.0]);
+    if src_len < 1e-4 || !want_len.is_finite() {
+        return (axis, 1.0);
+    }
+    (axis, (want_len / src_len).clamp(PIVOT_STRETCH_MIN, PIVOT_STRETCH_MAX))
 }
 
 /// Summary of continuous bind-pose retargeting applied (for diagnostics).
@@ -300,6 +327,7 @@ pub fn retarget_limbs_to_gta_bind<F>(
     joint_ids: &[Option<u32>],
     recognised: &[bool],
     joint_parents: &[Option<u16>],
+    match_pivots: bool,
     mut gta_bind_for_bone_id: F,
 ) -> RestPoseStats
 where
@@ -358,25 +386,43 @@ where
         let v_arm = v_sub(dst_fore, dst_arm);
         let (q_arm, deg_arm) =
             quat_from_two_vectors_clamped(u_arm, v_arm, 75.0 * (core::f32::consts::PI / 180.0));
-        let rot_fore = v_add(src_arm, q_arm.rotate(u_arm));
-        xforms[j_arm] = BoneAffine::rigid(src_arm, src_arm, q_arm);
+        let (q_arm, deg_arm) = if match_pivots {
+            // Aim at the GAME's elbow from the avatar's own shoulder.
+            quat_from_two_vectors_clamped(u_arm, v_sub(dst_fore, src_arm), 75.0 * (core::f32::consts::PI / 180.0))
+        } else {
+            (q_arm, deg_arm)
+        };
+        xforms[j_arm] = if match_pivots {
+            let (axis, s) = pivot_stretch(q_arm.rotate(u_arm), v_len(v_sub(dst_fore, src_arm)), v_len(u_arm));
+            *out_arm_scale = s;
+            BoneAffine::stretched(src_arm, src_arm, q_arm, axis, s)
+        } else {
+            *out_arm_scale = 1.0;
+            BoneAffine::rigid(src_arm, src_arm, q_arm)
+        };
+        let rot_fore = xforms[j_arm].apply_point(src_fore);
         solved[j_arm] = true;
         *out_arm_deg = deg_arm;
-        *out_arm_scale = 1.0;
         stats.rotated_joints += 1;
 
         // 2. Forearm: compose relative elbow hinge on top of `q_arm` around `rot_fore` (`scale = 1.0`).
         let u_fore = v_sub(src_hand, src_fore);
         let u_fore_after_arm = q_arm.rotate(u_fore);
-        let v_fore = v_sub(dst_hand, dst_fore);
+        // Pivot matching: aim from where the elbow now is at the GAME's wrist.
+        let v_fore = if match_pivots { v_sub(dst_hand, rot_fore) } else { v_sub(dst_hand, dst_fore) };
         let (q_fore_rel, deg_fore) = quat_from_two_vectors_clamped(
             u_fore_after_arm,
             v_fore,
             55.0 * (core::f32::consts::PI / 180.0),
         );
         let q_fore = q_fore_rel.mul(q_arm);
-        let rot_hand = v_add(rot_fore, q_fore.rotate(u_fore));
-        xforms[j_fore] = BoneAffine::rigid(src_fore, rot_fore, q_fore);
+        xforms[j_fore] = if match_pivots {
+            let (axis, s) = pivot_stretch(q_fore.rotate(u_fore), v_len(v_fore), v_len(u_fore));
+            BoneAffine::stretched(src_fore, rot_fore, q_fore, axis, s)
+        } else {
+            BoneAffine::rigid(src_fore, rot_fore, q_fore)
+        };
+        let rot_hand = xforms[j_fore].apply_point(src_hand);
         solved[j_fore] = true;
         *out_fore_deg = deg_fore;
         stats.rotated_joints += 1;
@@ -427,26 +473,38 @@ where
 
         let u_th = v_sub(src_calf, src_thigh);
         let v_th = v_sub(dst_calf, dst_thigh);
+        let v_th = if match_pivots { v_sub(dst_calf, src_thigh) } else { v_th };
         let (q_th, deg_th) =
             quat_from_two_vectors_clamped(u_th, v_th, 35.0 * (core::f32::consts::PI / 180.0));
-        let rot_calf = v_add(src_thigh, q_th.rotate(u_th));
-        xforms[j_thigh] = BoneAffine::rigid(src_thigh, src_thigh, q_th);
+        xforms[j_thigh] = if match_pivots {
+            let (axis, s) = pivot_stretch(q_th.rotate(u_th), v_len(v_th), v_len(u_th));
+            stats.leg_scale = s;
+            BoneAffine::stretched(src_thigh, src_thigh, q_th, axis, s)
+        } else {
+            stats.leg_scale = 1.0;
+            BoneAffine::rigid(src_thigh, src_thigh, q_th)
+        };
+        let rot_calf = xforms[j_thigh].apply_point(src_calf);
         solved[j_thigh] = true;
         stats.max_leg_deg = stats.max_leg_deg.max(deg_th);
-        stats.leg_scale = 1.0;
         stats.rotated_joints += 1;
 
         let u_ca = v_sub(src_foot, src_calf);
         let u_ca_after_th = q_th.rotate(u_ca);
-        let v_ca = v_sub(dst_foot, dst_calf);
+        let v_ca = if match_pivots { v_sub(dst_foot, rot_calf) } else { v_sub(dst_foot, dst_calf) };
         let (q_ca_rel, deg_ca) = quat_from_two_vectors_clamped(
             u_ca_after_th,
             v_ca,
             35.0 * (core::f32::consts::PI / 180.0),
         );
         let q_ca = q_ca_rel.mul(q_th);
-        let rot_foot = v_add(rot_calf, q_ca.rotate(u_ca));
-        xforms[j_calf] = BoneAffine::rigid(src_calf, rot_calf, q_ca);
+        xforms[j_calf] = if match_pivots {
+            let (axis, s) = pivot_stretch(q_ca.rotate(u_ca), v_len(v_ca), v_len(u_ca));
+            BoneAffine::stretched(src_calf, rot_calf, q_ca, axis, s)
+        } else {
+            BoneAffine::rigid(src_calf, rot_calf, q_ca)
+        };
+        let rot_foot = xforms[j_calf].apply_point(src_foot);
         solved[j_calf] = true;
         stats.max_leg_deg = stats.max_leg_deg.max(deg_ca);
         stats.rotated_joints += 1;
@@ -631,6 +689,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pivot_matching_puts_a_short_arms_elbow_and_wrist_on_the_game_joints() {
+        // A short arm (0.24 + 0.22 m) in T-pose; the game's A-pose arm is 0.27 + 0.25 m.
+        let glb_joints = [[0.15f32, 0.0, 0.35], [0.39, 0.0, 0.35], [0.61, 0.0, 0.35]];
+        let joint_ids = [Some(nm::BONE_L_UPPER_ARM), Some(nm::BONE_L_FOREARM), Some(nm::BONE_L_HAND)];
+        let recognised = [true, true, true];
+        let parents = [None, Some(0u16), Some(1u16)];
+        let game = |id: u32| match id {
+            nm::BONE_L_UPPER_ARM => Some([0.16f32, 0.0, 0.36]),
+            nm::BONE_L_FOREARM => Some([0.35, 0.0, 0.17]),
+            nm::BONE_L_HAND => Some([0.52, -0.02, -0.01]),
+            _ => None,
+        };
+        let mut pos = vec![glb_joints[1], glb_joints[2], [0.70, 0.0, 0.35]];
+        let mut norm = vec![[0.0, 0.0, 1.0]; 3];
+        let weights = vec![[1.0, 0.0, 0.0, 0.0]; 3];
+        let joints = vec![[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]];
+        let stats = retarget_limbs_to_gta_bind(
+            &mut pos, &mut norm, &weights, &joints, &glb_joints, &joint_ids, &recognised, &parents, true, game,
+        );
+        let elbow = game(nm::BONE_L_FOREARM).unwrap();
+        let wrist = game(nm::BONE_L_HAND).unwrap();
+        assert!(v_len(v_sub(pos[0], elbow)) < 2e-3, "elbow {:?} vs game {:?}", pos[0], elbow);
+        assert!(v_len(v_sub(pos[1], wrist)) < 2e-3, "wrist {:?} vs game {:?}", pos[1], wrist);
+        assert!(stats.l_arm_scale > 1.0 && stats.l_arm_scale <= PIVOT_STRETCH_MAX);
+        // The hand itself is moved rigidly with the wrist (no stretch past the pivot).
+        assert!((v_len(v_sub(pos[2], pos[1])) - 0.09).abs() < 1e-3);
+    }
+
+    #[test]
     fn natural_origin_retarget_preserves_shoulder_height_length_forward_elbow_and_welds_seams() {
         // EXACT Nardoragon `rig_fit` coordinates from CrAcKy's `beta.6` log!
         let glb_joints = [
@@ -726,6 +813,7 @@ mod tests {
             &joint_ids,
             &recognised,
             &parents,
+            false,
             gta_bind,
         );
 
