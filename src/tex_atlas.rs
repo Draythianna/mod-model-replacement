@@ -1000,3 +1000,94 @@ mod tests {
         assert_eq!(extract_glb_blend_materials(&glb), vec![false, true, true]);
     }
 }
+
+/// Offline fidelity check of the atlas on a real model (not run by default: needs a local file).
+/// `MR_ATLAS_GLB=<model.glb> MR_ATLAS_OUT=<dir> cargo test --target <host> --release --lib
+/// atlas_fidelity -- --ignored --nocapture`: for every kept triangle, the texel the game will read
+/// (atlas at the remapped UV) against the model's own texture at its own UV, per material;
+/// writes the atlas as `atlas.ppm` (RGB) and `atlas_alpha.pgm` into the out dir.
+#[cfg(test)]
+mod fidelity {
+    extern crate std;
+    use super::*;
+    use std::{env, fs, println, string::String, vec::Vec};
+
+    #[test]
+    #[ignore]
+    fn atlas_fidelity() {
+        let path = env::var("MR_ATLAS_GLB").expect("MR_ATLAS_GLB");
+        let out = env::var("MR_ATLAS_OUT").expect("MR_ATLAS_OUT");
+        let bytes = fs::read(&path).unwrap();
+        let asset = crate::model_file::load_mesh_asset(&path, &bytes).expect("glb");
+        let hints = crate::model_file::extract_blend_hints(&path, &bytes);
+        let res = build_material_atlas_with_blend(&asset, &hints);
+        let (aw, ah, apx) = res.diffuse.clone().expect("atlas");
+        println!("materials={} grid={} skipped={:?} split={}", res.material_count, res.grid_side, res.skipped_overlay_names, res.split_verts);
+        let src: Vec<Option<tex_decode::DecodedTexture>> = asset
+            .materials
+            .iter()
+            .map(|m| m.base_color_image.as_ref().and_then(|i| tex_decode::decode_image_rgba8_max(&i.bytes, 4096)))
+            .collect();
+        let at = |t: &tex_decode::DecodedTexture, uv: [f32; 2]| {
+            let x = ((wrap_uv_01(uv[0]) * t.width as f32) as usize).min(t.width as usize - 1);
+            let y = ((wrap_uv_01(uv[1]) * t.height as f32) as usize).min(t.height as usize - 1);
+            t.pixels[y * t.width as usize + x]
+        };
+        let atl = |uv: [f32; 2]| {
+            let x = ((uv[0] * aw as f32) as usize).min(aw as usize - 1);
+            let y = ((uv[1] * ah as f32) as usize).min(ah as usize - 1);
+            let o = (y * aw as usize + x) * 4;
+            [apx[o], apx[o + 1], apx[o + 2], apx[o + 3]]
+        };
+        // Kept triangles keep their order.
+        let mut stats: BTreeMap<String, (usize, f64, usize, usize)> = BTreeMap::new(); // n, sum |d|, n(d>48), n(src alpha<255)
+        let mut ot = 0usize;
+        for (ti, tri) in asset.indices.chunks_exact(3).enumerate() {
+            let mi = asset.triangle_materials.get(ti).copied().unwrap_or(0) as usize;
+            let name = asset.materials.get(mi).map(|m| m.name.clone()).unwrap_or_default();
+            if res.skipped_overlay_names.contains(&name) {
+                continue;
+            }
+            let otri = &res.asset.indices[ot * 3..ot * 3 + 3];
+            ot += 1;
+            let Some(t) = src.get(mi).and_then(|s| s.as_ref()) else { continue };
+            let pts = |uvs: &[[f32; 2]], ids: &[u32]| -> Vec<[f32; 2]> {
+                let a = uvs[ids[0] as usize];
+                let b = uvs[ids[1] as usize];
+                let c = uvs[ids[2] as usize];
+                [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.34, 0.33, 0.33), (0.6, 0.2, 0.2), (0.2, 0.6, 0.2), (0.2, 0.2, 0.6)]
+                    .iter()
+                    .map(|&(x, y, z)| [a[0] * x + b[0] * y + c[0] * z, a[1] * x + b[1] * y + c[1] * z])
+                    .collect()
+            };
+            let p_src = pts(&asset.uvs, tri);
+            let p_out = pts(&res.asset.uvs, otri);
+            let e = stats.entry(name).or_insert((0, 0.0, 0, 0));
+            for k in 0..p_src.len() {
+                let s = at(t, p_src[k]);
+                let g = atl(p_out[k]);
+                let d = (0..3).map(|c| (s[c] as i32 - g[c] as i32).abs()).max().unwrap();
+                e.0 += 1;
+                e.1 += d as f64;
+                if d > 48 {
+                    e.2 += 1;
+                }
+                if s[3] < 255 {
+                    e.3 += 1;
+                }
+            }
+        }
+        for (k, (n, sum, big, transp)) in &stats {
+            println!("{k}: samples={n} mean|d|={:.2} d>48={} ({:.3}%) src-alpha<255={}", sum / *n as f64, big, 100.0 * *big as f64 / *n as f64, transp);
+        }
+        let mut ppm = std::format!("P6 {aw} {ah} 255\n").into_bytes();
+        let mut pgm = std::format!("P5 {aw} {ah} 255\n").into_bytes();
+        for px in apx.chunks_exact(4) {
+            ppm.extend_from_slice(&px[..3]);
+            pgm.push(px[3]);
+        }
+        fs::create_dir_all(&out).unwrap();
+        fs::write(std::format!("{out}/atlas.ppm"), ppm).unwrap();
+        fs::write(std::format!("{out}/atlas_alpha.pgm"), pgm).unwrap();
+    }
+}
