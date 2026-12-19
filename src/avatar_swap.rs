@@ -911,6 +911,26 @@ impl HostPatch {
     }
 }
 
+/// Error prefix of an install refused because the character's outfit has too little room.
+pub(crate) const ROOM_TOO_SMALL: &str = "outfit too sparse";
+/// Below this share of the model's triangles the outfit is too sparse to build into.
+const MIN_ROOM_PERCENT: usize = 40;
+
+/// A clothed character's parts hold tens of thousands of triangles; below this an outfit is
+/// "almost bare" (sandals only), never just too small for a very dense model.
+const SPARSE_ROOM_TRIS: usize = 8_000;
+
+/// Too little room to build the model into: under [`MIN_ROOM_PERCENT`] of its triangles AND under
+/// [`SPARSE_ROOM_TRIS`] in total.
+pub(crate) fn is_sparse_outfit(room_tris: usize, total_tris: usize) -> bool {
+    room_tris < SPARSE_ROOM_TRIS && room_tris * 100 < total_tris * MIN_ROOM_PERCENT
+}
+
+/// An accessory garment part: no DiffuseTex shader and at most 3 texture samplers.
+pub(crate) fn is_weak_host(has_diff: bool, tex_cnt: usize) -> bool {
+    !has_diff && tex_cnt <= 3
+}
+
 /// Bit `i` set for every host component `i` below 64.
 pub(crate) fn host_mask_of(hosts: &[usize]) -> u64 {
     hosts.iter().filter(|&&h| h < 64).fold(0u64, |m, &h| m | (1u64 << h))
@@ -2012,7 +2032,14 @@ impl EnhancedAvatarSwap {
         });
 
         let allowed = native_mesh::NATIVE_HOSTS_MASK.load(core::sync::atomic::Ordering::Relaxed);
-        let host_ok = |ci: usize| allowed == 0 || (allowed >> cands[ci].idx) & 1 != 0;
+        // Accessory garments with no DiffuseTex shader and only 3 samplers (Lucia's `comp[15]` /
+        // `comp[16]`) drew the custom model's head white with their own garment texture: use them
+        // only when the other parts cannot hold the model.
+        let skip_weak = core::cell::Cell::new(false);
+        let host_ok = |ci: usize| {
+            (allowed == 0 || (allowed >> cands[ci].idx) & 1 != 0)
+                && !(skip_weak.get() && is_weak_host(cands[ci].has_diff, cands[ci].tex_cnt))
+        };
 
         let md_per_tri = |a: &GlbAsset| -> f32 {
             let tris = (a.indices.len() / 3).max(1);
@@ -2037,7 +2064,26 @@ impl EnhancedAvatarSwap {
         let total_tris = atlas_asset.indices.len() / 3;
         let mpt0 = md_per_tri(&atlas_asset);
         let vpt0 = atlas_asset.positions.len() as f32 / total_tris.max(1) as f32;
-        let room_tris: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+        let all_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+        skip_weak.set(true);
+        let strong_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+        let weak: Vec<usize> = cands.iter().filter(|c| is_weak_host(c.has_diff, c.tex_cnt)).map(|c| c.idx).collect();
+        let room_tris = if !weak.is_empty() && strong_room * 4 >= total_tris * 3 {
+            viper::log!(
+                "model-replacement: not using accessory part(s) comp{weak:?} as hosts (no DiffuseTex shader; they drew the model with their garment texture)"
+            );
+            strong_room
+        } else {
+            skip_weak.set(false);
+            all_room
+        };
+        // An almost bare character (e.g. sandals only) has too little room: squeezing the model
+        // into it shattered it into a few large shards. The caller dresses the character first.
+        if is_sparse_outfit(room_tris, total_tris) {
+            return Err(format!(
+                "{ROOM_TOO_SMALL}: the outfit holds {room_tris} of the model's {total_tris} triangles"
+            ));
+        }
         let mut install_note = String::new();
         let simplified_holder;
         let work_asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
@@ -3991,6 +4037,48 @@ impl EnhancedAvatarSwap {
             if !bufs.is_empty() {
                 let _ = sga_flush::flush_buffers(&bufs, "avatar_restore");
             }
+        } else {
+            // Some part was no longer ours (its drawable changed), which used to leave EVERY other
+            // part holding the custom model: those shared garment drawables then showed pieces of
+            // it on whoever wore them next (a piece floating by the next model). Restore each part
+            // that is still ours, and flush its buffers.
+            let mut restored = 0usize;
+            let mut bufs: Vec<(usize, &'static str)> = Vec::new();
+            for p in &self.parts {
+                if p.live() {
+                    p.restore();
+                    restored += 1;
+                    for (b, tag) in &self.sga_bufs {
+                        if *tag != "skin_remap" && !bufs.iter().any(|(x, _)| x == b) {
+                            bufs.push((*b, *tag));
+                        }
+                    }
+                }
+            }
+            // Their bone palettes go back too, or the original pieces skin to the model's bones.
+            for sp in self.saved_palettes.drain(..) {
+                if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
+                    for (k, &id) in sp.orig_ids.iter().enumerate() {
+                        unsafe { wr::<u32>(sp.pal_ptr + k * 4, id) };
+                    }
+                }
+                if same_rd {
+                    for (pm, orig) in sp.pmaps {
+                        if viper::native_vehicle::is_readable(pm, orig.len() * 2) {
+                            for (k, &bi) in orig.iter().enumerate() {
+                                unsafe { wr::<u16>(pm + k * 2, bi) };
+                            }
+                        }
+                    }
+                }
+            }
+            if restored > 0 {
+                viper::log!(
+                    "model-replacement: restored {restored} of {} custom-model part(s) whose drawables were still ours",
+                    self.parts.len(),
+                );
+                let _ = sga_flush::flush_buffers(&bufs, "avatar_restore_partial");
+            }
         }
         self.parts.clear();
         self.saved_geom_shaders.clear();
@@ -4646,6 +4734,19 @@ mod tests {
         let mut too_many = a_needed.to_vec();
         too_many.extend_from_slice(&big);
         assert!(patch_host_palette_in_place(&a_pal, &too_many).is_none());
+    }
+
+    #[test]
+    fn sparse_outfit_and_weak_host_rules() {
+        // Anna's sandals-only Lucia: 1972 of 31340 triangles of room.
+        assert!(super::is_sparse_outfit(1_972, 31_340));
+        // A dense model on a full outfit is simplified, never called sparse.
+        assert!(!super::is_sparse_outfit(28_000, 200_000));
+        assert!(!super::is_sparse_outfit(28_000, 31_340));
+        // Lucia's comp[15]/comp[16]: no DiffuseTex shader, 3 samplers.
+        assert!(super::is_weak_host(false, 3));
+        assert!(!super::is_weak_host(true, 3));
+        assert!(!super::is_weak_host(false, 9));
     }
 
     #[test]

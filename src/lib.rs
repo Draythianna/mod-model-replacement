@@ -67,7 +67,7 @@ mod soldiers;
 mod tex_atlas;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.2-beta.26";
+pub const MOD_VERSION: &str = "0.4.2-beta.27";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -546,6 +546,9 @@ const LAUNCH_SETTLE_FRAMES: u32 = 15;
 /// Frames between an outfit change taking the in-game swap off and building it again (the new
 /// pieces stream in over a few frames).
 const NATIVE_REBUILD_WAIT_FRAMES: u32 = 30;
+/// Frames to let a room outfit stream in before building the custom model again, and how often.
+const ROOM_DRESS_WAIT_FRAMES: u32 = 90;
+const ROOM_DRESS_TRIES: u8 = 4;
 
 /// Launch-readiness gate for external `.glb` / `.vrm` auto-application and overlay rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -622,6 +625,10 @@ struct FrontendState {
     overlay_hide: hide_original::HideOriginal,
     /// The draw handler `overlay_hide` was applied on.
     overlay_hide_dh: usize,
+    /// The character was dressed in a full outfit so a custom model had room: `(draw handler,
+    /// the outfit it wore before)`, put back when the model comes off.
+    room_dress: Option<(usize, Vec<Item>)>,
+    room_dress_tries: u8,
     native_tex_seq: u32,
     launch_gate: LaunchGate,
     facial: FacialController,
@@ -1762,6 +1769,7 @@ impl FrontendState {
             if self.avatar_swap.is_some() || self.native_swap.is_some() {
                 self.restore_native_swap(g);
             }
+            self.undress_room(g);
             return false;
         }
         if g.cutscene_active() {
@@ -1778,6 +1786,7 @@ impl FrontendState {
                 if self.avatar_swap.is_some() || self.native_swap.is_some() {
                     self.restore_native_swap(g);
                 }
+                self.undress_room(g);
                 return false;
             }
         };
@@ -1924,9 +1933,21 @@ impl FrontendState {
                         fs.pieces_remade,
                     );
                     self.render_status = RenderStatus::InGame;
+                    self.room_dress_tries = 0;
                     self.avatar_swap = Some(swap);
                     self.native_swap_key = Some((ped_ptr, glb_path));
                     return true;
+                }
+                Err(why) if why.starts_with(avatar_swap::ROOM_TOO_SMALL) && self.room_dress_tries < ROOM_DRESS_TRIES => {
+                    // An almost bare character can't hold the model: dress it in a full outfit
+                    // (kept hidden under the model) and build again once that has streamed in.
+                    self.room_dress_tries += 1;
+                    if self.room_dress.is_none() {
+                        self.dress_for_room(g, &me, cur_model, dh);
+                    }
+                    viper::log!("model-replacement: {why}; dressing the character for room and trying again (try {})", self.room_dress_tries);
+                    self.native_rebuild_wait = ROOM_DRESS_WAIT_FRAMES;
+                    return false;
                 }
                 Err(why) => {
                     self.activate_deferred_fallback(g, &target, &glb_path);
@@ -2000,6 +2021,64 @@ impl FrontendState {
                 self.native_swap_failed_ped = Some(ped_ptr);
                 false
             }
+        }
+    }
+
+    /// Dresses the player in a full outfit (Jason's or the female preset) so a custom model has
+    /// outfit parts to be built into, remembering what it wore.
+    fn dress_for_room(&mut self, g: &Game<'_>, me: &Ped<'_>, model: Model, dh: usize) {
+        let before = match Outfit::of(g, me) {
+            Ok(o) => {
+                let items = o.items(g);
+                o.release(g);
+                items
+            }
+            Err(_) => Vec::new(),
+        };
+        let preset = if model.hash() == JASON.hash() { jason_preset_items() } else { female_preset_items() };
+        if let Ok(o) = Outfit::new(g) {
+            for it in preset {
+                let _ = o.add(g, it);
+            }
+            let r = o.apply(g, me, move |g, r| {
+                o.release(g);
+                if let Err(e) = r {
+                    viper::log!("model-replacement: room outfit not applied: {e}");
+                }
+                Ok(())
+            });
+            if r.is_err() {
+                o.release(g);
+            }
+        }
+        viper::log!(
+            "model-replacement: dressed the character in a full outfit for the custom model ({} item(s) before; they come back when the model comes off)",
+            before.len(),
+        );
+        let _ = g.notify("Custom model: dressed the character in a full outfit so the model fits (hidden under it).");
+        self.room_dress = Some((dh, before));
+    }
+
+    /// Puts back the outfit [`Self::dress_for_room`] replaced, if the player is still that ped.
+    fn undress_room(&mut self, g: &Game<'_>) {
+        self.room_dress_tries = 0;
+        let Some((dh, before)) = self.room_dress.take() else { return };
+        let Ok(me) = g.player() else { return };
+        if viper::native_mesh::ped_draw_handler(&me) != dh || before.is_empty() {
+            return;
+        }
+        if let Ok(o) = Outfit::new(g) {
+            for it in before {
+                let _ = o.add(g, it);
+            }
+            let r = o.apply(g, &me, move |g, _| {
+                o.release(g);
+                Ok(())
+            });
+            if r.is_err() {
+                o.release(g);
+            }
+            viper::log!("model-replacement: put the character's own outfit back");
         }
     }
 
@@ -2334,6 +2413,8 @@ pub fn register(m: &mut Mod) {
         native_rebuild_wait: 0,
         overlay_hide: hide_original::HideOriginal::new(true),
         overlay_hide_dh: 0,
+        room_dress: None,
+        room_dress_tries: 0,
         native_tex_seq: 0,
         launch_gate: LaunchGate::new(),
         facial,
@@ -2558,6 +2639,7 @@ pub fn register(m: &mut Mod) {
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
         s.release_overlay_hide();
+        s.undress_room(g);
         s.veh.restore_all();
         if let Some(cam) = s.veh.cam.take() {
             let _ = g.stop_rendering_cameras(0);

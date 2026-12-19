@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2-beta.27
+
+- **Fixed: white garment texture over the custom model's head (reported by Anna / Draythianna) (`src/avatar_swap.rs`).** Her log shows the head carried by two accessory parts of Lucia's outfit (`comp[15]`/`comp[16]`) whose shader has no DiffuseTex and only 3 texture samplers; every other host has a full skin/clothing shader. These parts are no longer used as hosts while the other parts can hold at least 3/4 of the model (the model is simplified a little more instead), and the log names them (`not using accessory part(s) ...`).
+- **Fixed: the custom model shattering into large shards when loaded onto an almost bare character (sandals only) (reported by Anna) (`src/avatar_swap.rs`, `src/lib.rs`).** Her log shows the only outfit part (the sandals) held 1972 of the model's 31340 triangles, so the model was simplified to 6% of itself. Such an outfit is now refused, the character is dressed in a full outfit (Jason's, or the female preset; hidden under the model) and the model is built again; the character's own outfit comes back when the model comes off.
+- **Fixed: a piece of a previous custom model staying behind after switching models (reported by Anna) (`src/avatar_swap.rs`).** If any part of a swap was no longer ours when it came off (its drawable had changed), none of the parts were restored, so the shared garment drawables kept pieces of the model and showed them on whoever wore them next. Every part that is still ours is now restored (with its bone palette), and the log says how many.
+
 ## 0.4.2-beta.26
 
 - **Fixed: wrong lighting on custom models and body packs: every face's normal pointed the wrong way (reported via bobinson) (`src/avatar_swap.rs`, `src/body_packs.rs`).**
