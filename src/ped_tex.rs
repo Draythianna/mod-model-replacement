@@ -411,10 +411,25 @@ type BindGlobalTex = unsafe extern "C" fn(usize) -> usize;
 type BindCompBuffer = unsafe extern "C" fn(*const u64);
 const BIND_COMP_BUFFER_RVA: usize = 0x04E2_F970;
 
+/// `*(dh + 0x5C0) + comp * 0x80 + 0x30`: the material block's three texture references, with
+/// their current values (plain reads: `dh` is the live handler the game is drawing).
+fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
+    if dh < 0x1_0000 || comp >= 64 {
+        return None;
+    }
+    let base = unsafe { *((dh + 0x5C0) as *const usize) };
+    if base < 0x1_0000 {
+        return None;
+    }
+    let at = base + comp as usize * 0x80 + 0x30;
+    Some((at, unsafe { core::ptr::read_unaligned(at as *const [usize; 3]) }))
+}
+
 /// Test switch `strip_tattoos` (default off): while a custom model or body pack piece draws,
 /// bind the game's empty default for the per-ped buffer `PedDraw_SetupComponentMaterial` takes
-/// from `dh + 0x880` (the strongest candidate for the tattoos showing on custom models; the
-/// skin shader's own texture slots are all MR's already).
+/// from `dh + 0x880` (0.4.3-beta.2: removed all tattoos but two) and empty the material block's
+/// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
+/// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
 pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(false);
 
 /// Pure decision helper for `get_comp_hook`'s pack LOD-0 pinning & borrowed-SG override:
@@ -663,6 +678,19 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
             for slot in &PACK_MAT_TARGETS[..pn] {
                 if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
                     let borrow = slot[2].load(Relaxed) != 0;
+                    let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
+                        (pack_lender_dh, pack_lender_comp)
+                    } else {
+                        (dh, comp)
+                    };
+                    // Test switch `strip_tattoos`: the material block's three texture references
+                    // (`+0x30/+0x38/+0x40`, turned into the material cbuffer's texture indices by
+                    // `sub_144DA1360`) empty while this piece's material is set up, then put back.
+                    let strip = STRIP_TATTOOS.load(Relaxed);
+                    let mat_tex = if strip { mat_block_textures(use_dh, use_comp) } else { None };
+                    if let Some((at, _)) = mat_tex {
+                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
+                    }
                     let r = if borrow && comp != pack_lender_comp {
                         if viper::debug::enabled() {
                             MAT_HITS.fetch_add(1, Relaxed);
@@ -673,6 +701,9 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                     } else {
                         unsafe { orig(dh, drw, pass, comp, flag) }
                     };
+                    if let Some((at, saved)) = mat_tex {
+                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
+                    }
                     // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
                     // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
                     // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing

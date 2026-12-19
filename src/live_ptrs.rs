@@ -21,9 +21,17 @@ static CHECKS: AtomicU32 = AtomicU32::new(0);
 /// Where the checks come from: `(file pointer, line, count)` of the busiest call sites.
 static SITES: [[AtomicUsize; 4]; 8] = [const { [const { AtomicUsize::new(0) }; 4] }; 8];
 
+/// Set while MR re-binds textures on shader groups it just read from the live component tables
+/// (an outfit rebuild): [`is_readable`] then skips the system call (beta.2 on VODKA: about 1 s of
+/// checks per rifle holster).
+pub(crate) static TRUST_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// `viper::native_vehicle::is_readable`, counted per call site.
 #[track_caller]
 pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
+    if TRUST_LIVE.load(Relaxed) {
+        return addr != 0;
+    }
     CHECKS.fetch_add(1, Relaxed);
     let loc = core::panic::Location::caller();
     let (f, l) = (loc.file().as_ptr() as usize, loc.line() as usize);

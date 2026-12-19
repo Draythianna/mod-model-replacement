@@ -4947,6 +4947,7 @@ fn tick_swap_textures(
         }
         if drifted {
             let t_rb = viper_rt::sys::now_us();
+            crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
             let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                 let nb = aux(loaded.tex_neutral[1]);
                 let nz = aux(loaded.tex_neutral[2]);
@@ -4974,6 +4975,7 @@ fn tick_swap_textures(
             let _ = bind_all_pack_textures_on_sg(
                 swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
             );
+            crate::live_ptrs::TRUST_LIVE.store(false, core::sync::atomic::Ordering::Relaxed);
             rebinds += 1;
             rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
         }

@@ -1367,6 +1367,8 @@ pub struct EnhancedAvatarSwap {
     /// texture walk, and the last differing copy logged (diagnostic for the holes after a rifle
     /// is holstered: does the game change the block the hosts borrow?).
     lender_block0: Option<[u8; 0x80]>,
+    /// The draw-time shader-group table last given to `ped_tex` (`(drawable, entry SG, lender SG)`).
+    sg_map_last: Vec<(usize, usize, usize)>,
     lender_block_logged: Option<[u8; 0x80]>,
     saved_bucket_masks: Vec<(usize, [u32; 4])>,
     saved_hidden_masks: Vec<(usize, [u32; 2])>,
@@ -3738,6 +3740,7 @@ impl EnhancedAvatarSwap {
             meta_borrowed: borrowed_sg_for_comp.iter().map(|&(c, _)| c).collect(),
             meta_m01: install_m01,
             lender_block0: None,
+            sg_map_last: pack_sg_overrides.clone(),
             lender_block_logged: None,
             saved_bucket_masks,
             saved_hidden_masks,
@@ -3784,6 +3787,46 @@ impl EnhancedAvatarSwap {
 
     pub fn is_live(&self) -> bool {
         !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+    }
+
+    /// After an outfit rebuild (a rifle holstered on the back) the game gives the host pieces and
+    /// the lender new shader groups. The draw-time table (`ped_tex::set_pack_sg_map`) is keyed on the
+    /// old ones, so the hosts drew with their new garment groups instead of the lender's skin group
+    /// (CrAcKy, 0.4.3-beta.2: a leg turned dark and grainy after the holster). Rebuilt from the live
+    /// entries (plain reads) when they changed.
+    fn refresh_sg_map(&mut self, dh: usize) {
+        if !self.used_ped_tex_hooks {
+            return;
+        }
+        let Some(&rdp) = crate::live_ptrs::render_data_ptrs(dh).first() else { return };
+        let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+        let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+        if !plausible(ep) {
+            return;
+        }
+        let sg_of = |c: usize| unsafe { rd::<usize>(ep + c * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD) };
+        let lender_sg = self.meta_lender.filter(|&l| l < cc).map(sg_of).filter(|&s| plausible(s)).unwrap_or(0);
+        let mut map: Vec<(usize, usize, usize)> = Vec::with_capacity(self.host_drws.len());
+        for &(ci, drw) in &self.host_drws {
+            if ci >= cc {
+                continue;
+            }
+            let hd_sg = sg_of(ci);
+            if !plausible(hd_sg) {
+                continue;
+            }
+            let target = if self.meta_borrowed.contains(&ci) { lender_sg } else { 0 };
+            map.push((drw, hd_sg, target));
+        }
+        if map.is_empty() || map == self.sg_map_last {
+            return;
+        }
+        crate::ped_tex::set_pack_sg_map(&map);
+        viper::log!(
+            "model-replacement: the pieces carrying the custom model got new shader groups (outfit rebuilt); draw table updated ({} piece(s), lender group {lender_sg:#x})",
+            map.len(),
+        );
+        self.sg_map_last = map;
     }
 
     /// Logs when the lender's material block differs from its first-seen copy (byte ranges), once
@@ -4197,6 +4240,7 @@ impl EnhancedAvatarSwap {
             return;
         }
         self.watch_lender_block(dh_walk);
+        self.refresh_sg_map(dh_walk);
         let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
             return;
         };
@@ -4281,6 +4325,8 @@ impl EnhancedAvatarSwap {
             }
             if drifted {
                 let t_rb = viper_rt::sys::now_us();
+                // A group of the live entries: no system call per pointer while re-binding.
+                crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
                 let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                     (
                         aux(self.pending_bump),
@@ -4304,6 +4350,7 @@ impl EnhancedAvatarSwap {
                     self.host_sgs.push(sg);
                 }
                 let _ = self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
+                crate::live_ptrs::TRUST_LIVE.store(false, core::sync::atomic::Ordering::Relaxed);
                 rebinds += 1;
                 rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
             }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.3-beta.3
+
+- **Fixed: a dark, grainy piece (a leg) on the custom model after a long gun has been on the back (reported by CrAcKy on beta.2) (`src/avatar_swap.rs`).** The holster rebuilds the outfit and gives the pieces carrying the model (and the lender piece) new shader groups. MR's draw-time table, which makes those pieces draw with the lender's skin shader, was keyed on the old groups, so after the rebuild the pieces drew with their own new garment shader (a jeans piece showed its fabric). The table is now rebuilt from the live pieces when their groups change (logged: "got new shader groups ... draw table updated").
+- **Changed: re-binding the textures after an outfit rebuild no longer checks every pointer through the system** (beta.2 on VODKA: about 1 s per holster); the groups come from the live tables.
+- **Changed: `strip_tattoos` (still a test switch, off by default) also empties the material's three texture references while a custom-model piece's material is set up** (`src/ped_tex.rs`). On beta.2 it removed all tattoos except the parachute on the arm and the bird on the belly, which sit on the body piece whose material the model borrows; those come through the per-piece material's texture references (`*(dh + 0x5C0) + comp * 0x80 + 0x30/0x38/0x40`, the material constant buffer's texture indices).
+
 ## v0.4.3-beta.2
 
 - **Added (test switch, off by default): `strip_tattoos`** in `mods/viper_model_replacement.toml` under `[mod]` (`src/ped_tex.rs`). Jason's tattoos showed on custom models as dark patches (reported by CrAcKy). GTA VI has no `CLEAR_PED_DECORATIONS`, and every texture slot of the pieces' skin shader already holds MR's own textures, so the tattoos come in another way. With the switch on, while a piece carrying a custom model (or body pack) draws, MR binds the game's empty default for the per-ped buffer the game's material setup takes from the draw handler (global `0x2737F80B`, `dh + 0x880`), the strongest candidate. It is live: change the file while playing and compare. Kept off until a tester confirms it removes the tattoos and nothing else.
