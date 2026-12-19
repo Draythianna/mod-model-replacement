@@ -244,7 +244,7 @@ mod chain_win64 {
     /// Resolves an existing `0xE8` call target through a 14-byte `FF 25` tail-jump relay if present
     /// (e.g. `viper_rt::hooks::redirect_with_tail_jumps` used by `viper_soft_tissue`).
     fn resolve_upstream_handler(raw_dest: usize) -> usize {
-        if viper::native_vehicle::is_readable(raw_dest, 14) {
+        if crate::live_ptrs::is_readable(raw_dest, 14) {
             let mut stub = [0u8; 14];
             unsafe { core::ptr::copy_nonoverlapping(raw_dest as *const u8, stub.as_mut_ptr(), 14) };
             if let Some(real) = decode_ff25_target(&stub) {

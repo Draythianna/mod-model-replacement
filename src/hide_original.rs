@@ -40,7 +40,7 @@ unsafe fn wr<T: Copy>(addr: usize, val: T) {
 }
 
 fn readable(addr: usize, len: usize) -> bool {
-    plausible(addr) && viper::native_vehicle::is_readable(addr, len)
+    plausible(addr) && crate::live_ptrs::is_readable(addr, len)
 }
 
 /// Entry counts of the two component tables (`CPedRenderData_SyncMainToRenderTable` `0x14523B0A0`
@@ -164,7 +164,7 @@ impl HideOriginal {
         if !plausible(dh) {
             return 0;
         }
-        let rds = render_data_ptrs(dh);
+        let rds = crate::live_ptrs::render_data_ptrs(dh);
         // A render data the handler no longer holds may be freed: forget it, never touch it.
         self.rds.retain(|h| rds.contains(&h.layout.rdp));
         let mut writes = 0usize;

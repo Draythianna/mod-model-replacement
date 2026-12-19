@@ -344,7 +344,7 @@ impl Npcs {
             // freed drawable at MID/LOW: give that ped its own LOW/MID back.
             let owned = &self.owned;
             self.forced.retain(|&(e, hd, old)| {
-                if !viper::native_vehicle::is_readable(e, 0x60) {
+                if !crate::live_ptrs::is_readable(e, 0x60) {
                     return false;
                 }
                 let r = |o: usize| unsafe { core::ptr::read_unaligned((e + o) as *const usize) };
@@ -474,7 +474,7 @@ impl Npcs {
                             let r = |o: usize| unsafe { core::ptr::read_unaligned((e + o) as *const usize) };
                             let q: Vec<usize> = (0..12).map(|i| r(i * 8)).collect();
                             let peek = |a: usize| -> alloc::string::String {
-                                if viper::native_vehicle::is_readable(a, 0x40) {
+                                if crate::live_ptrs::is_readable(a, 0x40) {
                                     alloc::format!("{:x?}", unsafe { core::ptr::read_unaligned(a as *const [usize; 8]) })
                                 } else {
                                     alloc::string::String::from("-")
@@ -482,7 +482,7 @@ impl Npcs {
                             };
                             viper::dlog!("model-replacement: slot {slot:#x} comp {h} entry {e:#x} qwords {q:x?}");
                             let rq = |a: usize| -> usize {
-                                if viper::native_vehicle::is_readable(a, 8) { unsafe { core::ptr::read_unaligned(a as *const usize) } } else { 0 }
+                                if crate::live_ptrs::is_readable(a, 8) { unsafe { core::ptr::read_unaligned(a as *const usize) } } else { 0 }
                             };
                             let x = q[10];
                             viper::dlog!("model-replacement:   +0x50 {x:#x} -> {}", peek(x));
@@ -492,7 +492,7 @@ impl Npcs {
                                     viper::dlog!("model-replacement:     [{k}] {y:#x} -> {}", peek(y));
                                     for j in 0..8 {
                                         let z = rq(y + j * 8);
-                                        if z > 0x1_0000_0000 && viper::native_vehicle::is_readable(z, 0x40) {
+                                        if z > 0x1_0000_0000 && crate::live_ptrs::is_readable(z, 0x40) {
                                             viper::dlog!("model-replacement:       [{k}][{j}] {z:#x} -> {}", peek(z));
                                         }
                                     }
@@ -525,7 +525,7 @@ impl Npcs {
                                 })
                                 .filter(|&p| p != 0)
                                 .unwrap_or_else(|| {
-                                    if viper::native_vehicle::is_readable(d + 0x10, 8) {
+                                    if crate::live_ptrs::is_readable(d + 0x10, 8) {
                                         unsafe { core::ptr::read_unaligned((d + 0x10) as *const usize) }
                                     } else {
                                         0
@@ -571,20 +571,20 @@ impl Npcs {
                         if let Some(j_comp) = self.lender_comp {
                             let j_dh = native_mesh::ped_draw_handler(&me);
                             if let Some(j_rd) = native_mesh::render_data_ptrs(j_dh).into_iter().next() {
-                                let j_meta_arr = if viper::native_vehicle::is_readable(j_rd + 0x10, 8) {
+                                let j_meta_arr = if crate::live_ptrs::is_readable(j_rd + 0x10, 8) {
                                     unsafe { core::ptr::read_unaligned((j_rd + 0x10) as *const usize) }
                                 } else {
                                     0
                                 };
-                                if j_meta_arr != 0 && viper::native_vehicle::is_readable(j_meta_arr + j_comp * 16, 8) {
+                                if j_meta_arr != 0 && crate::live_ptrs::is_readable(j_meta_arr + j_comp * 16, 8) {
                                     let j_m01 = unsafe { core::ptr::read_unaligned((j_meta_arr + j_comp * 16) as *const [u32; 2]) };
                                     for s_rd in native_mesh::render_data_ptrs(pp) {
-                                        let s_meta_arr = if viper::native_vehicle::is_readable(s_rd + 0x10, 8) {
+                                        let s_meta_arr = if crate::live_ptrs::is_readable(s_rd + 0x10, 8) {
                                             unsafe { core::ptr::read_unaligned((s_rd + 0x10) as *const usize) }
                                         } else {
                                             0
                                         };
-                                        if s_meta_arr != 0 && viper::native_vehicle::is_readable(s_meta_arr + h * 16, 8) {
+                                        if s_meta_arr != 0 && crate::live_ptrs::is_readable(s_meta_arr + h * 16, 8) {
                                             let dst = s_meta_arr + h * 16;
                                             let cur = unsafe { core::ptr::read_unaligned(dst as *const [u32; 2]) };
                                             if cur != j_m01 {
@@ -628,7 +628,7 @@ impl Npcs {
                 // The game rebuilds these maps (new allocation) when parts stream; key the cache on
                 // the current `rd + 0x90` pointers so a rebuilt map is rewritten again.
                 let pm_sig = native_mesh::render_data_ptrs(pp).iter().fold(0usize, |a, &r| {
-                    if viper::native_vehicle::is_readable(r + 0x90, 8) {
+                    if crate::live_ptrs::is_readable(r + 0x90, 8) {
                         a.rotate_left(7) ^ unsafe { core::ptr::read_unaligned((r + 0x90) as *const usize) }
                     } else {
                         a
@@ -677,7 +677,7 @@ impl Npcs {
                         if hd != 0 {
                             for e in native_mesh::ped_entry_addrs(ped, h) {
                                 let cur = unsafe { core::ptr::read_unaligned((e + 0x30) as *const usize) };
-                                if cur == 0 && viper::native_vehicle::is_readable(hd + 0x10, 8) {
+                                if cur == 0 && crate::live_ptrs::is_readable(hd + 0x10, 8) {
                                     let sg = unsafe { core::ptr::read_unaligned((hd + 0x10) as *const usize) };
                                     unsafe {
                                         core::ptr::write_unaligned((e + 0x30) as *mut usize, hd);
@@ -939,7 +939,7 @@ impl Npcs {
             let mut cands: Vec<(usize, u16, u64, usize, u32)> = Vec::new();
             for &h in &skip {
                 let Some(&d) = set.get(h) else { continue };
-                if d == 0 || !viper::native_vehicle::is_readable(d + 0x10, 8) {
+                if d == 0 || !crate::live_ptrs::is_readable(d + 0x10, 8) {
                     continue;
                 }
                 let m = viper::native_vehicle::drawable_attr_mask(d);
@@ -1016,7 +1016,7 @@ impl Npcs {
                     diffuse = r;
                 }
             }
-            if diffuse == 0 || !viper::native_vehicle::is_readable(d + 0x10, 8) {
+            if diffuse == 0 || !crate::live_ptrs::is_readable(d + 0x10, 8) {
                 continue;
             }
             // Each ped draws with its own copy of the part's shader group, kept in the render
@@ -1025,7 +1025,7 @@ impl Npcs {
             let mut sgs: Vec<usize> = Vec::new();
             if let Some(ped) = ped {
                 let rq = |a: usize| -> usize {
-                    if viper::native_vehicle::is_readable(a, 8) { unsafe { core::ptr::read_unaligned(a as *const usize) } } else { 0 }
+                    if crate::live_ptrs::is_readable(a, 8) { unsafe { core::ptr::read_unaligned(a as *const usize) } } else { 0 }
                 };
                 for r in native_mesh::render_data_ptrs(native_mesh::ped_draw_handler(ped)) {
                     let arr = rq(r + 0x30);
@@ -1077,14 +1077,14 @@ impl Npcs {
         super::ped_tex::set_mat_lender(0, 0);
         super::ped_tex::set_mat_targets(&[]);
         for (e, off, old, ours) in self.borrowed_entries.drain(..) {
-            if viper::native_vehicle::is_readable(e + off, 8)
+            if crate::live_ptrs::is_readable(e + off, 8)
                 && unsafe { core::ptr::read_unaligned((e + off) as *const usize) } == ours
             {
                 unsafe { core::ptr::write_unaligned((e + off) as *mut usize, old) };
             }
         }
         for (a, old, ours) in self.meta_patched.drain(..) {
-            if viper::native_vehicle::is_readable(a, 8)
+            if crate::live_ptrs::is_readable(a, 8)
                 && unsafe { core::ptr::read_unaligned(a as *const [u32; 2]) } == ours
             {
                 unsafe { core::ptr::write_unaligned(a as *mut [u32; 2], old) };
@@ -1096,7 +1096,7 @@ impl Npcs {
                 continue;
             }
             for (a, v) in idxs {
-                if viper::native_vehicle::is_readable(a, 2) {
+                if crate::live_ptrs::is_readable(a, 2) {
                     unsafe { core::ptr::write_unaligned(a as *mut u16, v) };
                 }
             }
@@ -1114,7 +1114,7 @@ impl Npcs {
         self.owned.clear();
         for (e, hd, old) in self.forced.drain(..) {
             // Only entries that still hold what we wrote (the ped may be gone and the memory reused).
-            if viper::native_vehicle::is_readable(e, 0x40)
+            if crate::live_ptrs::is_readable(e, 0x40)
                 && unsafe { core::ptr::read_unaligned((e + 0x18) as *const usize) } == hd
             {
                 for (o, v) in [0x00usize, 0x08, 0x18, 0x20].into_iter().zip(old) {
@@ -1123,14 +1123,14 @@ impl Npcs {
             }
         }
         for (e, off, old, ours) in self.borrowed_entries.drain(..) {
-            if viper::native_vehicle::is_readable(e + off, 8)
+            if crate::live_ptrs::is_readable(e + off, 8)
                 && unsafe { core::ptr::read_unaligned((e + off) as *const usize) } == ours
             {
                 unsafe { core::ptr::write_unaligned((e + off) as *mut usize, old) };
             }
         }
         for (a, old, ours) in self.meta_patched.drain(..) {
-            if viper::native_vehicle::is_readable(a, 8)
+            if crate::live_ptrs::is_readable(a, 8)
                 && unsafe { core::ptr::read_unaligned(a as *const [u32; 2]) } == ours
             {
                 unsafe { core::ptr::write_unaligned(a as *mut [u32; 2], old) };
@@ -1144,7 +1144,7 @@ impl Npcs {
         self.own_pals.clear();
         self.palmap_checked.clear();
         for (m, orig) in self.palmap_rewritten.drain(..) {
-            if viper::native_vehicle::is_readable(m, orig.len() * 2) {
+            if crate::live_ptrs::is_readable(m, orig.len() * 2) {
                 for (k, &v) in orig.iter().enumerate() {
                     unsafe { core::ptr::write_unaligned((m + k * 2) as *mut u16, v) };
                 }
@@ -1154,7 +1154,7 @@ impl Npcs {
             viper_rt::engine::dwd_hold(id, false);
         }
         for (a, old, ours) in self.tex_slots.drain(..) {
-            if viper::native_vehicle::is_readable(a, 8) && unsafe { core::ptr::read_unaligned(a as *const usize) } == ours {
+            if crate::live_ptrs::is_readable(a, 8) && unsafe { core::ptr::read_unaligned(a as *const usize) } == ours {
                 unsafe { core::ptr::write_unaligned(a as *mut usize, old) };
             }
         }
@@ -1167,7 +1167,7 @@ impl Npcs {
         for (d, _old, idxs) in self.retargeted.drain(..) {
             if live_drws.contains(&d) {
                 for (a, v) in idxs {
-                    if viper::native_vehicle::is_readable(a, 2) {
+                    if crate::live_ptrs::is_readable(a, 2) {
                         unsafe { core::ptr::write_unaligned(a as *mut u16, v) };
                     }
                 }

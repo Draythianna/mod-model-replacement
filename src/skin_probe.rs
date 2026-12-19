@@ -49,7 +49,7 @@ pub struct SkinProbe {
 }
 
 fn readable(addr: usize, len: usize) -> bool {
-    plausible(addr) && viper::native_vehicle::is_readable(addr, len)
+    plausible(addr) && crate::live_ptrs::is_readable(addr, len)
 }
 
 fn hex(addr: usize, len: usize) -> String {

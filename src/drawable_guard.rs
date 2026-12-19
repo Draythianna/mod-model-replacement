@@ -57,11 +57,11 @@ fn protect_write(_addr: usize, _val: usize) -> bool {
 
 /// Wraps the destructor of `drw`'s vtable (once) and records `orig_sg` to restore on destruction.
 pub fn guard(drw: usize, orig_sg: usize) -> bool {
-    if !viper::native_vehicle::is_readable(drw, 0x18) {
+    if !crate::live_ptrs::is_readable(drw, 0x18) {
         return false;
     }
     let vt = unsafe { core::ptr::read_unaligned(drw as *const usize) };
-    if !viper::native_vehicle::is_readable(vt, 8) {
+    if !crate::live_ptrs::is_readable(vt, 8) {
         return false;
     }
     if !VTABLES.iter().any(|v| v[0].load(Relaxed) == vt) {

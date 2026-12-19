@@ -21,7 +21,7 @@ unsafe fn rd<T: Copy>(addr: usize) -> T {
 }
 
 fn readable(addr: usize, len: usize) -> bool {
-    plausible(addr) && viper::native_vehicle::is_readable(addr, len)
+    plausible(addr) && crate::live_ptrs::is_readable(addr, len)
 }
 
 /// `(param hash, values)` of every float parameter of the first shader of `sg` that has a

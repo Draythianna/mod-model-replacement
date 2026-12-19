@@ -95,7 +95,7 @@ pub const fn joaat_lower(s: &str) -> u32 {
 /// rejected 1-byte aligned `COMP_FLAGS` at `+0x4B` and 2-byte aligned GPU `pmap` arrays at `y + 2`!).
 #[inline]
 fn readable(addr: usize, len: usize) -> bool {
-    valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, len)
+    valid_user_addr(addr) && crate::live_ptrs::is_readable(addr, len)
 }
 
 #[inline]
@@ -2259,6 +2259,17 @@ impl HostPatch {
         head == self.installed_vb_head
     }
 
+    /// [`Self::live`] with plain reads, for while the outfit is unchanged (the drawables holding
+    /// these buffers are the ones the ped wears).
+    fn live_plain(&self) -> bool {
+        plausible(self.meshlet_data)
+            && plausible(self.vb_cpu)
+            && unsafe {
+                core::ptr::read_unaligned((self.meshlet_data + nm::MD_HEADER) as *const u64) == self.installed_header
+                    && core::ptr::read_unaligned(self.vb_cpu as *const [u8; 64]) == self.installed_vb_head
+            }
+    }
+
     fn restore(&self) {
         if !self.live() {
             return;
@@ -2355,6 +2366,14 @@ struct PedPackSwap {
     shader_guard: ShaderSlotGuard,
     comp_guard: Option<PedComponentGuard>,
     tex_backup: ShaderTextureBackup,
+    /// Upkeep (see `EnhancedAvatarSwap::tick_textures`): texture walk twice a second with sampler
+    /// slots resolved once per shader, skin-table sync gated on table changes, per-phase cost.
+    last_walk_ms: u64,
+    slot_cache: crate::avatar_swap::SlotCache,
+    skin_sync_sig: Vec<(usize, [u64; 3])>,
+    skin_sync_ms: u64,
+    skin_sync_wrote: bool,
+    upkeep_perf: crate::avatar_swap::UpkeepPerf,
     tex_bound: bool,
     used_ped_tex_hooks: bool,
     bone_stats: DirectBoneStats,
@@ -2367,13 +2386,23 @@ impl PedPackSwap {
         !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
     }
 
+    /// [`Self::is_live`] without system calls while the render data and outfit are unchanged.
+    fn is_live_fast(&self, cur_dh: usize, outfit_unchanged: bool) -> bool {
+        if outfit_unchanged && self.is_same_render_data(cur_dh) {
+            !self.parts.is_empty() && self.parts.iter().all(HostPatch::live_plain)
+        } else {
+            self.is_live()
+        }
+    }
+
     /// Returns `true` iff the ped's `CPedRenderData` and component draw table have NOT been freed
     /// and rebuilt by an outfit change (`undress` / `vi_body` / Wardrobe).
     fn is_same_render_data(&self, cur_dh: usize) -> bool {
+        // `cur_dh` is the live handler: its render data are live, plain reads.
         plausible(cur_dh)
             && cur_dh == self.dh
-            && render_data_ptrs(cur_dh).contains(&self.rd_ptr)
-            && try_read::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) == Some(self.entries_ptr)
+            && crate::live_ptrs::render_data_ptrs(cur_dh).contains(&self.rd_ptr)
+            && unsafe { core::ptr::read_unaligned((self.rd_ptr + nm::RD_COMP_ENTRIES) as *const usize) } == self.entries_ptr
     }
 
     fn restore_if_live(&mut self) {
@@ -2570,28 +2599,31 @@ fn ped_model_key(ped: &Ped<'_>) -> u64 {
 }
 
 fn read_worn_body_signature(ped: &Ped<'_>) -> u64 {
-    let dh = ped_draw_handler(ped);
+    // Ten times a second: plain reads of the live handler's tables (each checked read is a system
+    // call, slow under VODKA/LARP: bobinson's 1 fps with a pack on).
+    let dh = crate::live_ptrs::ped_draw_handler(ped);
     if !plausible(dh) {
         return 0;
     }
-    let rds = render_data_ptrs(dh);
+    let rds = crate::live_ptrs::render_data_ptrs(dh);
     let Some(&rd_ptr) = rds.first() else {
         return 0;
     };
-    let comp_count = try_read::<u32>(rd_ptr + nm::RD_COMP_COUNT).unwrap_or(0) as usize;
+    let rd = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
+    let comp_count = unsafe { core::ptr::read_unaligned((rd_ptr + nm::RD_COMP_COUNT) as *const u32) } as usize;
     if comp_count == 0 || comp_count > MAX_PED_COMPS {
         return 0;
     }
-    let entries_ptr = try_read::<usize>(rd_ptr + nm::RD_COMP_ENTRIES).unwrap_or(0);
+    let entries_ptr = rd(rd_ptr + nm::RD_COMP_ENTRIES);
     if !plausible(entries_ptr) {
         return 0;
     }
-    let hidden = try_read::<[u32; 2]>(rd_ptr + nm::RD_HIDDEN_MASK).unwrap_or([0; 2]);
+    let hidden = unsafe { core::ptr::read_unaligned((rd_ptr + nm::RD_HIDDEN_MASK) as *const [u32; 2]) };
     let mut ptrs = Vec::with_capacity(comp_count * 2);
     for i in 0..comp_count {
         let entry = entries_ptr + i * nm::COMP_ENTRY_STRIDE;
-        ptrs.push(try_read::<usize>(entry + nm::COMP_DRW_HD).unwrap_or(0));
-        ptrs.push(try_read::<usize>(entry + nm::COMP_DRW_MID).unwrap_or(0));
+        ptrs.push(rd(entry + nm::COMP_DRW_HD));
+        ptrs.push(rd(entry + nm::COMP_DRW_MID));
     }
     hash_body_signature(comp_count, &ptrs, hidden)
 }
@@ -4459,6 +4491,12 @@ fn install_pack_on_ped(
         shader_guard,
         comp_guard,
         tex_backup: ShaderTextureBackup::default(),
+        last_walk_ms: 0,
+        slot_cache: crate::avatar_swap::SlotCache::default(),
+        skin_sync_sig: Vec::new(),
+        skin_sync_ms: 0,
+        skin_sync_wrote: false,
+        upkeep_perf: crate::avatar_swap::UpkeepPerf::default(),
         tex_bound: false,
         used_ped_tex_hooks,
         bone_stats,
@@ -4647,7 +4685,9 @@ fn tick_swap_textures(
     swap: &mut PedPackSwap,
     loaded: &mut LoadedPackAssets,
     debug_uv_tex: Option<RuntimeTexture>,
+    outfit_unchanged: bool,
 ) {
+    let t_start = viper_rt::sys::now_us();
     let want_debug_uv = debug_uv_tex.is_some();
     let Some(real_diff_rt) = loaded.tex_diffuse else {
         swap.tex_bound = true;
@@ -4741,21 +4781,42 @@ fn tick_swap_textures(
 
     // Maintain all 12 samplers against RAGE9's texture streamer & co-installed mods that own
     // `CALL_SITES` (e.g. `soft-tissue-companion`), re-binding any drifted host shader group!
-    if !swap.is_live() {
+    // Twice a second, without system calls in steady state (bobinson, beta.37: 1 fps with a pack;
+    // every checked read is a system call, slow under VODKA/LARP).
+    let now_ms = g.now_ms();
+    let dh = crate::live_ptrs::ped_draw_handler(ped);
+    if !plausible(dh) {
+        return;
+    }
+    let skin_sig: Vec<(usize, [u64; 3])> = crate::live_ptrs::render_data_ptrs(dh)
+        .iter()
+        .map(|&r| (r, unsafe { [core::ptr::read_unaligned((r + 0xA8) as *const u64), core::ptr::read_unaligned((r + 0xB0) as *const u64), core::ptr::read_unaligned((r + 0xB8) as *const u64)] }))
+        .collect();
+    let skin_sync_due = skin_sig != swap.skin_sync_sig || swap.skin_sync_wrote || now_ms.saturating_sub(swap.skin_sync_ms) >= 250;
+    let walk_due = now_ms.saturating_sub(swap.last_walk_ms) >= 500;
+    if !skin_sync_due && !walk_due {
+        let t = viper_rt::sys::now_us().saturating_sub(t_start);
+        if let Some(line) = swap.upkeep_perf.record(now_ms, t, None) {
+            viper::log!("body_packs: upkeep {line}");
+        }
+        return;
+    }
+    if !swap.is_live_fast(dh, outfit_unchanged) {
         return;
     }
     let Some(diff_ptr) = resolve_runtime_texture_ptr(g, active_diff_rt) else {
         return;
     };
-    let dh = ped_draw_handler(ped);
-    if !plausible(dh) {
-        return;
-    }
     // Compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`):
     // 0 writes when intact; immediately re-syncs + flushes `a8` if RAGE9 rebuilds the remap!
-    if swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
+    if skin_sync_due {
+        swap.skin_sync_sig = skin_sig;
+        swap.skin_sync_ms = now_ms;
+        swap.skin_sync_wrote = false;
+    }
+    if skin_sync_due && swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
         let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
-        for rdp in render_data_ptrs(dh) {
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
             if crate::avatar_swap::absorb_game_skin_rebuild(
                 rdp,
                 &mut swap.saved_active_bone_bufs,
@@ -4797,17 +4858,29 @@ fn tick_swap_textures(
             }
         }
         if !remap_flush.is_empty() {
+            swap.skin_sync_wrote = true;
             let _ = sga_flush::flush_buffers(&remap_flush, "body_pack_remap_resync");
         }
     }
+    let t_a = viper_rt::sys::now_us();
+    if !walk_due {
+        if let Some(line) = swap.upkeep_perf.record(now_ms, t_a.saturating_sub(t_start), None) {
+            viper::log!("body_packs: upkeep {line}");
+        }
+        return;
+    }
+    swap.last_walk_ms = now_ms;
+    let mut rebinds = 0u32;
+    let mut rebind_us = 0u64;
     // Only shader groups the ped draws with right now (the hosts' render entries and their current
     // drawables'): a group saved at bind time can be freed by an in-place outfit rebuild (see
     // `EnhancedAvatarSwap::tick_textures`, CrAcKy's long-gun crash).
     let comp_slot = viper::native_mesh::NATIVE_COMP_SLOT.load(core::sync::atomic::Ordering::Relaxed);
+    let rdu = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
     let mut live_sgs: Vec<usize> = Vec::new();
-    for rdp in render_data_ptrs(dh) {
-        let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
-        let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+    for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+        let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(MAX_PED_COMPS);
+        let ep = rdu(rdp + nm::RD_COMP_ENTRIES);
         if !plausible(ep) {
             continue;
         }
@@ -4816,12 +4889,12 @@ fn tick_swap_textures(
                 continue;
             }
             let entry = ep + h * nm::COMP_ENTRY_STRIDE;
-            let drw_sg = try_read::<usize>(entry + comp_slot)
-                .filter(|&d| plausible(d))
-                .and_then(|d| try_read::<usize>(d + nm::DRAWABLE_SHADER_GROUP));
+            // The worn drawable's own group only when it is one we bound at install.
+            let drw = rdu(entry + comp_slot);
+            let drw_sg = plausible(drw).then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP)).filter(|sg| swap.host_sgs.contains(sg));
             for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
                 .into_iter()
-                .filter_map(|o| try_read::<usize>(entry + o))
+                .map(|o| rdu(entry + o))
                 .chain(drw_sg)
             {
                 if plausible(sg) && !live_sgs.contains(&sg) {
@@ -4835,26 +4908,24 @@ fn tick_swap_textures(
     let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
 
     for sg in live_sgs {
-        if !readable(sg, 0x20) {
-            continue;
-        }
-        let sh_arr = try_read::<usize>(sg + nm::SG_SHADERS).unwrap_or(0);
-        let sh_cnt = (try_read::<u16>(sg + nm::SG_COUNT).unwrap_or(0) as usize).min(64);
-        if sh_cnt == 0 || !plausible(sh_arr) || !readable(sh_arr, sh_cnt * 8) {
+        // Groups of the live entries: plain reads.
+        let sh_arr = rdu(sg + nm::SG_SHADERS);
+        let sh_cnt = (unsafe { core::ptr::read_unaligned((sg + nm::SG_COUNT) as *const u16) } as usize).min(64);
+        if sh_cnt == 0 || !plausible(sh_arr) {
             continue;
         }
         let mut drifted = false;
         for si in 0..sh_cnt {
-            let sh = try_read::<usize>(sh_arr + si * 8).unwrap_or(0);
-            if !plausible(sh) || !readable(sh, 0x20) {
+            let sh = rdu(sh_arr + si * 8);
+            if !plausible(sh) {
                 continue;
             }
-            let data = try_read::<usize>(sh + nm::SHADER_DATA).unwrap_or(0);
+            let data = rdu(sh + nm::SHADER_DATA);
             if !plausible(data) {
                 continue;
             }
-            for &var_hash in &PED_SAMPLER_HASHES {
-                if let Some(slot) = crate::shader_dump::var_slot_checked(sh, var_hash, 0) {
+            for slot in swap.slot_cache.slots(sh).into_iter().flatten() {
+                {
                     let cur_view = instance_get_texture_view(data, slot);
                     if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                         drifted = true;
@@ -4867,6 +4938,7 @@ fn tick_swap_textures(
             }
         }
         if drifted {
+            let t_rb = viper_rt::sys::now_us();
             let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                 let nb = aux(loaded.tex_neutral[1]);
                 let nz = aux(loaded.tex_neutral[2]);
@@ -4894,8 +4966,18 @@ fn tick_swap_textures(
             let _ = bind_all_pack_textures_on_sg(
                 swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
             );
-            let _ = swap.shader_guard.snapshot_bound();
+            rebinds += 1;
+            rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
         }
+    }
+    if rebinds > 0 {
+        let t_rb = viper_rt::sys::now_us();
+        let _ = swap.shader_guard.snapshot_bound();
+        rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
+    }
+    let walk_us = viper_rt::sys::now_us().saturating_sub(t_a);
+    if let Some(line) = swap.upkeep_perf.record(now_ms, t_a.saturating_sub(t_start), Some((walk_us, rebinds, rebind_us))) {
+        viper::log!("body_packs: upkeep {line}");
     }
 }
 
@@ -5323,20 +5405,22 @@ impl BodyPackManager {
             };
             let ped_addr = ped.entity().address();
 
+            let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
+            let cur_sig = read_worn_body_signature(&ped);
+            let outfit_unchanged = cur_sig != 0 && cur_sig == slot.watchdog.last_sig;
             if let Some(ref mut sw) = slot.swap {
                 // Only touch `host_sgs` when `CPedRenderData` is STILL the exact allocation we
                 // bound (never touch freed/recycled `grmShaderGroup*`s after an outfit rebuild!).
-                if sw.is_same_render_data(ped_draw_handler(&ped)) {
-                    tick_swap_textures(g, &ped, sw, &mut self.cache[ci], dbg_uv);
+                if sw.is_same_render_data(cur_dh) {
+                    tick_swap_textures(g, &ped, sw, &mut self.cache[ci], dbg_uv, outfit_unchanged);
                 }
             }
 
-            let cur_sig = read_worn_body_signature(&ped);
             let swap_present = slot.swap.is_some();
             let swap_live = slot
                 .swap
                 .as_ref()
-                .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live());
+                .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live_fast(cur_dh, outfit_unchanged));
 
             match slot.watchdog.evaluate(swap_present, swap_live, cur_sig, now_ms) {
                 WatchdogDecision::Healthy | WatchdogDecision::BackoffWait => {}
@@ -5347,7 +5431,7 @@ impl BodyPackManager {
                     }
                     match install_pack_on_ped(&ped, &self.cache[ci], slot.mode) {
                         Ok(mut fresh) => {
-                            tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv);
+                            tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
                             slot.watchdog.note_success(post_sig, was_reapply);
                             slot.swap = Some(fresh);

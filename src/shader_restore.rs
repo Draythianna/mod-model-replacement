@@ -138,7 +138,7 @@ struct LiveShaderOps;
 
 impl ShaderSlotOps for LiveShaderOps {
     fn shader_data(&self, shader: usize) -> Option<usize> {
-        if !plausible(shader) || !viper::native_vehicle::is_readable(shader, 0x40) {
+        if !plausible(shader) || !crate::live_ptrs::is_readable(shader, 0x40) {
             return None;
         }
         let data = unsafe { core::ptr::read_unaligned((shader + SHADER_DATA) as *const usize) };
@@ -147,7 +147,7 @@ impl ShaderSlotOps for LiveShaderOps {
 
     fn read_slot_raw(&self, data: usize, slot: u16) -> Option<u64> {
         let addr = data.checked_add((slot as usize) * 8)?;
-        if !viper::native_vehicle::is_readable(addr, 8) {
+        if !crate::live_ptrs::is_readable(addr, 8) {
             return None;
         }
         Some(unsafe { core::ptr::read_unaligned(addr as *const u64) })
@@ -250,7 +250,7 @@ impl ShaderSlotGuard {
         let mut ops = LiveShaderOps;
         let mut captured = 0usize;
         for &sg in shader_groups {
-            if !plausible(sg) || !viper::native_vehicle::is_readable(sg, SG_COUNT + 2) {
+            if !plausible(sg) || !crate::live_ptrs::is_readable(sg, SG_COUNT + 2) {
                 continue;
             }
             let sh_arr = unsafe { core::ptr::read_unaligned((sg + SG_SHADERS) as *const usize) };
@@ -259,7 +259,7 @@ impl ShaderSlotGuard {
                 .min(MAX_GROUP_SHADERS);
             if !plausible(sh_arr)
                 || sh_cnt == 0
-                || !viper::native_vehicle::is_readable(sh_arr, sh_cnt * 8)
+                || !crate::live_ptrs::is_readable(sh_arr, sh_cnt * 8)
             {
                 continue;
             }

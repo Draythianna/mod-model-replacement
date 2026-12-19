@@ -51,6 +51,7 @@ mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
 mod hide_original;
+mod live_ptrs;
 mod fallback_d3d12;
 mod fallback_raster;
 mod fbx;
@@ -1199,7 +1200,7 @@ impl FrontendState {
                 }
             }
             if let Ok(me) = g.player() {
-                let dh = viper::native_mesh::ped_draw_handler(&me);
+                let dh = crate::live_ptrs::ped_draw_handler(&me);
                 for rdp in viper::native_mesh::render_data_ptrs(dh).into_iter().take(1) {
                     let hair = unsafe { core::ptr::read_unaligned((rdp + 0x150) as *const usize) };
                     viper::dlog!("model-replacement: ped hair drawable {hair:#x}");
@@ -1826,7 +1827,7 @@ impl FrontendState {
             }
             return false;
         }
-        let dh = viper::native_mesh::ped_draw_handler(&me);
+        let dh = crate::live_ptrs::ped_draw_handler(&me);
         if dh == 0 {
             return false;
         }
@@ -2106,7 +2107,7 @@ impl FrontendState {
         self.room_dress_tries = 0;
         let Some((dh, before)) = self.room_dress.take() else { return };
         let Ok(me) = g.player() else { return };
-        if viper::native_mesh::ped_draw_handler(&me) != dh || before.is_empty() {
+        if crate::live_ptrs::ped_draw_handler(&me) != dh || before.is_empty() {
             return;
         }
         if let Ok(o) = Outfit::new(g) {
@@ -2131,7 +2132,7 @@ impl FrontendState {
     fn tick_strip_clothes(&mut self, g: &Game<'_>, native_active: bool) {
         let want = self.strip_clothes && self.replacer.is_enabled() && !native_active && !g.cutscene_active();
         let me = if want { g.player().ok() } else { None };
-        let dh = me.as_ref().map(|p| viper::native_mesh::ped_draw_handler(p)).unwrap_or(0);
+        let dh = me.as_ref().map(|p| crate::live_ptrs::ped_draw_handler(p)).unwrap_or(0);
         if dh == 0 {
             if self.strip_hide.is_active() {
                 self.strip_hide.restore(self.strip_dh);
@@ -2205,7 +2206,7 @@ impl FrontendState {
             .rules()
             .iter()
             .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
-        let dh_now = viper::native_mesh::ped_draw_handler(me);
+        let dh_now = crate::live_ptrs::ped_draw_handler(me);
         let build_failed = dh_now != 0 && self.native_swap_failed_ped == Some(dh_now);
         if want.is_none() && !in_game_rule && !build_failed {
             if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
@@ -2238,7 +2239,7 @@ impl FrontendState {
             self.release_overlay_hide();
             return;
         }
-        let dh = viper::native_mesh::ped_draw_handler(&me);
+        let dh = crate::live_ptrs::ped_draw_handler(&me);
         if dh == 0 {
             return;
         }
@@ -2661,7 +2662,7 @@ pub fn register(m: &mut Mod) {
             }
             let (has_live_ped, has_components) = match g.player() {
                 Ok(me) => {
-                    let dh = viper::native_mesh::ped_draw_handler(&me);
+                    let dh = crate::live_ptrs::ped_draw_handler(&me);
                     let comps = if dh != 0 {
                         !viper::native_mesh::ped_component_drawables(&me).is_empty()
                     } else {
@@ -4158,12 +4159,12 @@ fn skin_components(dh: usize) -> Vec<usize> {
     use viper_rt::layout::game::native_mesh as nm;
     let mut out = Vec::new();
     let Some(&rdp) = render_data_ptrs(dh).first() else { return out };
-    if !viper::native_vehicle::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+    if !crate::live_ptrs::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
         return out;
     }
     let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(64);
     let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
-    if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
+    if !plausible(ep) || !crate::live_ptrs::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
         return out;
     }
     for i in 0..cc {
@@ -4174,7 +4175,7 @@ fn skin_components(dh: usize) -> Vec<usize> {
         if plausible(sg) {
             sgs.push(sg);
         }
-        if plausible(drw) && viper::native_vehicle::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8) {
+        if plausible(drw) && crate::live_ptrs::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8) {
             let dsg = unsafe { core::ptr::read_unaligned((drw + nm::DRAWABLE_SHADER_GROUP) as *const usize) };
             if plausible(dsg) {
                 sgs.push(dsg);
@@ -5023,7 +5024,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         for t in v.trim().trim_matches('"').split(',') {
             if let Ok(geom) = usize::from_str_radix(t.trim().trim_start_matches("0x"), 16) {
                 let md = unsafe { core::ptr::read_unaligned((geom + 0x40) as *const usize) };
-                if md > 0x10000 && viper::native_vehicle::is_readable(md + 8, 8) {
+                if md > 0x10000 && crate::live_ptrs::is_readable(md + 8, 8) {
                     let h = unsafe { core::ptr::read_unaligned((md + 8) as *const u64) };
                     unsafe { core::ptr::write_unaligned((md + 8) as *mut u64, h & !0x7FFF) };
                     viper::dlog!("model-replacement: md_zero geom {geom:#x} md {md:#x} header {h:#x}");

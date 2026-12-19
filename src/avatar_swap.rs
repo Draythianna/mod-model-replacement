@@ -181,7 +181,7 @@ fn valid_u16_readable(addr: usize, len: usize) -> bool {
     }
     #[cfg(not(all(test, not(target_os = "windows"))))]
     {
-        valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, len)
+        valid_user_addr(addr) && crate::live_ptrs::is_readable(addr, len)
     }
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn sga_u16_writable(addr: usize, len: usize) -> bool {
                     addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend)
                 })
         } else {
-            viper::native_vehicle::is_readable(addr, len)
+            crate::live_ptrs::is_readable(addr, len)
         }
     }
 }
@@ -223,7 +223,7 @@ fn rd_ptr_readable(addr: usize, len: usize) -> bool {
     }
     #[cfg(not(all(test, not(target_os = "windows"))))]
     {
-        plausible(addr) && viper::native_vehicle::is_readable(addr, len)
+        plausible(addr) && crate::live_ptrs::is_readable(addr, len)
     }
 }
 
@@ -236,7 +236,7 @@ fn rd_ptr_readable(addr: usize, len: usize) -> bool {
 /// Falls back to `viper::bone_rig::skeleton_parents(skel)` whenever any pointer is unreadable.
 pub(crate) fn rage9_skeleton_parents(skel: usize) -> Vec<Option<usize>> {
     let mut out = viper::bone_rig::skeleton_parents(skel);
-    if !plausible(skel) || !viper::native_vehicle::is_readable(skel, 0x1DC) {
+    if !plausible(skel) || !crate::live_ptrs::is_readable(skel, 0x1DC) {
         return out;
     }
     let primary = unsafe { rd::<i32>(skel + nm::SKEL_PRIMARY_BONES) };
@@ -249,7 +249,7 @@ pub(crate) fn rage9_skeleton_parents(skel: usize) -> Vec<Option<usize>> {
         out.resize(total, None);
     }
     let sub0 = unsafe { rd::<usize>(skel + nm::SKEL_DATA_ARRAY) };
-    if plausible(sub0) && viper::native_vehicle::is_readable(sub0 + nm::SKEL_DATA_PARENTS, 8) {
+    if plausible(sub0) && crate::live_ptrs::is_readable(sub0 + nm::SKEL_DATA_PARENTS, 8) {
         let p0 = unsafe { rd::<usize>(sub0 + nm::SKEL_DATA_PARENTS) };
         if valid_u16_readable(p0, primary * 2) {
             for i in 0..primary {
@@ -924,8 +924,8 @@ struct HostPatch {
 
 impl HostPatch {
     fn live(&self) -> bool {
-        if !viper::native_vehicle::is_readable(self.meshlet_data + nm::MD_HEADER, 8)
-            || !viper::native_vehicle::is_readable(self.vb_cpu, 64)
+        if !crate::live_ptrs::is_readable(self.meshlet_data + nm::MD_HEADER, 8)
+            || !crate::live_ptrs::is_readable(self.vb_cpu, 64)
         {
             return false;
         }
@@ -935,6 +935,15 @@ impl HostPatch {
         }
         let head = unsafe { rd::<[u8; 64]>(self.vb_cpu) };
         head == self.installed_vb_head
+    }
+
+    /// [`Self::live`] with plain reads: only while the drawable holding these buffers is still
+    /// worn (so its memory is the game's live drawable).
+    fn live_plain(&self) -> bool {
+        if !plausible(self.meshlet_data) || !plausible(self.vb_cpu) {
+            return false;
+        }
+        unsafe { rd::<u64>(self.meshlet_data + nm::MD_HEADER) == self.installed_header && rd::<[u8; 64]>(self.vb_cpu) == self.installed_vb_head }
     }
 
     fn restore(&self) {
@@ -961,7 +970,7 @@ impl HostPatch {
                 wr::<u16>(self.model + nm::MODEL_GEOM_COUNT, self.orig_geom_count);
             }
             for &(md, hdr) in &self.extra_md_kills {
-                if viper::native_vehicle::is_readable(md + nm::MD_HEADER, 8) {
+                if crate::live_ptrs::is_readable(md + nm::MD_HEADER, 8) {
                     wr::<u64>(md + nm::MD_HEADER, hdr);
                 }
             }
@@ -1006,26 +1015,26 @@ const MD_MESHLET_COUNT_MASK: u64 = 0x7FFF;
 /// for each one changed.
 fn kill_extra_lod0_models(drw: usize, keep_md: usize) -> Vec<(usize, u64)> {
     let mut out = Vec::new();
-    if !plausible(drw) || !viper::native_vehicle::is_readable(drw + nm::DRAWABLE_LODS, 8) {
+    if !plausible(drw) || !crate::live_ptrs::is_readable(drw + nm::DRAWABLE_LODS, 8) {
         return out;
     }
     let lod0 = unsafe { rd::<usize>(drw + nm::DRAWABLE_LODS) };
-    if !plausible(lod0) || !viper::native_vehicle::is_readable(lod0, nm::LOD_COUNT + 2) {
+    if !plausible(lod0) || !crate::live_ptrs::is_readable(lod0, nm::LOD_COUNT + 2) {
         return out;
     }
     let models = unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) };
     let mcnt = (unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) } as usize).min(16);
-    if mcnt < 2 || !plausible(models) || !viper::native_vehicle::is_readable(models, mcnt * 8) {
+    if mcnt < 2 || !plausible(models) || !crate::live_ptrs::is_readable(models, mcnt * 8) {
         return out;
     }
     for mi in 1..mcnt {
         let model = unsafe { rd::<usize>(models + mi * 8) };
-        if !plausible(model) || !viper::native_vehicle::is_readable(model, nm::MODEL_GEOM_COUNT + 2) {
+        if !plausible(model) || !crate::live_ptrs::is_readable(model, nm::MODEL_GEOM_COUNT + 2) {
             continue;
         }
         let geoms = unsafe { rd::<usize>(model + nm::MODEL_GEOMS) };
         let gcnt = (unsafe { rd::<u16>(model + nm::MODEL_GEOM_COUNT) } as usize).min(32);
-        if !plausible(geoms) || !viper::native_vehicle::is_readable(geoms, gcnt * 8) {
+        if !plausible(geoms) || !crate::live_ptrs::is_readable(geoms, gcnt * 8) {
             continue;
         }
         for gi in 0..gcnt {
@@ -1036,7 +1045,7 @@ fn kill_extra_lod0_models(drw: usize, keep_md: usize) -> Vec<(usize, u64)> {
             if !plausible(md)
                 || md == keep_md
                 || out.iter().any(|&(m, _)| m == md)
-                || !viper::native_vehicle::is_readable(md + nm::MD_HEADER, 8)
+                || !crate::live_ptrs::is_readable(md + nm::MD_HEADER, 8)
             {
                 continue;
             }
@@ -1151,7 +1160,7 @@ pub(crate) fn find_exact_palette_maps(dh: usize, want: &[u16]) -> Vec<usize> {
     let mut seen_roots: Vec<usize> = Vec::new();
 
     for rd_ptr in render_data_ptrs(dh) {
-        if !viper::native_vehicle::is_readable(rd_ptr + 0x90, 8) {
+        if !crate::live_ptrs::is_readable(rd_ptr + 0x90, 8) {
             continue;
         }
         let x = unsafe { rd::<usize>(rd_ptr + 0x90) };
@@ -1579,11 +1588,12 @@ impl UpkeepPerf {
         if now_ms.saturating_sub(self.since_ms) < 10_000 {
             return None;
         }
+        let checks = crate::live_ptrs::take_checks();
         let mr_n = MR_FRAMES.swap(0, Relaxed).max(1) as u64;
         let mr_sum = MR_FRAME_US.swap(0, Relaxed);
         let mr_max = MR_FRAME_MAX.swap(0, Relaxed);
         let line = alloc::format!(
-            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us",
+            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us; memory checks {} ({}/frame)",
             self.frames,
             now_ms.saturating_sub(self.since_ms) / 1000,
             self.frame_us / self.frames.max(1) as u64,
@@ -1595,6 +1605,8 @@ impl UpkeepPerf {
             self.rebind_us,
             mr_sum / mr_n,
             mr_max,
+            checks,
+            checks as u64 / mr_n,
         );
         *self = Self { since_ms: now_ms, ..Self::default() };
         Some(line)
@@ -1604,30 +1616,30 @@ impl UpkeepPerf {
 /// Walks every shader in `sg` and collects all unique texture sampler variable hashes (`ty == 0`).
 pub(crate) fn collect_sg_texture_hashes(sg: usize) -> Vec<u32> {
     let mut out = Vec::new();
-    if !plausible(sg) || !viper::native_vehicle::is_readable(sg, 0x20) {
+    if !plausible(sg) || !crate::live_ptrs::is_readable(sg, 0x20) {
         return out;
     }
     let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
     let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
-    if sh_cnt == 0 || !plausible(sh_arr) || !viper::native_vehicle::is_readable(sh_arr, sh_cnt * 8) {
+    if sh_cnt == 0 || !plausible(sh_arr) || !crate::live_ptrs::is_readable(sh_arr, sh_cnt * 8) {
         return out;
     }
     for si in 0..sh_cnt {
         let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
-        if !plausible(sh) || !viper::native_vehicle::is_readable(sh, 0x20) {
+        if !plausible(sh) || !crate::live_ptrs::is_readable(sh, 0x20) {
             continue;
         }
         let tpl = unsafe { rd::<usize>(sh + nm::SHADER_TEMPLATE) };
-        if !plausible(tpl) || !viper::native_vehicle::is_readable(tpl, 8) {
+        if !plausible(tpl) || !crate::live_ptrs::is_readable(tpl, 8) {
             continue;
         }
         let eff = unsafe { rd::<usize>(tpl) };
-        if !plausible(eff) || !viper::native_vehicle::is_readable(eff, nm::EFFECT_LOCALS + 8) {
+        if !plausible(eff) || !crate::live_ptrs::is_readable(eff, nm::EFFECT_LOCALS + 8) {
             continue;
         }
         let lcnt = (unsafe { rd::<u8>(eff + nm::EFFECT_LOCAL_COUNT) } as usize).min(32);
         let locals = unsafe { rd::<usize>(eff + nm::EFFECT_LOCALS) };
-        if !plausible(locals) || !viper::native_vehicle::is_readable(locals, lcnt * 16) {
+        if !plausible(locals) || !crate::live_ptrs::is_readable(locals, lcnt * 16) {
             continue;
         }
         for li in 0..lcnt {
@@ -1645,7 +1657,7 @@ pub(crate) fn collect_sg_texture_hashes(sg: usize) -> Vec<u32> {
 pub(crate) fn inspect_sg_summary(sgs: &[usize]) -> (bool, usize, bool) {
     const SKIN_MARKERS: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
     for &sg in sgs {
-        if !plausible(sg) || !viper::native_vehicle::is_readable(sg, 0x20) {
+        if !plausible(sg) || !crate::live_ptrs::is_readable(sg, 0x20) {
             continue;
         }
         let has_diff = sg_diffuse_shader(sg).is_some();
@@ -2146,7 +2158,7 @@ impl EnhancedAvatarSwap {
                 sgs.push(drw_sg);
             }
             let (has_diff, tex_cnt, has_skin) = inspect_sg_summary(&sgs);
-            let cloth_ptr = if viper::native_vehicle::is_readable(entry + COMP_ENTRY_CLOTH_PTR, 8) {
+            let cloth_ptr = if crate::live_ptrs::is_readable(entry + COMP_ENTRY_CLOTH_PTR, 8) {
                 unsafe { rd::<usize>(entry + COMP_ENTRY_CLOTH_PTR) }
             } else {
                 0
@@ -2913,7 +2925,7 @@ impl EnhancedAvatarSwap {
                 }
             }
             let mut model_aabbs_expanded = 0usize;
-            if plausible(cand.model) && viper::native_vehicle::is_readable(cand.model + MODEL_AABBS, 8) {
+            if plausible(cand.model) && crate::live_ptrs::is_readable(cand.model + MODEL_AABBS, 8) {
                 let aabbs_ptr = unsafe { rd::<usize>(cand.model + MODEL_AABBS) };
                 let n_aabbs = if orig_geom_count > 1 {
                     (orig_geom_count as usize + 1).min(32)
@@ -3373,7 +3385,7 @@ impl EnhancedAvatarSwap {
                 .into_iter()
                 .map(|off| unsafe { rd::<usize>(le + off) })
                 .find(|&p| plausible(p))?;
-            viper::native_vehicle::is_readable(ldrw + nm::DRAWABLE_BUCKET_MASKS, 16)
+            crate::live_ptrs::is_readable(ldrw + nm::DRAWABLE_BUCKET_MASKS, 16)
                 .then(|| unsafe { rd::<[u32; 4]>(ldrw + nm::DRAWABLE_BUCKET_MASKS) })
         });
         // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` for render-thread LOD-0 pinning +
@@ -3389,12 +3401,12 @@ impl EnhancedAvatarSwap {
             let cand = &cands[b.ci];
             let entry0 = entries_ptr + cand.idx * nm::COMP_ENTRY_STRIDE;
             let hd_sg = unsafe { rd::<usize>(entry0 + nm::COMP_SG_HD) };
-            let cloth_ptr = if viper::native_vehicle::is_readable(entry0 + COMP_ENTRY_CLOTH_PTR, 8) {
+            let cloth_ptr = if crate::live_ptrs::is_readable(entry0 + COMP_ENTRY_CLOTH_PTR, 8) {
                 unsafe { rd::<usize>(entry0 + COMP_ENTRY_CLOTH_PTR) }
             } else {
                 0
             };
-            let own_bmask = if viper::native_vehicle::is_readable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
+            let own_bmask = if crate::live_ptrs::is_readable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
                 unsafe { rd::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS) }
             } else {
                 [0; 4]
@@ -3449,9 +3461,9 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
-            let meta_raw = if viper::native_vehicle::is_readable(rd_ptr + nm::RD_META_ARRAY, 8) {
+            let meta_raw = if crate::live_ptrs::is_readable(rd_ptr + nm::RD_META_ARRAY, 8) {
                 let ma = unsafe { rd::<usize>(rd_ptr + nm::RD_META_ARRAY) };
-                if plausible(ma) && viper::native_vehicle::is_readable(ma + cand.idx * 16, 16) {
+                if plausible(ma) && crate::live_ptrs::is_readable(ma + cand.idx * 16, 16) {
                     unsafe { rd::<[u8; 16]>(ma + cand.idx * 16) }
                 } else {
                     [0u8; 16]
@@ -3486,7 +3498,7 @@ impl EnhancedAvatarSwap {
         let mut saved_hair_masks: Vec<(usize, [u32; 2])> = Vec::new();
         for rdp in render_data_ptrs(dh) {
             // Hide strand hair grooms (`smhGroom`) cleanly without touching `RD_HAS_HAIR_FLAG` (+0x3AC)!
-            if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+            if crate::live_ptrs::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
                 unsafe {
                     let cur = rd::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK);
                     // Our pending-swap hide may have zeroed it already: save the mask from before.
@@ -3503,9 +3515,9 @@ impl EnhancedAvatarSwap {
             // - Copies lender's `m01` (`+0x00..+0x08`) onto borrowing hosts.
             // - Clears `PedDraw` skip bits (`0x01 | 0x02`) in byte `+0x0A` and ensures LOD0 visibility
             //   bit (`0x02`) in byte `+0x0B` whenever a non-zero LOD mask is set!
-            if viper::native_vehicle::is_readable(rdp + nm::RD_META_ARRAY, 8) {
+            if crate::live_ptrs::is_readable(rdp + nm::RD_META_ARRAY, 8) {
                 let meta_arr = unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) };
-                if plausible(meta_arr) && viper::native_vehicle::is_readable(meta_arr, cc * 16) {
+                if plausible(meta_arr) && crate::live_ptrs::is_readable(meta_arr, cc * 16) {
                     let l_m01: Option<[u8; 8]> = lender.and_then(|l| {
                         (l.comp_idx < cc).then(|| unsafe { rd::<[u8; 8]>(meta_arr + l.comp_idx * 16) })
                     });
@@ -3533,7 +3545,7 @@ impl EnhancedAvatarSwap {
             }
             // Explicitly unhide every active host component in `RD_HIDDEN_MASK` (+0x38C) so
             // body parts previously hidden under clothing are guaranteed visible.
-            if viper::native_vehicle::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+            if crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
                 let orig_hm = unsafe { rd::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK) };
                 let mut next_hm = orig_hm;
                 for &h in &hosts_used {
@@ -3556,13 +3568,13 @@ impl EnhancedAvatarSwap {
                 (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
                 (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
             ] {
-                if !viper::native_vehicle::is_readable(rdp + table_off, 8) {
+                if !crate::live_ptrs::is_readable(rdp + table_off, 8) {
                     continue;
                 }
                 let ep = unsafe { rd::<usize>(rdp + table_off) };
                 // Each table's own entry count (it can lag `+0x1C` while the game adds a piece).
                 let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(cc);
-                if n == 0 || !plausible(ep) || !viper::native_vehicle::is_readable(ep, n * stride) {
+                if n == 0 || !plausible(ep) || !crate::live_ptrs::is_readable(ep, n * stride) {
                     continue;
                 }
                 for i in 0..n {
@@ -3729,6 +3741,22 @@ impl EnhancedAvatarSwap {
         !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
     }
 
+    /// Every host component of the live handler `dh` still holds the drawable we built into (plain
+    /// reads of the live tables; no system calls).
+    fn hosts_worn_plain(&self, dh: usize) -> bool {
+        if self.host_drws.is_empty() || !plausible(dh) {
+            return false;
+        }
+        crate::live_ptrs::render_data_ptrs(dh).iter().any(|&rdp| {
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+            plausible(ep)
+                && self.host_drws.iter().all(|&(ci, drw)| {
+                    ci < cc && unsafe { rd::<usize>(ep + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) } == drw
+                })
+        })
+    }
+
     /// `true` while some render data of the ped behind `dh` still points every host component at
     /// the drawable the avatar was written into. `false` after an outfit change (the new pieces
     /// are original clothing, and the avatar is gone from them): build the swap again.
@@ -3744,7 +3772,7 @@ impl EnhancedAvatarSwap {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
             plausible(ep)
-                && viper::native_vehicle::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE)
+                && crate::live_ptrs::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE)
                 && self.host_drws.iter().all(|&(ci, drw)| {
                     // A null slot is a LOD state (`CPedRenderData_BuildCompDrawEntries` clears the
                     // HD slot while only the low drawable is in), not a new outfit.
@@ -3844,12 +3872,12 @@ impl EnhancedAvatarSwap {
         // Keep strand hair (`smhGroom`) hidden if RAGE9 flips any active mask bit back on,
         // and compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`)
         // so any drawable/remap rebuild immediately re-syncs without frame-by-frame writes!
-        let dh_now = ped_draw_handler(ped);
+        let dh_now = crate::live_ptrs::ped_draw_handler(ped);
         if plausible(dh_now) {
             // Every frame: the original clothes, body parts and accessories stay hidden even when
             // the game re-shows a component (outfit/streaming rebuilds, a fresh render data).
             let rewrites = self.keep_hidden.enforce(dh_now, &self.hosts);
-            let rds = render_data_ptrs(dh_now);
+            let rds = crate::live_ptrs::render_data_ptrs(dh_now);
             if !self.hide_logged {
                 self.hide_logged = true;
                 let cc = rds
@@ -4035,13 +4063,19 @@ impl EnhancedAvatarSwap {
             return;
         }
         self.last_walk_ms = now_ms;
-        if !self.is_live() {
+        let dh_walk = crate::live_ptrs::ped_draw_handler(ped);
+        let live = if self.hosts_worn_plain(dh_walk) {
+            self.parts.iter().all(HostPatch::live_plain)
+        } else {
+            self.is_live()
+        };
+        if !live {
             return;
         }
         let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
             return;
         };
-        let dh = ped_draw_handler(ped);
+        let dh = crate::live_ptrs::ped_draw_handler(ped);
         if !plausible(dh) {
             return;
         }
@@ -4054,10 +4088,10 @@ impl EnhancedAvatarSwap {
         let mut rebinds = 0u32;
         let mut rebind_us = 0u64;
         let mut live_sgs: Vec<usize> = Vec::new();
-        for rdp in render_data_ptrs(dh) {
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            if !plausible(ep) || !viper::native_vehicle::is_readable(ep, cc.max(1) * nm::COMP_ENTRY_STRIDE) {
+            if !plausible(ep) {
                 continue;
             }
             for &h in &self.hosts {
@@ -4074,9 +4108,8 @@ impl EnhancedAvatarSwap {
                 // The worn drawable's own group, only when it is one we bound at install (as
                 // before the crash fix: groups we never bound are not ours to keep bound).
                 let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
-                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw)
-                    && viper::native_vehicle::is_readable(drw + nm::DRAWABLE_SHADER_GROUP, 8)
-                {
+                // A drawable we built into, still worn: live, plain read.
+                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
                     let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
                     if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
                         live_sgs.push(sg);
@@ -4089,18 +4122,19 @@ impl EnhancedAvatarSwap {
         let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
 
         for sg in live_sgs {
-            if !viper::native_vehicle::is_readable(sg, 0x20) {
+            // Groups of the live entries: plain reads (no system call per pointer).
+            if !plausible(sg) {
                 continue;
             }
             let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
             let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
-            if sh_cnt == 0 || !plausible(sh_arr) || !viper::native_vehicle::is_readable(sh_arr, sh_cnt * 8) {
+            if sh_cnt == 0 || !plausible(sh_arr) {
                 continue;
             }
             let mut drifted = false;
             for si in 0..sh_cnt {
                 let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
-                if !plausible(sh) || !viper::native_vehicle::is_readable(sh, 0x20) {
+                if !plausible(sh) {
                     continue;
                 }
                 let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
@@ -4190,7 +4224,7 @@ impl EnhancedAvatarSwap {
         // ped's outfit was rebuilt before restore!).
         let same_rd = plausible(self.dh)
             && render_data_ptrs(self.dh).contains(&self.rd_ptr)
-            && viper::native_vehicle::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
+            && crate::live_ptrs::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
             && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
 
         // 1. Restore all captured shader slots BEFORE releasing custom runtime textures (only if
@@ -4210,7 +4244,7 @@ impl EnhancedAvatarSwap {
         // 1b. Restore strand hair masks only when `CPedRenderData` is still live.
         if same_rd {
             for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
-                if viper::native_vehicle::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
+                if crate::live_ptrs::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
                     unsafe {
                         wr::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
                     }
@@ -4243,7 +4277,7 @@ impl EnhancedAvatarSwap {
                 }
             }
             for (addr, orig_sh) in self.saved_geom_shaders.drain(..) {
-                if viper::native_vehicle::is_readable(addr, 2) {
+                if crate::live_ptrs::is_readable(addr, 2) {
                     unsafe {
                         wr::<u16>(addr, orig_sh);
                     }
@@ -4255,7 +4289,7 @@ impl EnhancedAvatarSwap {
                 unsafe {
                     if same_rd {
                         for (pm, orig) in sp.pmaps {
-                            if viper::native_vehicle::is_readable(pm, orig.len() * 2) {
+                            if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                                 for (k, &bi) in orig.iter().enumerate() {
                                     wr::<u16>(pm + k * 2, bi);
                                 }
@@ -4315,7 +4349,7 @@ impl EnhancedAvatarSwap {
             }
             if same_rd {
                 for (dst, orig) in self.saved_meta.drain(..) {
-                    if viper::native_vehicle::is_readable(dst, 16) {
+                    if crate::live_ptrs::is_readable(dst, 16) {
                         unsafe {
                             wr::<[u8; 16]>(dst, orig);
                         }
@@ -4329,7 +4363,7 @@ impl EnhancedAvatarSwap {
                         (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
                         (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
                     ] {
-                        if viper::native_vehicle::is_readable(rdp + table_off, 8) {
+                        if crate::live_ptrs::is_readable(rdp + table_off, 8) {
                             let ep = unsafe { rd::<usize>(rdp + table_off) };
                             let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(MAX_PED_COMPONENTS);
                             if plausible(ep) {
@@ -4340,12 +4374,12 @@ impl EnhancedAvatarSwap {
                 }
                 for (addr, orig_f) in self.saved_comp_flags.drain(..) {
                     let in_table = tables.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
-                    if in_table && valid_user_addr(addr) && viper::native_vehicle::is_readable(addr, 1) {
+                    if in_table && valid_user_addr(addr) && crate::live_ptrs::is_readable(addr, 1) {
                         unsafe { wr::<u8>(addr, orig_f) };
                     }
                 }
                 for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    if viper::native_vehicle::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+                    if crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
                         unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
                     }
                 }
@@ -4368,7 +4402,7 @@ impl EnhancedAvatarSwap {
             let live_pals: Vec<usize> = self
                 .parts
                 .iter()
-                .filter(|p| p.live() && plausible(p.model) && viper::native_vehicle::is_readable(p.model + MODEL_BONE_PALETTE, 8))
+                .filter(|p| p.live() && plausible(p.model) && crate::live_ptrs::is_readable(p.model + MODEL_BONE_PALETTE, 8))
                 .map(|p| unsafe { rd::<usize>(p.model + MODEL_BONE_PALETTE) })
                 .collect();
             let mut restored = 0usize;
@@ -4397,7 +4431,7 @@ impl EnhancedAvatarSwap {
                 }
                 if same_rd {
                     for (pm, orig) in sp.pmaps {
-                        if viper::native_vehicle::is_readable(pm, orig.len() * 2) {
+                        if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                             for (k, &bi) in orig.iter().enumerate() {
                                 unsafe { wr::<u16>(pm + k * 2, bi) };
                             }

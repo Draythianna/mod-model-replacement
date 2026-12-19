@@ -656,7 +656,7 @@ mod win64 {
     }
 
     fn safe_read(addr: usize, dst: &mut [u8]) -> bool {
-        if !plausible(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+        if !plausible(addr) || !crate::live_ptrs::is_readable(addr, dst.len()) {
             return false;
         }
         unsafe {
@@ -1383,7 +1383,7 @@ mod win64 {
             return None;
         }
         let buf = arg.out_buf;
-        if !plausible(buf) || !viper::native_vehicle::is_readable(buf, 0x40) {
+        if !plausible(buf) || !crate::live_ptrs::is_readable(buf, 0x40) {
             return None;
         }
         let ec = core::ptr::read_unaligned((buf + SGA_BUF_ELEM_COUNT) as *const u32) as usize;
@@ -1419,7 +1419,7 @@ mod win64 {
 
     pub unsafe fn flush_sga_buffer(sga_buf: usize, label: &str) -> FlushOutcome {
         let mut out = FlushOutcome::default();
-        if !plausible(sga_buf) || !viper::native_vehicle::is_readable(sga_buf, 0x40) {
+        if !plausible(sga_buf) || !crate::live_ptrs::is_readable(sga_buf, 0x40) {
             viper::dlog!("model-replacement: sga_flush[{label}] skip unreadable buf={sga_buf:#x}");
             return out;
         }
@@ -1471,7 +1471,7 @@ mod win64 {
             && plausible(cpu_ptr)
             && total_bytes > 0
             && plausible(view)
-            && viper::native_vehicle::is_readable(view, SGA_VIEW_SRV_DESC + 8)
+            && crate::live_ptrs::is_readable(view, SGA_VIEW_SRV_DESC + 8)
         {
             let srv_handle =
                 core::ptr::read_unaligned((view + SGA_VIEW_SRV_DESC) as *const u64);
@@ -1699,7 +1699,7 @@ pub unsafe fn tick_deferred_active_bone_frees() {}
 fn mem_readable(addr: usize, len: usize) -> bool {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        viper::native_vehicle::is_readable(addr, len)
+        crate::live_ptrs::is_readable(addr, len)
     }
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     {
@@ -1771,7 +1771,7 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
     }
     if out.is_empty() {
         let dh = viper::native_mesh::ped_draw_handler(ped);
-        if plausible(dh) && viper::native_vehicle::is_readable(dh + nm::DH_DRAWABLE, 8) {
+        if plausible(dh) && crate::live_ptrs::is_readable(dh + nm::DH_DRAWABLE, 8) {
             let direct = unsafe { core::ptr::read_unaligned((dh + nm::DH_DRAWABLE) as *const usize) };
             collect_drawable_buffers(direct, &mut out);
         }
