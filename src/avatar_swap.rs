@@ -1593,7 +1593,7 @@ impl UpkeepPerf {
         let mr_sum = MR_FRAME_US.swap(0, Relaxed);
         let mr_max = MR_FRAME_MAX.swap(0, Relaxed);
         let line = alloc::format!(
-            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us; memory checks {} ({}/frame)",
+            "{} frames in {} s: every-frame part avg {} us max {} us; texture walk {}x avg {} us max {} us, {} rebind(s) {} us; MR frame total avg {} us max {} us; memory checks {} ({}/frame) {}",
             self.frames,
             now_ms.saturating_sub(self.since_ms) / 1000,
             self.frame_us / self.frames.max(1) as u64,
@@ -1607,6 +1607,7 @@ impl UpkeepPerf {
             mr_max,
             checks,
             checks as u64 / mr_n,
+            crate::live_ptrs::take_check_sites(),
         );
         *self = Self { since_ms: now_ms, ..Self::default() };
         Some(line)
@@ -3764,7 +3765,8 @@ impl EnhancedAvatarSwap {
         if self.host_drws.is_empty() || !plausible(dh) {
             return true;
         }
-        let rds = render_data_ptrs(dh);
+        // Every frame, on the live handler: plain reads of its tables.
+        let rds = crate::live_ptrs::render_data_ptrs(dh);
         if rds.is_empty() {
             return true;
         }
@@ -3772,7 +3774,6 @@ impl EnhancedAvatarSwap {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
             plausible(ep)
-                && crate::live_ptrs::is_readable(ep, cc * nm::COMP_ENTRY_STRIDE)
                 && self.host_drws.iter().all(|&(ci, drw)| {
                     // A null slot is a LOD state (`CPedRenderData_BuildCompDrawEntries` clears the
                     // HD slot while only the low drawable is in), not a new outfit.

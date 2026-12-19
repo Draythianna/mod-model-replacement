@@ -18,15 +18,46 @@ use viper_rt::layout::game::{self as g, native_mesh as nm};
 /// Memory checks (system calls) made since the last [`take_checks`].
 static CHECKS: AtomicU32 = AtomicU32::new(0);
 
-/// `viper::native_vehicle::is_readable`, counted.
+/// Where the checks come from: `(file pointer, line, count)` of the busiest call sites.
+static SITES: [[AtomicUsize; 4]; 8] = [const { [const { AtomicUsize::new(0) }; 4] }; 8];
+
+/// `viper::native_vehicle::is_readable`, counted per call site.
+#[track_caller]
 pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
     CHECKS.fetch_add(1, Relaxed);
+    let loc = core::panic::Location::caller();
+    let (f, l) = (loc.file().as_ptr() as usize, loc.line() as usize);
+    if let Some(e) = SITES.iter().find(|e| e[0].load(Relaxed) == f && e[1].load(Relaxed) == l) {
+        e[2].fetch_add(1, Relaxed);
+    } else if let Some(e) = SITES.iter().find(|e| e[2].load(Relaxed) == 0) {
+        e[0].store(f, Relaxed);
+        e[1].store(l, Relaxed);
+        e[3].store(loc.file().len(), Relaxed);
+        e[2].store(1, Relaxed);
+    }
     viper::native_vehicle::is_readable(addr, len)
 }
 
-/// The checks counted so far, and starts over.
+/// The checks counted so far (with the busiest call sites as `file:line xN`), and starts over.
 pub(crate) fn take_checks() -> u32 {
     CHECKS.swap(0, Relaxed)
+}
+
+/// The busiest check sites since the last call, as `file:line xN`, and starts over.
+pub(crate) fn take_check_sites() -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for e in &SITES {
+        let n = e[2].swap(0, Relaxed);
+        if n == 0 {
+            continue;
+        }
+        let line = e[1].load(Relaxed);
+        // SAFETY: a `'static` file name recorded from `Location::caller`.
+        let file = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(e[0].load(Relaxed) as *const u8, e[3].load(Relaxed))) };
+        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let _ = core::fmt::write(&mut out, format_args!("{file}:{line} x{n} "));
+    }
+    out
 }
 
 const SLOTS: usize = 4;
