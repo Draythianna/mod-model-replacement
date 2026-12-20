@@ -6736,10 +6736,10 @@ fn install_pack_on_ped(
     }
 
     let mat_lender_comp = if let Some(head_ci) = uncovered_head_comp {
-        // Keep `borrow = false` on `st20 == 4, skin == true` body hosts (`comp[6]`, `comp[4]`,
-        // `comp[5]`) so each body component preserves its OWN per-component mud/dirt/sweat
-        // material cbuffer (`*(dh + 0x5C0) + comp * 0x80`, e.g. foot mud on `comp[4]`!), while
-        // `ped_tex::mat_setup_hook` still clears RAGE9's global `0x822F6C34` clothing-cutout mask!
+        // Borrow the uncovered head component's clean material cbuffer (`comp[3]`, `borrow = true`)
+        // onto `st20 == 4, skin == true` body hosts (`comp[6]`, `comp[4]`, `comp[5]`) so vanilla
+        // body tattoo overlays ("J"/"Tomas"), thigh comp[6]/comp[4] shading seams, and clothing
+        // cutout masks never bleed onto custom UV body packs, while keeping head-matched lighting!
         for b in &built_parts {
             let cand = &cands[b.ci];
             if cand.idx != head_ci && cand.st20 == 4 && cand.has_skin {
@@ -6747,15 +6747,15 @@ fn install_pack_on_ped(
                     .iter_mut()
                     .find(|t| t.0 == dh && t.1 == cand.idx)
                 {
-                    slot.2 = false;
+                    slot.2 = true;
                 } else {
-                    pack_mat_targets.push((dh, cand.idx, false));
+                    pack_mat_targets.push((dh, cand.idx, true));
                 }
             }
         }
         let target_idxs: Vec<usize> = pack_mat_targets.iter().map(|t| t.1).collect();
         viper::log!(
-            "body_packs:   own per-comp mat-cbuffer preserved (0x822F6C34 mask cleared, native mud/sweat unlocked) targets={target_idxs:?} (head comp[{head_ci}])"
+            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?} (borrow=true)"
         );
         Some(head_ci)
     } else {

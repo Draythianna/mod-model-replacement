@@ -311,11 +311,21 @@ mod r9 {
         if !plausible(eff_base) {
             return None;
         }
+        // Validate the entire registry slot array in ONE VirtualQuery call instead of `2 * cap`
+        // syscalls (under VODKA/LARP each VirtualQuery costs ~0.8 ms -> 10-25 s freeze!).
+        let slots_bytes = cap.checked_mul(8)?;
+        if !crate::live_ptrs::is_readable(slots, slots_bytes) {
+            return None;
+        }
         let want_hash = joaat_lower(name);
         for i in 0..cap {
             let slot_addr = slots + i * 8;
-            let h = rd::<u32>(slot_addr)?;
-            let off = rd::<u32>(slot_addr + 4)? as usize;
+            let (h, off) = unsafe {
+                (
+                    core::ptr::read_unaligned(slot_addr as *const u32),
+                    core::ptr::read_unaligned((slot_addr + 4) as *const u32) as usize,
+                )
+            };
             if h == 0 || off == 0 {
                 continue;
             }
@@ -340,6 +350,9 @@ mod r9 {
                 let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
                 if let Ok(eff_name) = core::str::from_utf8(&raw[..len]) {
                     if eff_name.eq_ignore_ascii_case(name) {
+                        viper::log!(
+                            "model-replacement: emissive: found effect '{eff_name}' at {eff:#x} (cap={cap}, slot={i})"
+                        );
                         return Some(eff);
                     }
                 }
