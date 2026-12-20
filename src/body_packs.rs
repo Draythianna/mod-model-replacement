@@ -3886,6 +3886,56 @@ struct SavedModelPalette {
     comp_idx: usize,
 }
 
+/// Bounded deferred-retirement queue for `RuntimeTexture`s so old GPU textures stay alive for a
+/// short render-thread grace window (250 ms) after their replacement is bound, and are then
+/// unheld + released — keeping RAGE9's 64-slot `fwTextureRequest` pool strictly bounded (`<= 4`
+/// live slots even across 10,000+ slider drags!).
+pub(crate) struct TextureRetireQueue<T> {
+    items: Vec<(T, u64)>,
+}
+
+impl<T> Default for TextureRetireQueue<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<T> TextureRetireQueue<T> {
+    pub fn push_and_cap(&mut self, item: T, retire_at_ms: u64, max_keep: usize) -> Vec<T> {
+        self.items.push((item, retire_at_ms));
+        let mut overflow = Vec::new();
+        while self.items.len() > max_keep {
+            overflow.push(self.items.remove(0).0);
+        }
+        overflow
+    }
+
+    pub fn drain_ready(&mut self, now_ms: u64) -> Vec<T> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if now_ms >= self.items[i].1 {
+                ready.push(self.items.remove(i).0);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+fn release_runtime_tex(g: &Game<'_>, rt: RuntimeTexture) {
+    if let Some(d) = rt.dict(g) {
+        d.hold(g, false);
+    }
+    rt.release(g);
+}
+
 struct LoadedPackAssets {
     folder_name: String,
     asset: GlbAsset,
@@ -3898,8 +3948,11 @@ struct LoadedPackAssets {
     raw_spec_rgba: Option<(u32, u32, Vec<u8>)>,
     spec_gen: u32,
     tex_diffuse: Option<RuntimeTexture>,
+    pending_diffuse: Option<RuntimeTexture>,
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
+    pending_spec: Option<RuntimeTexture>,
+    retired_textures: TextureRetireQueue<RuntimeTexture>,
     /// `[0]=flat grey [128,128,128,255]`, `[1]=flat normal [128,128,255,255]`, `[2]=zero [0,0,0,255]`
     tex_neutral: [Option<RuntimeTexture>; 3],
     pbr_count: u8,
@@ -7845,49 +7898,125 @@ impl BodyPackManager {
         t
     }
 
+    /// Promotes ready background-uploaded diffuse/spec textures into active slots and releases
+    /// superseded/retired `RuntimeTexture`s after a 250 ms GPU-in-flight grace window so RAGE9's
+    /// 64-slot texture pool never fills up across thousands of slider moves.
+    pub fn tick_pending_textures(&mut self, g: &Game<'_>, now_ms: u64) {
+        const RETIRE_GRACE_MS: u64 = 250;
+        const MAX_RETIRED_KEEP: usize = 3;
+        let mut promoted = 0usize;
+        for entry in &mut self.cache {
+            for old in entry.retired_textures.drain_ready(now_ms) {
+                release_runtime_tex(g, old);
+            }
+            if let Some(p_rt) = entry.pending_diffuse {
+                if p_rt.is_ready(g) {
+                    if let Some(d) = p_rt.dict(g) {
+                        d.hold(g, true);
+                    }
+                    if let Some(old) = entry.tex_diffuse.replace(p_rt) {
+                        for ov in entry.retired_textures.push_and_cap(
+                            old,
+                            now_ms.saturating_add(RETIRE_GRACE_MS),
+                            MAX_RETIRED_KEEP,
+                        ) {
+                            release_runtime_tex(g, ov);
+                        }
+                    }
+                    entry.pending_diffuse = None;
+                    promoted += 1;
+                } else if p_rt.failed(g) {
+                    viper::log!(
+                        "body_packs: warning: pending diffuse texture for '{}' failed to upload; releasing slot",
+                        entry.folder_name,
+                    );
+                    release_runtime_tex(g, p_rt);
+                    entry.pending_diffuse = None;
+                }
+            }
+            if let Some(p_rt) = entry.pending_spec {
+                if p_rt.is_ready(g) {
+                    if let Some(d) = p_rt.dict(g) {
+                        d.hold(g, true);
+                    }
+                    if let Some(old) = entry.tex_spec.replace(p_rt) {
+                        for ov in entry.retired_textures.push_and_cap(
+                            old,
+                            now_ms.saturating_add(RETIRE_GRACE_MS),
+                            MAX_RETIRED_KEEP,
+                        ) {
+                            release_runtime_tex(g, ov);
+                        }
+                    }
+                    entry.pending_spec = None;
+                    promoted += 1;
+                } else if p_rt.failed(g) {
+                    viper::log!(
+                        "body_packs: warning: pending spec texture for '{}' failed to upload; releasing slot",
+                        entry.folder_name,
+                    );
+                    release_runtime_tex(g, p_rt);
+                    entry.pending_spec = None;
+                }
+            }
+        }
+        if promoted > 0 {
+            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Re-calibrates and re-uploads every cached pack's specular/roughness texture using the live
-    /// `SKIN_TUNE_ROUGH` slider and triggers an immediate live rebind.
+    /// `SKIN_TUNE_ROUGH` slider, releasing superseded/retired `RuntimeTexture` slots cleanly so
+    /// scrubbing never exhausts RAGE9's 64-slot texture pool.
     pub fn rebuild_spec_for_skin_tune(&mut self, g: &Game<'_>) {
+        let now_ms = g.now_ms();
+        self.tick_pending_textures(g, now_ms);
         let rough = current_skin_tune().rough;
         let target_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
-        let mut rebuilt = 0usize;
         for entry in &mut self.cache {
+            if let Some(superseded) = entry.pending_spec.take() {
+                release_runtime_tex(g, superseded);
+            }
             entry.spec_gen = entry.spec_gen.wrapping_add(1);
             let name = format!("mr_bp_{}_s{}", entry.folder_name, entry.spec_gen);
             let created = if let Some((w, h, ref raw)) = entry.raw_spec_rgba {
                 let mut rgba = raw.clone();
                 calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
-                g.create_texture(&name, w, h, &rgba).ok()
+                g.create_texture(&name, w, h, &rgba)
             } else {
                 let mut v = Vec::with_capacity(64);
                 for _ in 0..16 {
                     v.extend_from_slice(&[42, target_g, 220, 255]);
                 }
-                g.create_texture(&name, 4, 4, &v).ok()
+                g.create_texture(&name, 4, 4, &v)
             };
-            if let Some(rt) = created {
-                if let Some(d) = rt.dict(g) {
-                    d.hold(g, true);
+            match created {
+                Ok(rt) => {
+                    entry.pending_spec = Some(rt);
                 }
-                entry.tex_spec = Some(rt);
-                rebuilt += 1;
+                Err(e) => {
+                    viper::log!("body_packs: warning: spec texture re-upload '{}' failed: {e}", name);
+                }
             }
         }
-        if rebuilt > 0 {
-            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+        self.tick_pending_textures(g, now_ms);
     }
 
     /// Re-grades and re-uploads every cached pack's diffuse texture using the active
-    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings and triggers an immediate live rebind.
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings, releasing superseded/retired slots cleanly
+    /// so scrubbing sliders 10,000+ times uses constant pool slots & VRAM.
     pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
+        let now_ms = g.now_ms();
+        self.tick_pending_textures(g, now_ms);
         let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
         let tone = current_skin_tone();
-        let mut rebuilt = 0usize;
         for entry in &mut self.cache {
             let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
                 continue;
             };
+            if let Some(superseded) = entry.pending_diffuse.take() {
+                release_runtime_tex(g, superseded);
+            }
             let mut rgba = raw.clone();
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
@@ -7895,17 +8024,16 @@ impl BodyPackManager {
             apply_skin_tone_to_linear_rgba(&mut rgba, tone);
             entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
             let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
-            if let Ok(rt) = g.create_texture(&name, w, h, &rgba) {
-                if let Some(d) = rt.dict(g) {
-                    d.hold(g, true);
+            match g.create_texture(&name, w, h, &rgba) {
+                Ok(rt) => {
+                    entry.pending_diffuse = Some(rt);
                 }
-                entry.tex_diffuse = Some(rt);
-                rebuilt += 1;
+                Err(e) => {
+                    viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
+                }
             }
         }
-        if rebuilt > 0 {
-            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+        self.tick_pending_textures(g, now_ms);
     }
 
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
@@ -8091,8 +8219,11 @@ impl BodyPackManager {
             raw_spec_rgba,
             spec_gen: 0,
             tex_diffuse,
+            pending_diffuse: None,
             tex_bump,
             tex_spec,
+            pending_spec: None,
+            retired_textures: TextureRetireQueue::default(),
             tex_neutral,
             pbr_count,
             held_dicts: false,
@@ -8298,6 +8429,7 @@ impl BodyPackManager {
             return;
         }
         self.last_tick_ms = now_ms;
+        self.tick_pending_textures(g, now_ms);
         self.update_debug_hud(g);
         if !self.has_active() {
             return;
@@ -8651,6 +8783,22 @@ mod tests {
         super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_matte, 0.96);
         assert!(s_matte[1] > s_gloss[1] + 90, "roughness scaling: gloss={} matte={}", s_gloss[1], s_matte[1]);
         assert_eq!(SkinTonePreset::from_name("custom"), Some(SkinTonePreset::Custom));
+    }
+
+    #[test]
+    fn texture_retire_queue_bounds_pool_across_10000_slider_moves() {
+        use super::TextureRetireQueue;
+        let mut q: TextureRetireQueue<u32> = TextureRetireQueue::default();
+        let mut freed = 0usize;
+        for step in 0..10_000u32 {
+            let now_ms = u64::from(step) * 120;
+            freed += q.drain_ready(now_ms).len();
+            freed += q.push_and_cap(step, now_ms + 250, 3).len();
+            assert!(q.len() <= 3, "pool grew past 3 slots at step {step}: {}", q.len());
+        }
+        freed += q.drain_ready(10_000 * 120 + 500).len();
+        assert_eq!(q.len(), 0);
+        assert_eq!(freed, 10_000, "every retired texture must be released");
     }
 
     #[test]

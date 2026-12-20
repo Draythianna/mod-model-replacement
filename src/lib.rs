@@ -102,7 +102,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.24";
+pub const MOD_VERSION: &str = "0.4.3-beta.25";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -7005,7 +7005,7 @@ impl ReplaceMenu {
         let rounded = ((val * 100.0) + if val >= 0.0 { 0.5 } else { -0.5 }) as i32 as f32 / 100.0;
         let t = self.shared.borrow_mut().body_packs.store_skin_tune_field(field, rounded);
         let now = g.now_ms();
-        if !throttled || now.saturating_sub(self.last_skin_gpu_ms) >= 60 {
+        if !throttled || now.saturating_sub(self.last_skin_gpu_ms) >= 120 {
             self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
             self.last_skin_gpu_ms = now;
             self.pending_skin_upload = None;
@@ -7052,7 +7052,7 @@ impl MenuHandler for ReplaceMenu {
         // Flush any throttled GPU skin-tone upload once the 60 ms window elapses.
         if let Some(field) = self.pending_skin_upload {
             let now = g.now_ms();
-            if now.saturating_sub(self.last_skin_gpu_ms) >= 60 {
+            if now.saturating_sub(self.last_skin_gpu_ms) >= 120 {
                 self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
                 self.last_skin_gpu_ms = now;
                 self.pending_skin_upload = None;
