@@ -4,7 +4,7 @@
 //! shader. Its three calls are redirected here: the original runs, then the textures of the
 //! character a swapped component shows are set on top.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
 const SETTER_RVA: u32 = 0x0029_3C10;
 /// `grmShaderGroup` texture-by-name setter: (texture, group, name hash).
@@ -117,6 +117,100 @@ static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
 /// Count of distinct `alt_list` heads discovered after initial install (diagnostic).
 pub static ALT_LIST_NEW_HEADS: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free per-thread handoff from `get_comp_hook` (`0x027A_5C41`) -> `alt_drw_hook` (`0x027A_5CE1`).
+/// RAGE9 allocates `*(entry + 0x50)` (`alt_list`) from a per-frame ring buffer, so matching by
+/// `list` address alone races with new ring-buffer allocations and causes vanilla<->replacement
+/// flicker. Instead, `get_comp_hook` (which runs `0xA0` bytes earlier on the exact same thread and
+/// already knows with 100% certainty whether `(hd_drw, hd_sg)` is a cloned host vs a nearby NPC)
+/// sets or clears this thread's bit using `gs:[0x48]` (Windows x64 TEB CurrentThreadId, zero TLS!).
+/// Packed `u64`: `(tid << 32) | suppress_bit (0 or 1)`.
+const THREAD_ALT_SLOTS: usize = 64;
+static THREAD_ALT_SUPPRESS: [AtomicU64; THREAD_ALT_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_ALT_SLOTS];
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline(always)]
+fn current_tid() -> u32 {
+    let tid: u32;
+    unsafe {
+        core::arch::asm!(
+            "mov {:e}, dword ptr gs:[0x48]",
+            out(reg) tid,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    tid
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[inline(always)]
+fn current_tid() -> u32 {
+    1
+}
+
+#[inline]
+fn tid_hash(tid: u32) -> usize {
+    ((tid.wrapping_mul(0x9E37_79B1)) >> 26) as usize & (THREAD_ALT_SLOTS - 1)
+}
+
+#[inline]
+fn set_thread_alt_suppress(tid: u32, suppress: bool) {
+    if tid == 0 {
+        return;
+    }
+    let h = tid_hash(tid);
+    let val = ((tid as u64) << 32) | u64::from(suppress);
+    for k in 0..8usize {
+        let idx = (h + k) & (THREAD_ALT_SLOTS - 1);
+        let cur = THREAD_ALT_SUPPRESS[idx].load(Relaxed);
+        let cur_tid = (cur >> 32) as u32;
+        if cur_tid == tid {
+            THREAD_ALT_SUPPRESS[idx].store(val, Relaxed);
+            return;
+        }
+        if cur == 0 {
+            if !suppress {
+                return;
+            }
+            if THREAD_ALT_SUPPRESS[idx]
+                .compare_exchange(0, val, Relaxed, Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    if suppress {
+        THREAD_ALT_SUPPRESS[h].store(val, Relaxed);
+    }
+}
+
+#[inline]
+fn is_thread_alt_suppressed(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let h = tid_hash(tid);
+    for k in 0..8usize {
+        let idx = (h + k) & (THREAD_ALT_SLOTS - 1);
+        let cur = THREAD_ALT_SUPPRESS[idx].load(Relaxed);
+        let cur_tid = (cur >> 32) as u32;
+        if cur_tid == tid {
+            return (cur & 1) != 0;
+        }
+        if cur == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
+fn clear_all_thread_alt_suppress() {
+    for slot in &THREAD_ALT_SUPPRESS {
+        slot.store(0, Relaxed);
+    }
+}
 /// The host drawables holding the custom model, with their component: a node whose drawable is one
 /// of these draws the custom model with the garment's own shader group (its white fabric texture,
 /// over the properly shaded custom model), wherever the node's list belongs.
@@ -528,6 +622,11 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
     if mask == 0 {
         return r;
     }
+    if is_thread_alt_suppressed(current_tid()) {
+        ALT_HIT_MASK.fetch_or(mask as usize, Relaxed);
+        ALT_HITS.fetch_add(1, Relaxed);
+        return 0;
+    }
     if let Some(h) = alt_list_host(list) {
         ALT_HIT_MASK.fetch_or(1usize << h, Relaxed);
         ALT_HITS.fetch_add(1, Relaxed);
@@ -558,6 +657,7 @@ pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
     if host_mask == 0 {
         ALT_HOST_MASK.store(0, Ordering::Release);
         ALT_DRW_COUNT.store(0, Ordering::Release);
+        clear_all_thread_alt_suppress();
         let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
         ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
         ALT_LIST_ACTIVE.store(next, Ordering::Release);
@@ -691,6 +791,7 @@ unsafe extern "C" fn get_comp_hook(
                     let cloned_drw = slot[3].load(Relaxed);
                     let mut r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
                     if cloned_drw != 0 {
+                        set_thread_alt_suppress(current_tid(), true);
                         if !out_drw.is_null() {
                             unsafe { *out_drw = cloned_drw };
                         }
@@ -700,6 +801,8 @@ unsafe extern "C" fn get_comp_hook(
                         if DRW_CLONE_HITS.load(Relaxed) < 64 {
                             DRW_CLONE_HITS.fetch_add(1, Relaxed);
                         }
+                    } else {
+                        set_thread_alt_suppress(current_tid(), false);
                     }
                     if target_sg != 0 && !out_sg.is_null() {
                         unsafe { *out_sg = target_sg };
@@ -711,6 +814,9 @@ unsafe extern "C" fn get_comp_hook(
                 }
             }
         }
+    }
+    if ALT_HOST_MASK.load(Relaxed) != 0 {
+        set_thread_alt_suppress(current_tid(), false);
     }
 
     let r = unsafe { orig(entry, lod, out_drw, out_sg, out_lod, out_flag) };
@@ -1152,6 +1258,7 @@ pub fn uninstall() {
     MAT_NEXT.store(0, Ordering::Release);
     GET_COMP_NEXT.store(0, Ordering::Release);
     ALT_HOST_MASK.store(0, Ordering::Release);
+    clear_all_thread_alt_suppress();
     for b in &ALT_LIST_BANKS {
         b.count.store(0, Ordering::Release);
     }
@@ -1542,5 +1649,29 @@ mod tests {
         assert_eq!(alt_list_host(0x1D00_409420), Some(5));
         set_alt_suppress(0, &[]);
         assert_eq!(alt_list_host(0x1D00_4094D0), None);
+    }
+
+    #[test]
+    fn per_thread_alt_suppress_handoff_isolates_threads_and_clears_on_npc() {
+        clear_all_thread_alt_suppress();
+        let tid_a = 0x1234;
+        let tid_b = 0x5678;
+        assert!(!is_thread_alt_suppressed(tid_a));
+        assert!(!is_thread_alt_suppressed(tid_b));
+        // Thread A matches Lucia's cloned host in `get_comp_hook`.
+        set_thread_alt_suppress(tid_a, true);
+        assert!(is_thread_alt_suppressed(tid_a));
+        // Thread B drawing a nearby female NPC stays unaffected.
+        assert!(!is_thread_alt_suppressed(tid_b));
+        // Multiple `alt_drw_hook` calls on Thread A stay suppressed until next `get_comp_hook`.
+        assert!(is_thread_alt_suppressed(tid_a));
+        // Next `get_comp_hook` on Thread A draws an NPC -> immediately clears suppression!
+        set_thread_alt_suppress(tid_a, false);
+        assert!(!is_thread_alt_suppressed(tid_a));
+        // Clear-all resets every thread slot.
+        set_thread_alt_suppress(tid_b, true);
+        assert!(is_thread_alt_suppressed(tid_b));
+        clear_all_thread_alt_suppress();
+        assert!(!is_thread_alt_suppressed(tid_b));
     }
 }

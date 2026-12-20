@@ -3101,6 +3101,7 @@ impl PedPackSwap {
     /// reverts the NEW `CPedRenderData`'s cached `pmaps` from `merged_u16` back to `orig_u16` so
     /// the subsequent reapply finds `pmaps=1/1`!
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
+        let was_live = self.is_live();
         if self.used_ped_tex_hooks {
             ped_tex::set_alt_suppress(0, &[]);
             ped_tex::set_pack_sg_map(&[]);
@@ -3125,7 +3126,7 @@ impl PedPackSwap {
         } else {
             self.saved_hair_masks.clear();
         }
-        if self.is_live() {
+        if was_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 let _ = try_write(drw + DRAWABLE_CULL_SPHERE, [orig[0], orig[1], orig[2], orig[3]]);
                 let _ = try_write(drw + DRAWABLE_BOX_MIN, [orig[4], orig[5], orig[6], orig[7]]);
@@ -5685,13 +5686,8 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
                                 as *const usize,
                         )
                     };
-                    if plausible(head) && ped_tex::note_alt_list(head, h) {
-                        let total = ped_tex::ALT_LIST_NEW_HEADS.load(core::sync::atomic::Ordering::Relaxed);
-                        if total <= 16 {
-                            viper::log!(
-                                "body_packs: tracked rotated alt_list head={head:#x} for host comp[{h}] (total_heads={total})"
-                            );
-                        }
+                    if plausible(head) {
+                        let _ = ped_tex::note_alt_list(head, h);
                     }
                 }
             }
