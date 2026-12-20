@@ -1364,6 +1364,87 @@ mod win64 {
         }
     }
 
+    #[repr(C)]
+    struct CallCreateRawBufArg {
+        create_addr: usize,
+        elem_count: u32,
+        stride: u32,
+        bind: u32,
+        fmt: u8,
+        init: SgaBufferInitData,
+        out_buf: usize,
+    }
+
+    extern "win64" fn thunk_create_raw_buf(p: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(p as *mut CallCreateRawBufArg);
+            type FnCreateBuffer = unsafe extern "win64" fn(
+                u32,
+                u32,
+                u8,
+                *const SgaBufferInitData,
+                u32,
+                u8,
+                u8,
+                u8,
+                usize,
+            ) -> usize;
+            let create: FnCreateBuffer = core::mem::transmute(a.create_addr);
+            let buf = create(a.elem_count, a.stride, 1, &a.init, a.bind, 0, 0xFF, a.fmt, 0);
+            a.out_buf = buf;
+            u32::from(buf != 0)
+        }
+    }
+
+    pub unsafe fn create_sga_buffer_like(orig_buf: usize, data: &[u8]) -> Option<usize> {
+        if data.is_empty() || data.len() > 16 * 1024 * 1024 || !plausible(orig_buf) {
+            return None;
+        }
+        if !crate::live_ptrs::is_readable(orig_buf, 0x40) {
+            return None;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return None;
+        }
+        let raw_stride = (core::ptr::read_unaligned((orig_buf + SGA_BUF_STRIDE) as *const u16) & 0x0FFF) as u32;
+        let stride = if raw_stride == 0 { 4 } else { raw_stride };
+        let bind = core::ptr::read_unaligned((orig_buf + SGA_BUF_FLAGS) as *const u16) as u32;
+        let tf = core::ptr::read_unaligned((orig_buf + SGA_BUF_TYPE_FMT) as *const u16);
+        let fmt = ((tf >> 7) & 0x7F) as u8;
+        let elem_count = ((data.len() as u32) + stride - 1) / stride;
+        let mut arg = CallCreateRawBufArg {
+            create_addr: base + SGA_CREATE_BUFFER_RVA,
+            elem_count,
+            stride,
+            bind: if bind == 0 { 8 } else { bind },
+            fmt,
+            init: SgaBufferInitData::for_src(data.as_ptr(), data.len()),
+            out_buf: 0,
+        };
+        if call_guarded(thunk_create_raw_buf, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            viper::log!(
+                "model-replacement: create_sga_buffer_like faulted orig={orig_buf:#x} ec={elem_count} st={stride} bind={bind:#x} tf={tf:#x} fmt={fmt:#x}"
+            );
+            return None;
+        }
+        let buf = arg.out_buf;
+        if !plausible(buf) || !crate::live_ptrs::is_readable(buf, 0x40) {
+            return None;
+        }
+        let new_view = core::ptr::read_unaligned((buf + SGA_BUF_VIEW) as *const usize);
+        let new_gpu = core::ptr::read_unaligned((buf + SGA_BUF_GPU_ADDR) as *const u64);
+        let new_tf = core::ptr::read_unaligned((buf + SGA_BUF_TYPE_FMT) as *const u16);
+        if !plausible(new_view) || new_gpu == 0 {
+            viper::log!(
+                "model-replacement: create_sga_buffer_like incomplete orig={orig_buf:#x} new={buf:#x} view={new_view:#x} gpu={new_gpu:#x} tf={tf:#x}->{new_tf:#x}"
+            );
+            let _ = deferred_delete_sga_buffer(buf);
+            return None;
+        }
+        Some(buf)
+    }
+
     pub unsafe fn create_skin_remap_sga_buffer(data: &[u16]) -> Option<usize> {
         if data.is_empty() || data.len() > 65536 {
             return None;
@@ -1579,6 +1660,19 @@ pub unsafe fn flush_sga_buffer(sga_buf: usize, label: &str) -> FlushOutcome {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn flush_sga_buffer(_sga_buf: usize, _label: &str) -> FlushOutcome {
     FlushOutcome::default()
+}
+
+/// Allocates and uploads a private RAGE9 `sgaBuffer*` cloning `(stride, bind, fmt)` from
+/// `orig_buf` via `sga::CreateBuffer` (`0x140AD0AD0`), leaving the shared streamed buffer
+/// 100% untouched for all other peds in the world.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn create_sga_buffer_like(orig_buf: usize, data: &[u8]) -> Option<usize> {
+    win64::create_sga_buffer_like(orig_buf, data)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn create_sga_buffer_like(_orig_buf: usize, _data: &[u8]) -> Option<usize> {
+    None
 }
 
 /// Allocates and uploads a fresh native RAGE9 `R16_UINT` `sgaBuffer*` for `RD_SKIN_REMAP_BUF`

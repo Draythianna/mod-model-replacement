@@ -383,7 +383,7 @@ pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
 /// - The instant `CPedRenderData` is rebuilt with fresh `grmShaderGroup*` allocations,
 ///   `*(entry + 0x38) != expected_orig_sg_hd`, immediately disabling stale LOD pinning and SG
 ///   borrowing before the next watchdog tick even runs!
-static PACK_SG_MAP: [[AtomicUsize; 3]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; PACK_SLOTS];
+static PACK_SG_MAP: [[AtomicUsize; 4]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS];
 static PACK_SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Independent avatar-swap / body-pack same-ped material lender `(CPedDrawHandler*, expected_rd*,
@@ -431,6 +431,24 @@ fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
 /// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
 /// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
 pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[inline]
+pub fn match_pack_comp_override_with_drw(
+    hd_drw: usize,
+    hd_sg: usize,
+    entries: &[(usize, usize, usize, usize)],
+) -> Option<(usize, usize)> {
+    if hd_drw == 0 || hd_sg == 0 {
+        return None;
+    }
+    for &(drw, orig_sg, target_sg, cloned_drw) in entries {
+        if drw == hd_drw && orig_sg == hd_sg {
+            return Some((target_sg, cloned_drw));
+        }
+    }
+    None
+}
 
 /// Pure decision helper for `get_comp_hook`'s pack LOD-0 pinning & borrowed-SG override:
 /// returns `Some(target_sg_or_zero)` iff `entry`'s live `(hd_drw, hd_sg)` matches an active entry.
@@ -600,7 +618,11 @@ unsafe extern "C" fn get_comp_hook(
             for slot in &PACK_SG_MAP[..pn] {
                 if slot[0].load(Relaxed) == hd_drw && slot[1].load(Relaxed) == hd_sg {
                     let target_sg = slot[2].load(Relaxed);
+                    let cloned_drw = slot[3].load(Relaxed);
                     let r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
+                    if cloned_drw != 0 && !out_drw.is_null() {
+                        unsafe { *out_drw = cloned_drw };
+                    }
                     if target_sg != 0 && !out_sg.is_null() {
                         unsafe { *out_sg = target_sg };
                         if viper::debug::enabled() {
@@ -1237,6 +1259,21 @@ pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
         PACK_SG_MAP[i][0].store(drw, Relaxed);
         PACK_SG_MAP[i][1].store(orig_sg, Relaxed);
         PACK_SG_MAP[i][2].store(target_sg, Relaxed);
+        PACK_SG_MAP[i][3].store(0, Relaxed);
+    }
+    PACK_SG_MAP_COUNT.store(n, Ordering::Release);
+}
+
+/// Like [`set_pack_sg_map`], additionally substituting `*out_drw = cloned_drw` when
+/// `cloned_drw != 0` so a per-ped cloned `rmcDrawable` draws strictly for the target ped without
+/// ever mutating the shared streamed drawable used by nearby NPCs!
+pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
+    let n = entries.len().min(PACK_SLOTS);
+    for (i, &(drw, orig_sg, target_sg, cloned_drw)) in entries.iter().take(n).enumerate() {
+        PACK_SG_MAP[i][0].store(drw, Relaxed);
+        PACK_SG_MAP[i][1].store(orig_sg, Relaxed);
+        PACK_SG_MAP[i][2].store(target_sg, Relaxed);
+        PACK_SG_MAP[i][3].store(cloned_drw, Relaxed);
     }
     PACK_SG_MAP_COUNT.store(n, Ordering::Release);
 }
@@ -1368,5 +1405,23 @@ mod tests {
         assert_eq!(match_pack_comp_override(0x1000_1000, 0, &entries), None);
         // Secondary `0x127E_25E2` overlay/mask hash from `SETTER_RVA` (`0x140293ce4`) must be zeroed.
         assert!(HASH_ZERO_OVERLAYS.contains(&0x127E_25E2));
+    }
+
+    #[test]
+    fn match_pack_comp_override_with_drw_isolates_cloned_drawable_to_target_ped_sg() {
+        let shared_drw = 0x1_3000_0000;
+        let lucia_sg = 0x1_3780_0140;
+        let npc_sg = 0x1_3780_9990;
+        let cloned_drw = 0x2_0000_1000;
+        let entries = [(shared_drw, lucia_sg, 0, cloned_drw)];
+        assert_eq!(
+            match_pack_comp_override_with_drw(shared_drw, lucia_sg, &entries),
+            Some((0, cloned_drw))
+        );
+        // Nearby female NPC sharing `shared_drw` has a different `CPedRenderData` SG -> None!
+        assert_eq!(
+            match_pack_comp_override_with_drw(shared_drw, npc_sg, &entries),
+            None
+        );
     }
 }

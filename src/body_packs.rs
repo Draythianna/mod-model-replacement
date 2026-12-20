@@ -1209,8 +1209,7 @@ const NECK_PACK_RADIUS_FACTOR: f32 = 1.8;
 /// The pack's top ring: open-edge vertices within this height of the highest one (m).
 const NECK_RING_BAND: f32 = 0.015;
 /// A ring vertex further than this from its retail target means the meshes don't match: no snap.
-/// (bobinson's 0.2.5 pack was refused at 4 cm.)
-const NECK_MAX_MOVE: f32 = 0.08;
+const NECK_MAX_MOVE: f32 = 0.10;
 /// Pack vertices below the ring follow it with a linear falloff over at least this height (m),
 /// and over 1.5x the largest move when that is more, so a bigger snap doesn't stretch one row.
 const NECK_BLEND: f32 = 0.04;
@@ -2758,6 +2757,246 @@ struct LoadedPackAssets {
     held_dicts: bool,
 }
 
+/// 16-byte-aligned fixed-size heap buffer for cloned RAGE9 drawable structs (safe for SSE `movaps`).
+#[repr(C, align(16))]
+struct AlignedBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> AlignedBuf<N> {
+    fn zeroed() -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::new(Self([0u8; N]))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    #[inline]
+    unsafe fn write_val<T: Copy>(&mut self, off: usize, val: T) {
+        if off + core::mem::size_of::<T>() <= N {
+            core::ptr::write_unaligned(self.0.as_mut_ptr().add(off) as *mut T, val);
+        }
+    }
+}
+
+/// Per-ped private clone of a host `rmcDrawable -> grmLod -> grmModel -> grmGeometry ->
+/// (grcVertexBuffer + VCL + grmMeshletData + m_BoneIds + m_AABBs + m_ShaderIdx)` chain backed by
+/// native `sga::CreateBuffer` (`0x140AD0AD0`) GPU buffers.
+///
+/// Returned exclusively for the target ped inside `ped_tex::get_comp_hook` (`*out_drw = drw_ptr`)
+/// so the game's shared streamed `rmcDrawable` / `grcVertexBuffer` / `MeshletData` / `m_BoneIds`
+/// remain 100% untouched for all nearby NPCs!
+struct ClonedHostDrawable {
+    comp_idx: usize,
+    drw: alloc::boxed::Box<AlignedBuf<0x100>>,
+    _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
+    _model_arr: alloc::boxed::Box<[usize; 1]>,
+    _model: alloc::boxed::Box<AlignedBuf<0x48>>,
+    _geom_arr: alloc::boxed::Box<[usize; 1]>,
+    _geom: alloc::boxed::Box<AlignedBuf<0x80>>,
+    _vb: alloc::boxed::Box<AlignedBuf<0x80>>,
+    _vcl: alloc::boxed::Box<AlignedBuf<0x180>>,
+    _md: alloc::boxed::Box<AlignedBuf<0x20>>,
+    _aabbs: alloc::boxed::Box<AlignedBuf<0x40>>,
+    shader_idx: alloc::boxed::Box<[u16; 1]>,
+    _bone_ids: alloc::boxed::Box<[u32]>,
+    new_vb_sga: usize,
+    new_md_sga: usize,
+}
+
+impl ClonedHostDrawable {
+    #[inline]
+    fn drw_ptr(&self) -> usize {
+        self.drw.as_ptr()
+    }
+
+    fn set_shader_idx(&mut self, sh: u16) {
+        self.shader_idx[0] = sh;
+    }
+
+    fn set_bucket_masks(&mut self, bmask: [u32; 4]) {
+        unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
+    }
+
+    /// Attempts to build a fully isolated per-ped drawable clone for `cand`.
+    /// Returns `None` (without mutating anything) if `sga::CreateBuffer` is unavailable or fails.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        comp_idx: usize,
+        orig_drw: usize,
+        orig_model: usize,
+        orig_geom: usize,
+        orig_vb: usize,
+        orig_vcl: usize,
+        orig_md: usize,
+        orig_md_buf: usize,
+        vb_bytes: &[u8],
+        vb_offsets: &[u32; 52],
+        vb_vert_count: u32,
+        md_words: &[u32],
+        md_hdr: u64,
+        bone_ids: &[u32],
+        sym_lo: [f32; 3],
+        sym_hi: [f32; 3],
+    ) -> Option<Self> {
+        if !plausible(orig_drw)
+            || !plausible(orig_model)
+            || !plausible(orig_geom)
+            || !plausible(orig_vb)
+            || !plausible(orig_vcl)
+            || !plausible(orig_md)
+            || !plausible(orig_md_buf)
+            || !readable(orig_drw, 0x100)
+            || !readable(orig_model, 0x48)
+            || !readable(orig_geom, 0x80)
+            || !readable(orig_vb, 0x80)
+            || !readable(orig_vcl, 0x180)
+            || !readable(orig_md, 0x20)
+        {
+            return None;
+        }
+        let orig_lod0 = try_read::<usize>(orig_drw + nm::DRAWABLE_LODS)?;
+        if !plausible(orig_lod0) || !readable(orig_lod0, 0x20) {
+            return None;
+        }
+
+        let md_bytes = unsafe {
+            core::slice::from_raw_parts(md_words.as_ptr() as *const u8, md_words.len() * 4)
+        };
+        let new_vb_sga = unsafe { sga_flush::create_sga_buffer_like(orig_vb, vb_bytes) }?;
+        let new_md_sga = match unsafe { sga_flush::create_sga_buffer_like(orig_md_buf, md_bytes) } {
+            Some(b) => b,
+            None => {
+                unsafe { let _ = sga_flush::deferred_delete_sga_buffer(new_vb_sga); }
+                return None;
+            }
+        };
+
+        // Clone VCL and patch channel offsets + vertex count.
+        let mut vcl = AlignedBuf::<0x180>::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(orig_vcl as *const u8, vcl.0.as_mut_ptr(), 0x180) };
+        let orig_vcl_cnt = try_read::<u32>(orig_vcl + nm::VCL_VERT_COUNT).unwrap_or(0);
+        for (ch, &off) in vb_offsets.iter().enumerate() {
+            if off != 0 {
+                unsafe { vcl.write_val(nm::VCL_OFFSETS + ch * 4, off) };
+            }
+        }
+        unsafe {
+            vcl.write_val(
+                nm::VCL_VERT_COUNT,
+                (vb_vert_count << 10) | (orig_vcl_cnt & 0x3FF),
+            );
+        }
+
+        // Clone grcVertexBuffer: [0..0x40] from new_vb_sga, [0x40..0x80] from orig_vb, +0x40 = cloned VCL.
+        let mut vb = AlignedBuf::<0x80>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_vb as *const u8, vb.0.as_mut_ptr(), 0x80);
+            core::ptr::copy_nonoverlapping(new_vb_sga as *const u8, vb.0.as_mut_ptr(), 0x40);
+            vb.write_val(nm::VB_CHANNEL_LAYOUT, vcl.as_ptr());
+        }
+
+        // Clone grmMeshletData: +0x00 = new_md_sga, +0x08 = md_hdr.
+        let mut md = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_md as *const u8, md.0.as_mut_ptr(), 0x20);
+            md.write_val(nm::MD_BUFFER, new_md_sga);
+            md.write_val(nm::MD_HEADER, md_hdr);
+        }
+
+        // Clone grmGeometry: +GEOM_VB = cloned vb, +GEOM_MESHLET = cloned md.
+        let mut geom = AlignedBuf::<0x80>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_geom as *const u8, geom.0.as_mut_ptr(), 0x80);
+            geom.write_val(nm::GEOM_VB, vb.as_ptr());
+            geom.write_val(nm::GEOM_MESHLET, md.as_ptr());
+        }
+        let geom_arr = alloc::boxed::Box::new([geom.as_ptr()]);
+
+        // Clone expanded AABB, shader index, and bone palette.
+        let mut aabbs = AlignedBuf::<0x40>::zeroed();
+        let (omin, omax) = try_read::<usize>(orig_model + MODEL_AABBS)
+            .filter(|&p| plausible(p) && readable(p, 32))
+            .and_then(|p| Some((try_read::<[f32; 4]>(p)?, try_read::<[f32; 4]>(p + 16)?)))
+            .unwrap_or(([-1.0, -1.0, -1.0, 0.0], [1.0, 1.0, 1.0, 0.0]));
+        let (nmin, nmax) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
+            .unwrap_or(([sym_lo[0], sym_lo[1], sym_lo[2], 0.0], [sym_hi[0], sym_hi[1], sym_hi[2], 0.0]));
+        unsafe {
+            aabbs.write_val(0, nmin);
+            aabbs.write_val(16, nmax);
+        }
+
+        let orig_sh = drawable_first_shader_index(orig_drw).unwrap_or(0);
+        let shader_idx = alloc::boxed::Box::new([orig_sh]);
+        let bone_ids_box: alloc::boxed::Box<[u32]> = bone_ids.to_vec().into_boxed_slice();
+
+        // Clone grmModel: 1 geom, private AABBs, private shader index, private bone palette.
+        let mut model = AlignedBuf::<0x48>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_model as *const u8, model.0.as_mut_ptr(), 0x48);
+            model.write_val(nm::MODEL_GEOMS, geom_arr.as_ptr() as usize);
+            model.write_val(nm::MODEL_GEOM_COUNT, 1u16);
+            model.write_val(MODEL_AABBS, aabbs.as_ptr());
+            model.write_val(nm::MODEL_SHADER_IDX, shader_idx.as_ptr() as usize);
+            if !bone_ids_box.is_empty() {
+                model.write_val(MODEL_BONE_PALETTE, bone_ids_box.as_ptr() as usize);
+                model.write_val(nm::MODEL_MATRIX_COUNT, bone_ids_box.len() as u16);
+            }
+        }
+        let model_arr = alloc::boxed::Box::new([model.as_ptr()]);
+
+        // Clone grmLod: 1 model.
+        let mut lod0 = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_lod0 as *const u8, lod0.0.as_mut_ptr(), 0x20);
+            lod0.write_val(nm::LOD_MODELS, model_arr.as_ptr() as usize);
+            lod0.write_val(nm::LOD_COUNT, 1u16);
+        }
+
+        // Clone rmcDrawable: point all 4 LOD slots to cloned lod0 and expand cull bounds.
+        let mut drw = AlignedBuf::<0x100>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_drw as *const u8, drw.0.as_mut_ptr(), 0x100);
+            for l in 0..4usize {
+                drw.write_val(nm::DRAWABLE_LODS + l * 8, lod0.as_ptr());
+            }
+        }
+        if let (Some(osph), Some(dmin), Some(dmax)) = (
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_CULL_SPHERE),
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_BOX_MIN),
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_BOX_MAX),
+        ) {
+            if let Some((nsph, nmin, nmax)) =
+                compute_expanded_drawable_bounds(osph, dmin, dmax, sym_lo, sym_hi)
+            {
+                unsafe {
+                    drw.write_val(DRAWABLE_CULL_SPHERE, nsph);
+                    drw.write_val(DRAWABLE_BOX_MIN, nmin);
+                    drw.write_val(DRAWABLE_BOX_MAX, nmax);
+                }
+            }
+        }
+
+        Some(Self {
+            comp_idx,
+            drw,
+            _lod0: lod0,
+            _model_arr: model_arr,
+            _model: model,
+            _geom_arr: geom_arr,
+            _geom: geom,
+            _vb: vb,
+            _vcl: vcl,
+            _md: md,
+            _aabbs: aabbs,
+            shader_idx,
+            _bone_ids: bone_ids_box,
+            new_vb_sga,
+            new_md_sga,
+        })
+    }
+}
+
 struct PedPackSwap {
     ped_addr: usize,
     dh: usize,
@@ -2765,6 +3004,7 @@ struct PedPackSwap {
     entries_ptr: usize,
     hosts: Vec<usize>,
     parts: Vec<HostPatch>,
+    cloned_drws: Vec<ClonedHostDrawable>,
     host_sgs: Vec<usize>,
     extra_hashes: Vec<u32>,
     sga_bufs: Vec<(usize, &'static str)>,
@@ -2824,13 +3064,15 @@ struct PedPackSwap {
 
 impl PedPackSwap {
     fn is_live(&self) -> bool {
-        !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+        (!self.parts.is_empty() || !self.cloned_drws.is_empty())
+            && self.parts.iter().all(HostPatch::live)
     }
 
     /// [`Self::is_live`] without system calls while the render data and outfit are unchanged.
     fn is_live_fast(&self, cur_dh: usize, outfit_unchanged: bool) -> bool {
         if outfit_unchanged && self.is_same_render_data(cur_dh) {
-            !self.parts.is_empty() && self.parts.iter().all(HostPatch::live_plain)
+            (!self.parts.is_empty() || !self.cloned_drws.is_empty())
+                && self.parts.iter().all(HostPatch::live_plain)
         } else {
             self.is_live()
         }
@@ -2864,6 +3106,12 @@ impl PedPackSwap {
                 ped_tex::clear_pack_sg(sg);
             }
             self.used_ped_tex_hooks = false;
+        }
+        for c in self.cloned_drws.drain(..) {
+            unsafe {
+                let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
+                let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
+            }
         }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
         let same_rd = self.is_same_render_data(cur_dh);
@@ -3694,14 +3942,17 @@ fn install_pack_on_ped(
         if let Some(nb) = neck_bind {
             let axis = [nb[0], nb[1]];
             let neck_z = nb[2];
-            let any_skin = kept_head_geoms.iter().any(|g| g.6);
-            // Open edge loops of the kept head's skin mesh; if the retail head's bottom neck is
-            // closed/capped (no open loop near neck_z), extract its lower-neck cross-section ring!
+            // Open edge loops of ALL substantial kept head meshes (`n >= 500`, so Lucia's 8983v
+            // head+neck mesh `c[2]` is never skipped even if `skin` heuristic is false!).
+            // If no open neck loop is found, run `retail_neck_cross_section_loop` ONLY on
+            // geometries whose `gz_min <= neck_z + 0.06` so upper-face/eyelid meshes (e.g.
+            // `c3.g0` at `z=0.518..0.559`) never hijack the neck seam!
             let mut loops: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
-            let mut all_retail_pts: Vec<[f32; 3]> = Vec::new();
+            let mut neck_reaching_pts: Vec<[f32; 3]> = Vec::new();
             let mut geom_diag: Vec<String> = Vec::new();
+            let has_large_head = kept_head_geoms.iter().any(|g| g.4 >= 500);
             for &(comp_idx, geom_idx, vb, off0, n, md_buf, skin) in &kept_head_geoms {
-                if any_skin && !skin {
+                if has_large_head && n < 500 {
                     continue;
                 }
                 let mut gz_min = f32::MAX;
@@ -3723,7 +3974,9 @@ fn install_pack_on_ped(
                     "c{comp_idx}.g{geom_idx}({n}v,skin={},z={gz_min:.3}..{gz_max:.3})",
                     skin as u8
                 ));
-                all_retail_pts.extend_from_slice(&retail);
+                if gz_min <= neck_z + 0.06 {
+                    neck_reaching_pts.extend_from_slice(&retail);
+                }
                 let md_cpu = try_read::<usize>(md_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
                 let md_words = try_read::<u32>(md_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
                 if !plausible(md_cpu) || md_words == 0 || md_words > 4_000_000 || !readable(md_cpu, md_words * 4) {
@@ -3751,15 +4004,14 @@ fn install_pack_on_ped(
             let (best_loop, loop_zmin, loop_cov, used_cap_fallback) =
                 match pick_neck_loop(loops, axis, neck_z) {
                     Some((l, z, c)) => (l, z, c, false),
-                    None => match retail_neck_cross_section_loop(&all_retail_pts, axis, neck_z) {
+                    None => match retail_neck_cross_section_loop(&neck_reaching_pts, axis, neck_z) {
                         Some((l, z, c)) => (l, z, c, true),
                         None => (Vec::new(), 0.0, 0.0, false),
                     },
                 };
             viper::log!(
-                "body_packs: neck seam: retail head {} open loop(s) from {} mesh(es) [{}]; chosen({}): {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3}) [loops: {}]",
+                "body_packs: neck seam: retail head {} open loop(s) from [{}]; chosen({}): {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3}) [loops: {}]",
                 n_loops,
-                if any_skin { "skin" } else { "all head" },
                 geom_diag.join(" "),
                 if used_cap_fallback { "closed_cap_section" } else { "open_loop" },
                 best_loop.len(),
@@ -4211,8 +4463,10 @@ fn install_pack_on_ped(
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
 
-    // 5. Write VBs, meshlets, MODEL_GEOM_COUNT=1, frustum bounds, & exact non-colliding `pmaps`!
+    // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
+    //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer fails.
     let mut parts: Vec<HostPatch> = Vec::new();
+    let mut cloned_drws: Vec<ClonedHostDrawable> = Vec::new();
     let mut hosts_used: Vec<usize> = Vec::new();
     let mut sgs_all: Vec<usize> = Vec::new();
     let mut sga_bufs: Vec<(usize, &'static str)> = Vec::new();
@@ -4263,115 +4517,147 @@ fn install_pack_on_ped(
         let head_n = b.vb.bytes.len().min(64);
         installed_vb_head[..head_n].copy_from_slice(&b.vb.bytes[..head_n]);
 
-        let patch = HostPatch {
-            vb_cpu: cand.gd.vb_gpu_addr,
-            vb_backup: unsafe {
-                core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
-            }
-            .to_vec(),
-            md_cpu,
-            md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
-            vcl: cand.vcl,
-            vcl_offsets,
-            vcl_count,
-            meshlet_data: cand.gd.meshlet_data,
-            md_header: cand.gd.meshlet_header,
-            model: cand.model,
-            orig_geom_count,
-            installed_header: b.md_hdr,
-            installed_vb_head,
-        };
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                b.vb.bytes.as_ptr(),
-                cand.gd.vb_gpu_addr as *mut u8,
-                b.vb.bytes.len(),
-            );
-            core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
-        }
-        let mut vcl_ok = true;
-        for ch in 0..52 {
-            if b.vb.channel_offsets[ch] != 0 {
-                vcl_ok &= try_write(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
-            }
-        }
-        vcl_ok &= try_write(
-            cand.vcl + nm::VCL_VERT_COUNT,
-            (b.vb.vert_count << 10) | (vcl_count & 0x3FF),
-        );
-        let md_ok = try_write(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
-        if orig_geom_count > 1 {
-            let _ = try_write(cand.model + nm::MODEL_GEOM_COUNT, 1u16);
-        }
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
+        let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
+        let cloned_opt = ClonedHostDrawable::build(
+            cand.idx,
+            cand.drw,
+            cand.model,
+            cand.gd.geom,
+            cand.gd.vb,
+            cand.vcl,
+            cand.gd.meshlet_data,
+            cand.gd.meshlet_buf,
+            &b.vb.bytes,
+            &b.vb.channel_offsets,
+            b.vb.vert_count,
+            &b.md_words,
+            b.md_hdr,
+            eff_bone_ids,
+            sym_lo,
+            sym_hi,
+        );
+        let is_cloned = cloned_opt.is_some();
 
-        // Expand drawable & model frustum bounds!
-        let mut drw_b = false;
-        if !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw) {
-            if let (Some(osph), Some(omin), Some(omax)) = (
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE),
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN),
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX),
-            ) {
-                if let Some((nsph, nmin, nmax)) =
-                    compute_expanded_drawable_bounds(osph, omin, omax, sym_lo, sym_hi)
-                {
-                    let mut bak = [0.0f32; 12];
-                    bak[0..4].copy_from_slice(&osph);
-                    bak[4..8].copy_from_slice(&omin);
-                    bak[8..12].copy_from_slice(&omax);
-                    if try_write(cand.drw + DRAWABLE_CULL_SPHERE, nsph)
-                        && try_write(cand.drw + DRAWABLE_BOX_MIN, nmin)
-                        && try_write(cand.drw + DRAWABLE_BOX_MAX, nmax)
-                    {
-                        saved_drw_bounds.push((cand.drw, bak));
-                        drw_b = true;
-                    }
+        let (vcl_ok, md_ok, mut drw_b, mut maabbs);
+        if let Some(cloned) = cloned_opt {
+            cloned_drws.push(cloned);
+            vcl_ok = true;
+            md_ok = true;
+            drw_b = true;
+            maabbs = 1;
+        } else {
+            let patch = HostPatch {
+                vb_cpu: cand.gd.vb_gpu_addr,
+                vb_backup: unsafe {
+                    core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
                 }
-            }
-        }
-        let mut maabbs = 0usize;
-        if let Some(aabbs_ptr) = try_read::<usize>(cand.model + MODEL_AABBS) {
-            let n_aabbs = if orig_geom_count > 1 {
-                (orig_geom_count as usize + 1).min(32)
-            } else {
-                1
+                .to_vec(),
+                md_cpu,
+                md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
+                vcl: cand.vcl,
+                vcl_offsets,
+                vcl_count,
+                meshlet_data: cand.gd.meshlet_data,
+                md_header: cand.gd.meshlet_header,
+                model: cand.model,
+                orig_geom_count,
+                installed_header: b.md_hdr,
+                installed_vb_head,
             };
-            if plausible(aabbs_ptr) && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr) {
-                let mut orig_list = Vec::with_capacity(n_aabbs);
-                let mut new_list = Vec::with_capacity(n_aabbs);
-                let mut ok = true;
-                for ai in 0..n_aabbs {
-                    let (Some(omin), Some(omax)) = (
-                        try_read::<[f32; 4]>(aabbs_ptr + ai * 32),
-                        try_read::<[f32; 4]>(aabbs_ptr + ai * 32 + 16),
-                    ) else {
-                        ok = false;
-                        break;
-                    };
-                    if let Some((nmin, nmax)) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi) {
-                        let mut raw = [0.0f32; 8];
-                        raw[0..4].copy_from_slice(&omin);
-                        raw[4..8].copy_from_slice(&omax);
-                        orig_list.push(raw);
-                        new_list.push((nmin, nmax));
-                    } else {
-                        ok = false;
-                        break;
-                    }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    b.vb.bytes.as_ptr(),
+                    cand.gd.vb_gpu_addr as *mut u8,
+                    b.vb.bytes.len(),
+                );
+                core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
+            }
+            let mut v_ok = true;
+            for ch in 0..52 {
+                if b.vb.channel_offsets[ch] != 0 {
+                    v_ok &= try_write(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
                 }
-                if ok && !new_list.is_empty() {
-                    let mut wrote = true;
-                    for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
-                        wrote &= try_write(aabbs_ptr + ai * 32, nmin);
-                        wrote &= try_write(aabbs_ptr + ai * 32 + 16, nmax);
-                    }
-                    if wrote {
-                        maabbs = new_list.len();
-                        saved_model_aabbs.push((aabbs_ptr, orig_list));
+            }
+            v_ok &= try_write(
+                cand.vcl + nm::VCL_VERT_COUNT,
+                (b.vb.vert_count << 10) | (vcl_count & 0x3FF),
+            );
+            vcl_ok = v_ok;
+            md_ok = try_write(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
+            if orig_geom_count > 1 {
+                let _ = try_write(cand.model + nm::MODEL_GEOM_COUNT, 1u16);
+            }
+
+            // Expand drawable & model frustum bounds!
+            drw_b = false;
+            if !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw) {
+                if let (Some(osph), Some(omin), Some(omax)) = (
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE),
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN),
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX),
+                ) {
+                    if let Some((nsph, nmin, nmax)) =
+                        compute_expanded_drawable_bounds(osph, omin, omax, sym_lo, sym_hi)
+                    {
+                        let mut bak = [0.0f32; 12];
+                        bak[0..4].copy_from_slice(&osph);
+                        bak[4..8].copy_from_slice(&omin);
+                        bak[8..12].copy_from_slice(&omax);
+                        if try_write(cand.drw + DRAWABLE_CULL_SPHERE, nsph)
+                            && try_write(cand.drw + DRAWABLE_BOX_MIN, nmin)
+                            && try_write(cand.drw + DRAWABLE_BOX_MAX, nmax)
+                        {
+                            saved_drw_bounds.push((cand.drw, bak));
+                            drw_b = true;
+                        }
                     }
                 }
             }
+            maabbs = 0usize;
+            if let Some(aabbs_ptr) = try_read::<usize>(cand.model + MODEL_AABBS) {
+                let n_aabbs = if orig_geom_count > 1 {
+                    (orig_geom_count as usize + 1).min(32)
+                } else {
+                    1
+                };
+                if plausible(aabbs_ptr) && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr) {
+                    let mut orig_list = Vec::with_capacity(n_aabbs);
+                    let mut new_list = Vec::with_capacity(n_aabbs);
+                    let mut ok = true;
+                    for ai in 0..n_aabbs {
+                        let (Some(omin), Some(omax)) = (
+                            try_read::<[f32; 4]>(aabbs_ptr + ai * 32),
+                            try_read::<[f32; 4]>(aabbs_ptr + ai * 32 + 16),
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some((nmin, nmax)) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi) {
+                            let mut raw = [0.0f32; 8];
+                            raw[0..4].copy_from_slice(&omin);
+                            raw[4..8].copy_from_slice(&omax);
+                            orig_list.push(raw);
+                            new_list.push((nmin, nmax));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !new_list.is_empty() {
+                        let mut wrote = true;
+                        for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
+                            wrote &= try_write(aabbs_ptr + ai * 32, nmin);
+                            wrote &= try_write(aabbs_ptr + ai * 32 + 16, nmax);
+                        }
+                        if wrote {
+                            maabbs = new_list.len();
+                            saved_model_aabbs.push((aabbs_ptr, orig_list));
+                        }
+                    }
+                }
+            }
+            parts.push(patch);
         }
 
         // Patch exact non-colliding `own_palette` + cached `pmaps` ONLY when `part_merged_pal`
@@ -4434,7 +4720,20 @@ fn install_pack_on_ped(
                             }
                         }
                     }
-                    if pmaps_written > 0 && readable(pal_ptr, merged.len() * 4) {
+                    if is_cloned && pmaps_written > 0 {
+                        // Cloned drawable already owns its private `m_BoneIds` palette; do NOT
+                        // mutate the shared `cand.model::m_BoneIds`! Still record per-ped `pmaps`
+                        // backup so restore reverts `dh`'s pmaps cleanly.
+                        saved_palettes.push(SavedModelPalette {
+                            pal_ptr: 0,
+                            orig_ids: Vec::new(),
+                            orig_u16: Vec::new(),
+                            merged_u16: Vec::new(),
+                            pmaps: pmap_backups,
+                            comp_idx: cand.idx,
+                        });
+                        pal_tag = "own_pal_cloned";
+                    } else if pmaps_written > 0 && readable(pal_ptr, merged.len() * 4) {
                         let mut orig_ids = Vec::with_capacity(merged.len());
                         for k in 0..merged.len() {
                             orig_ids.push(try_read::<u32>(pal_ptr + k * 4).unwrap_or(0));
@@ -4479,11 +4778,13 @@ fn install_pack_on_ped(
             None
         };
 
-        if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
-            sga_bufs.push((cand.gd.vb, "vb"));
-        }
-        if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
-            sga_bufs.push((cand.gd.meshlet_buf, "md"));
+        if !is_cloned {
+            if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
+                sga_bufs.push((cand.gd.vb, "vb"));
+            }
+            if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
+                sga_bufs.push((cand.gd.meshlet_buf, "md"));
+            }
         }
 
         part_diag_meta.push((
@@ -4506,7 +4807,6 @@ fn install_pack_on_ped(
             spec_idx,
         ));
 
-        parts.push(patch);
         hosts_used.push(cand.idx);
         swapped_verts += b.order_len;
         swapped_tris += b.tris;
@@ -4711,10 +5011,10 @@ fn install_pack_on_ped(
             None
         }
     });
-    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)`: handled purely inside
-    // `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG substitution with Frame-0 rebuild safety)
-    // so `CPedRenderData`'s `COMP_SG_HD/MID/LOW` and `COMP_DRW_MID/LOW` are NEVER mutated!
-    let mut pack_sg_overrides: Vec<(usize, usize, usize)> = Vec::new();
+    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero)`: handled purely inside
+    // `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG + isolated cloned drawable substitution)
+    // so neither `CPedRenderData` nor shared streamed drawables used by nearby NPCs are mutated!
+    let mut pack_sg_overrides: Vec<(usize, usize, usize, usize)> = Vec::new();
     // `(dh, comp_idx, borrow_lender)`: every swapped host enters `mat_hook` to clear global
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
@@ -4740,6 +5040,8 @@ fn install_pack_on_ped(
             .map(|m| (m[0x0A], m[0x0B]))
             .unwrap_or((0, 0));
 
+        let cloned_idx = cloned_drws.iter().position(|c| c.comp_idx == cand.idx);
+        let cloned_drw_ptr = cloned_idx.map(|ci| cloned_drws[ci].drw_ptr()).unwrap_or(0);
         let mut borrowed = false;
         if let Some(l) = lender {
             if body_pack_should_borrow(
@@ -4750,16 +5052,25 @@ fn install_pack_on_ped(
                 cand.has_skin,
                 &l,
             ) {
-                saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, l.diff_sh));
-                if let Some(lb) = lender_bmask {
-                    if lb[0] != 0 && own_bmask != lb && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw) {
-                        if try_write(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lb) {
-                            saved_bucket_masks.push((cand.drw, own_bmask));
+                if let Some(ci) = cloned_idx {
+                    cloned_drws[ci].set_shader_idx(l.diff_sh);
+                    if let Some(lb) = lender_bmask {
+                        if lb[0] != 0 {
+                            cloned_drws[ci].set_bucket_masks(lb);
+                        }
+                    }
+                } else {
+                    saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, l.diff_sh));
+                    if let Some(lb) = lender_bmask {
+                        if lb[0] != 0 && own_bmask != lb && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw) {
+                            if try_write(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lb) {
+                                saved_bucket_masks.push((cand.drw, own_bmask));
+                            }
                         }
                     }
                 }
                 borrowed_sg_for_comp.push((cand.idx, l.sg));
-                pack_sg_overrides.push((cand.drw, hd_sg, l.sg));
+                pack_sg_overrides.push((cand.drw, hd_sg, l.sg, cloned_drw_ptr));
                 pack_mat_targets.push((dh, cand.idx, true));
                 if !sgs_all.contains(&l.sg) {
                     sgs_all.push(l.sg);
@@ -4770,11 +5081,15 @@ fn install_pack_on_ped(
         if !borrowed {
             // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` (target_sg = 0) and clear
             // global `0x822F6C34` via `mat_hook` without mutating `CPedRenderData`!
-            pack_sg_overrides.push((cand.drw, hd_sg, 0));
+            pack_sg_overrides.push((cand.drw, hd_sg, 0, cloned_drw_ptr));
             pack_mat_targets.push((dh, cand.idx, false));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
-                    saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, sh_idx));
+                    if let Some(ci) = cloned_idx {
+                        cloned_drws[ci].set_shader_idx(sh_idx);
+                    } else {
+                        saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, sh_idx));
+                    }
                 }
             }
         }
@@ -4895,7 +5210,7 @@ fn install_pack_on_ped(
 
     let used_ped_tex_hooks = match ped_tex::install() {
         Ok(()) => {
-            ped_tex::set_pack_sg_map(&pack_sg_overrides);
+            ped_tex::set_pack_sg_and_drw_map(&pack_sg_overrides);
             if let Some(lcomp) = mat_lender_comp {
                 ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
             } else if !pack_mat_targets.is_empty() {
@@ -5001,6 +5316,7 @@ fn install_pack_on_ped(
         entries_ptr,
         hosts: hosts_used,
         parts,
+        cloned_drws,
         host_sgs: sgs_all,
         extra_hashes,
         sga_bufs,
@@ -6515,6 +6831,33 @@ mod tests {
         assert!(aligned >= pseg);
         assert_eq!(sj[pseg][0], 1, "top ring primary bone must be SKEL_Neck0");
         assert!(sw[pseg][0] >= 0.80, "top ring SKEL_Neck0 weight={}", sw[pseg][0]);
+    }
+
+    #[test]
+    fn neck_cross_section_rejects_upper_face_only_mesh() {
+        use super::retail_neck_cross_section_loop;
+        // Reproduces Lucia `c3.g0` (`z=0.518..0.559`, 10+ cm above `neck_z=0.419`):
+        // Because `gz_min (0.518) > neck_z + 0.06 (0.479)`, upper-face vertices must not be fed
+        // into `retail_neck_cross_section_loop`, and even if called directly, vertices above
+        // `neck_z + 0.14` are ignored and `z=0.530` is rejected by `snap_neck_ring`'s max_move.
+        let axis = [0.0f32, 0.0276];
+        let neck_z = 0.4191f32;
+        let mut face_only = alloc::vec::Vec::new();
+        for k in 0..48 {
+            let a = (k as f32) * core::f32::consts::TAU / 48.0;
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let t = a / 64.0;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..64 {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            face_only.push([0.07 * c, -0.02 + 0.07 * s, 0.57]);
+        }
+        // Above `neck_z + 0.14` -> None!
+        assert!(retail_neck_cross_section_loop(&face_only, axis, neck_z).is_none());
     }
 
     #[test]
