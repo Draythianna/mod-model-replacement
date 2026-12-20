@@ -1657,16 +1657,19 @@ pub(crate) fn is_valid_neck_collar_bone(bid: u32) -> bool {
         || bid == joaat_lower("rb_r_collar")
 }
 
-/// Filters a decoded retail/vanilla 4-bone weight tuple strictly through
-/// [`is_valid_neck_collar_bone`], dropping helper/cloth/muscle/facial bones and re-normalizing
-/// the surviving neck/spine/clavicle weights to sum to `1.0`. Returns `None` if no valid
-/// neck-collar weight remains.
-pub(crate) fn filter_neck_collar_weights(raw: &[(u32, f32); 4]) -> Option<[(u32, f32); 4]> {
+/// Filters a decoded 4-bone weight tuple strictly to bones that exist in the live ped's skeleton
+/// (`is_in_skel(bid)`), re-normalizing the surviving weights to sum to `1.0`. Preserves real
+/// GTA VI neck/collar/trapezius bone hashes (e.g. `0x5b481bcd`, `0x593d2cf9`) from Lucia's/Jason's
+/// own vanilla body (`comp[6]`/`comp[4]`, `st20=4`) while rejecting zero/invalid bone IDs.
+pub(crate) fn filter_skeleton_weights<F: Fn(u32) -> bool>(
+    raw: &[(u32, f32); 4],
+    is_in_skel: F,
+) -> Option<[(u32, f32); 4]> {
     let mut out = [(0u32, 0.0f32); 4];
     let mut k_out = 0usize;
     let mut sum = 0.0f32;
     for &(bid, w) in raw {
-        if bid != 0 && w > 1e-4 && w.is_finite() && is_valid_neck_collar_bone(bid) {
+        if bid != 0 && w > 1e-4 && w.is_finite() && is_in_skel(bid) {
             if let Some(existing) = out[..k_out].iter_mut().find(|s| s.0 == bid) {
                 existing.1 += w;
             } else if k_out < 4 {
@@ -5360,19 +5363,24 @@ fn install_pack_on_ped(
                                 vi,
                                 &cand.stock_pal,
                             ) {
-                                // Strictly filter through `is_valid_neck_collar_bone` so helper,
-                                // muscle, or twist bones from `comp[6]`'s 199-bone palette are
-                                // never injected into `joint_ids` (re-normalizing valid neck,
-                                // spine, and clavicle weights to sum to 1.0).
-                                let Some(w) = filter_neck_collar_weights(&raw_w) else {
+                                // Validate decoded vanilla-body neck weights against the live ped's
+                                // actual skeleton (`skel`), preserving all of Lucia's/Jason's real
+                                // GTA VI neck/collar/trapezius/spine bone hashes while dropping any
+                                // invalid bone IDs.
+                                let Some(w) = filter_skeleton_weights(&raw_w, |bid| {
+                                    skeleton_bone_index(skel, bid).is_some()
+                                }) else {
                                     continue;
                                 };
                                 for &(bid, bw) in &w {
-                                    if bid != 0 && bw > 0.05 {
-                                        if !top_vanilla_bones.contains(&bid) && top_vanilla_bones.len() < 8 {
+                                    if bid != 0 && bw > 1e-4 {
+                                        if bw > 0.05 && !top_vanilla_bones.contains(&bid) && top_vanilla_bones.len() < 8 {
                                             top_vanilla_bones.push(bid);
                                         }
-                                        if !joint_ids.contains(&Some(bid)) && extra_bones_added < 6 {
+                                        if !joint_ids.contains(&Some(bid))
+                                            && extra_bones_added < 64
+                                            && asset_bone_ids.len() < 250
+                                        {
                                             if let Some(bi) = skeleton_bone_index(skel, bid) {
                                                 let bi_u = bi as usize;
                                                 joint_ids.push(Some(bid));
@@ -5732,6 +5740,8 @@ fn install_pack_on_ped(
                 None
             };
 
+            debug_assert_eq!(asset_bone_ids.len(), joint_ids.len());
+            debug_assert_eq!(targets.len(), joint_ids.len());
             let (part_joint_map, worst_cost) = if let Some(ref merged) = part_merged_pal {
                 let m: Vec<u16> = asset_bone_ids
                     .iter()
@@ -7084,17 +7094,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
-    /// `MatchHead` is micro-polished from `beta.19` `shot1.png` (`(0.80, [0.60, 0.77, 0.87])` ->
-    /// `(0.88, [0.63, 0.83, 0.96])`) to match Lucia's matte retail neck luminance and cool olive tone.
+    /// `MatchHead` sits right at `beta.19`'s sweet spot (`(0.82, [0.62, 0.78, 0.86])`) matching
+    /// Lucia's matte cool olive-beige retail neck without over-cooling or washing out.
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.88, [0.63, 0.83, 0.96]),
+            Self::MatchHead => (0.82, [0.62, 0.78, 0.86]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
-            Self::Cooler => (0.82, [0.58, 0.82, 1.00]),
-            Self::Warmer => (0.94, [0.71, 0.82, 0.86]),
-            Self::Lighter => (0.88, [0.72, 0.94, 1.08]),
-            Self::Darker => (0.88, [0.54, 0.71, 0.82]),
+            Self::Cooler => (0.78, [0.57, 0.77, 0.91]),
+            Self::Warmer => (0.88, [0.70, 0.77, 0.77]),
+            Self::Lighter => (0.82, [0.71, 0.89, 0.98]),
+            Self::Darker => (0.82, [0.53, 0.66, 0.73]),
         }
     }
 }
@@ -8366,22 +8376,27 @@ mod tests {
         assert!(!super::is_valid_neck_collar_bone(0x593d_2cf9));
         assert!(!super::is_valid_neck_collar_bone(0x28b8_76e6));
         assert!(!super::is_valid_neck_collar_bone(0xef03_cfef));
-        // `filter_neck_collar_weights` strips helper/twist bones and re-normalizes valid ones to 1.0.
+        // `filter_skeleton_weights` preserves real GTA VI neck/collar bone hashes present in the
+        // live skeleton (e.g. `0x5b481bcd`, `0x593d2cf9`), drops bones not in the skeleton, and
+        // re-normalizes surviving weights to 1.0 so `asset_bone_ids` & `part_joint_map` never fall
+        // back to slot 0!
+        let skel_tags = [nm::BONE_NECK0, 0x5b48_1bcd, 0x593d_2cf9];
         let mixed = [
-            (0x5b48_1bcd, 0.40),
-            (nm::BONE_NECK0, 0.36),
-            (0x593d_2cf9, 0.12),
-            (super::joaat_lower("skel_l_clavicle"), 0.12),
+            (0x5b48_1bcd, 0.45),
+            (nm::BONE_NECK0, 0.30),
+            (0xdead_beef, 0.25), // not in skel_tags -> dropped
+            (0, 0.0),
         ];
-        let filtered = super::filter_neck_collar_weights(&mixed).expect("valid neck weights remain");
-        assert_eq!(filtered[0].0, nm::BONE_NECK0);
-        assert!((filtered[0].1 - 0.75).abs() < 1e-4, "neck0={}", filtered[0].1);
-        assert_eq!(filtered[1].0, super::joaat_lower("skel_l_clavicle"));
-        assert!((filtered[1].1 - 0.25).abs() < 1e-4, "clav={}", filtered[1].1);
+        let filtered = super::filter_skeleton_weights(&mixed, |b| skel_tags.contains(&b))
+            .expect("GTA VI skeleton neck bones must be preserved");
+        assert_eq!(filtered[0].0, 0x5b48_1bcd);
+        assert!((filtered[0].1 - 0.60).abs() < 1e-4, "gta6_neck={}", filtered[0].1);
+        assert_eq!(filtered[1].0, nm::BONE_NECK0);
+        assert!((filtered[1].1 - 0.40).abs() < 1e-4, "neck0={}", filtered[1].1);
         assert_eq!(filtered[2].0, 0);
-        // Pure helper/twist bone sample is dropped cleanly.
-        let only_helpers = [(0x5b48_1bcd, 0.6), (0x593d_2cf9, 0.4), (0, 0.0), (0, 0.0)];
-        assert!(super::filter_neck_collar_weights(&only_helpers).is_none());
+        // Sample with only unknown/non-skeleton bones is dropped cleanly.
+        let only_unknown = [(0xdead_beef, 0.6), (0xbaad_f00d, 0.4), (0, 0.0), (0, 0.0)];
+        assert!(super::filter_skeleton_weights(&only_unknown, |b| skel_tags.contains(&b)).is_none());
     }
 
     #[test]
