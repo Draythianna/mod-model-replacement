@@ -57,6 +57,7 @@ mod fallback_raster;
 mod fbx;
 mod lipsync;
 mod model_file;
+mod morph_targets;
 mod ped_names;
 mod ped_tex;
 mod protagonist_swap;
@@ -93,7 +94,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.4";
+pub const MOD_VERSION: &str = "0.4.3-beta.5";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -1901,10 +1902,14 @@ impl FrontendState {
         };
         let blend_hints = model_file::extract_blend_hints(&full, &bytes);
         let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
+        let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
         if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
             model_file::rotate_asset_y_180(&mut asset);
+            if let Some(mb) = morph_bank.as_mut() {
+                mb.rotate_y_180();
+            }
             viper::log!(
                 "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
                 display_mesh_label(&glb_path),
@@ -1971,6 +1976,7 @@ impl FrontendState {
                 is_vrm0,
                 match_joints,
                 pre_hide.as_ref(),
+                morph_bank.as_ref(),
             ) {
                 Ok(swap) => {
                     if pre_hide.is_some() {

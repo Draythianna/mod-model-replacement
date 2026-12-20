@@ -1780,6 +1780,11 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
 }
 
 /// Flushes every `(sga_buf, kind)` in `bufs` and returns a [`FlushSummary`].
+/// Flushes one SGA buffer to VRAM without per-call log spam (used by live facial morph updates).
+pub fn flush_buffer_quiet(buf: usize, label: &str) {
+    let _ = unsafe { flush_sga_buffer(buf, label) };
+}
+
 pub fn flush_buffers(bufs: &[(usize, &str)], phase: &str) -> FlushSummary {
     let mut sum = FlushSummary::default();
     for &(buf, kind) in bufs {

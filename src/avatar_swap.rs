@@ -1424,6 +1424,11 @@ pub struct EnhancedAvatarSwap {
     alt_logged: usize,
     shader_guard: ShaderSlotGuard,
     tex_backup: ShaderTextureBackup,
+    /// Live facial morph-target (viseme/jaw/blink) buffers, driven from GTA VI's `FACIAL_*` bones.
+    morph_parts: Vec<crate::morph_targets::PartMorphData>,
+    morph_tracker: crate::morph_targets::FacialBoneTracker,
+    morph_last_weights: [f32; crate::morph_targets::NUM_MORPH_CHANNELS],
+    morph_last_ms: u64,
     pending_diffuse: Option<RuntimeTexture>,
     pending_bump: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
@@ -1928,6 +1933,7 @@ impl EnhancedAvatarSwap {
         is_vrm0: bool,
         match_joints: bool,
         pre_hide: Option<&crate::hide_original::PreHide>,
+        morph_bank: Option<&crate::morph_targets::MorphBank>,
     ) -> Result<Self, String> {
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
@@ -2578,6 +2584,7 @@ impl EnhancedAvatarSwap {
             /// vertices, fed into `patch_rd_gpu_skin_remap` (`*(rd+0xA8)` + `*(rd+0xB0)`).
             slot_bones: Vec<(usize, u16)>,
             worst_cost: f32,
+            morph: Option<crate::morph_targets::PartMorphData>,
         }
 
         struct PalGroup {
@@ -2768,6 +2775,18 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
+                let part_morph = morph_bank.and_then(|mb| {
+                    let p_bind: Vec<[f32; 3]> = order.iter().map(|i| pos_bind[sub(i)]).collect();
+                    crate::morph_targets::PartMorphData::build(
+                        mb,
+                        &map,
+                        &p_bind,
+                        &p_vs,
+                        cand.gd.vb,
+                        cand.gd.vb_gpu_addr,
+                        vb.channel_offsets[0] as usize,
+                    )
+                });
                 let mut packed = work_asset.clone();
                 packed.positions = p_vs;
                 packed.indices = local_idx;
@@ -2797,6 +2816,7 @@ impl EnhancedAvatarSwap {
                     part_merged_pal,
                     slot_bones,
                     worst_cost,
+                    morph: part_morph,
                 });
             }
             // Every host in a shared-palette group writes the group's final palette (a superset
@@ -3725,6 +3745,22 @@ impl EnhancedAvatarSwap {
             solid(&format!("{tex_name}_nz"), crate::body_packs::ZERO_MASK_RGBA),   // SHINE_2 + 6 skin/wrinkle/dirt masks
         ];
 
+        let morph_tracker = crate::morph_targets::FacialBoneTracker::from_skeleton(skel);
+        let morph_parts: Vec<crate::morph_targets::PartMorphData> =
+            built_parts.into_iter().filter_map(|b| b.morph).collect();
+        if !morph_parts.is_empty() {
+            let total_aff: usize = morph_parts.iter().map(|m| m.affected_verts.len()).sum();
+            let matched = morph_bank.map(|mb| mb.matched_names.as_slice()).unwrap_or(&[]);
+            let active_ch = morph_bank.map(|mb| mb.active_channel_count()).unwrap_or(0);
+            viper::log!(
+                "model-replacement: facial morph targets active: {active_ch} channel(s) {matched:?} across {} part(s) ({total_aff} vert(s)), tracker=(jaw={}, lip={}, blink={})",
+                morph_parts.len(),
+                morph_tracker.jaw.is_some(),
+                morph_tracker.lip_lower.is_some() || morph_tracker.l_corner.is_some(),
+                morph_tracker.l_eyelid.is_some() || morph_tracker.r_eyelid.is_some(),
+            );
+        }
+
         Ok(Self {
             hosts: hosts_used,
             host_sgs: sgs_all,
@@ -3775,6 +3811,10 @@ impl EnhancedAvatarSwap {
             alt_logged: 0,
             shader_guard,
             tex_backup: ShaderTextureBackup::default(),
+            morph_parts,
+            morph_tracker,
+            morph_last_weights: [0.0; crate::morph_targets::NUM_MORPH_CHANNELS],
+            morph_last_ms: 0,
             pending_diffuse,
             pending_bump,
             pending_spec,
@@ -4023,8 +4063,40 @@ impl EnhancedAvatarSwap {
     /// Polls custom texture readiness, holds dicts, binds all samplers + per-draw `ped_tex`
     /// protection (neutralizing Jason's fabric weave, micro-bump, SHINE_2, and skin/dirt overlays),
     /// keeps strand hair (`smhGroom`) hidden, and maintains bindings against RAGE9's HD streamer!
+    /// Drives `.glb`/`.vrm` facial morph targets (maw/jaw visemes & eye blinks) from GTA VI's live
+    /// `FACIAL_*` bones. Zero-overhead when no morph targets exist or weights are unchanged.
+    fn tick_morphs(&mut self, ped: &Ped<'_>) {
+        if self.morph_parts.is_empty() || !self.morph_tracker.has_any() {
+            return;
+        }
+        let now_ms = viper_rt::sys::now_ms();
+        if now_ms.saturating_sub(self.morph_last_ms) < 33 {
+            return;
+        }
+        let skel = ped_skeleton(ped);
+        if !plausible(skel) {
+            return;
+        }
+        let w = self.morph_tracker.sample(skel);
+        let mut max_diff = 0.0f32;
+        for i in 0..crate::morph_targets::NUM_MORPH_CHANNELS {
+            max_diff = max_diff.max((w[i] - self.morph_last_weights[i]).abs());
+        }
+        if max_diff < 0.025 {
+            return;
+        }
+        self.morph_last_weights = w;
+        self.morph_last_ms = now_ms;
+        for pm in &self.morph_parts {
+            if unsafe { pm.write_to_vb(&w) } && plausible(pm.vb_sga) {
+                sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb");
+            }
+        }
+    }
+
     pub fn tick_textures(&mut self, g: &Game<'_>, ped: &Ped<'_>) {
         let t_start = viper_rt::sys::now_us();
+        self.tick_morphs(ped);
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
