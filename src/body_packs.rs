@@ -1637,6 +1637,24 @@ fn loop_hit_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> Option
     best.map(|(_, ei, t)| (ei, t))
 }
 
+/// Strict allowlist of GTA VI upper-body/neck/clavicle bone IDs allowed to be transferred onto
+/// a Hybrid body pack's neck collar from a retail head mesh. Prevents facial/unknown bones
+/// (e.g. `c2.g0`'s `st20=16` facial palette) from ever pulling the neck collar off the body!
+pub(crate) fn is_valid_neck_collar_bone(bid: u32) -> bool {
+    bid == nm::BONE_NECK0
+        || bid == nm::BONE_HEAD
+        || bid == joaat_lower("skel_neck1")
+        || bid == joaat_lower("skel_neck2")
+        || bid == joaat_lower("skel_spine3")
+        || bid == joaat_lower("skel_spine4")
+        || bid == joaat_lower("skel_spine5")
+        || bid == joaat_lower("skel_l_clavicle")
+        || bid == joaat_lower("skel_r_clavicle")
+        || bid == joaat_lower("rb_neck_1")
+        || bid == joaat_lower("rb_l_collar")
+        || bid == joaat_lower("rb_r_collar")
+}
+
 /// Exact retail bone weights `(bone_id, weight)` decoded from a kept retail head/neck VB.
 /// Supports 4-bone (`ch16`/`ch20`) and optional 8-bone (`ch17`/`ch21`) RAGE9 SoA layouts,
 /// normalizing the top-4 resolved `(bone_id, weight)` pairs to sum to `1.0`.
@@ -3906,25 +3924,42 @@ impl PedPackSwap {
                             }
                         }
                     }
-                } else if plausible(cur_dh) && !sp.merged_u16.is_empty() && sp.orig_u16.len() == sp.merged_u16.len() {
-                    // Outfit was rebuilt while `model->palette` still held `merged`: RAGE9 built
-                    // the NEW `CPedRenderData`'s `pmaps` AND its GPU skin remap from `merged`.
-                    // Revert both (the remap was left pointing at the merged bones, which the
-                    // next install then saved as "original": spikes on the vanilla body).
-                    let (p, r) = unsafe {
-                        revert_rebuilt_rd_palette(
-                            cur_dh,
-                            sp.comp_idx,
-                            &sp.orig_u16,
-                            &sp.merged_u16,
-                            &self.skel_parents,
-                            &self.glb_fallback_parents,
-                            self.pelvis_bi,
-                            &mut revert_flush,
-                        )
-                    };
-                    reverted.0 += p;
-                    reverted.1 += r;
+                } else {
+                    // Even when RAGE9 allocates a fresh `CPedRenderData` (e.g. hairstyle change),
+                    // `dh`'s cached `pmaps` may survive at the same addresses holding `merged_u16`.
+                    // Revert any still-live `pmaps` whose contents match `merged_u16` back to
+                    // `orig`, AND revert any rebuilt `CPedRenderData` palette maps on `cur_dh`!
+                    for (pm, orig) in &sp.pmaps {
+                        if !sp.merged_u16.is_empty()
+                            && orig.len() == sp.merged_u16.len()
+                            && readable(*pm, orig.len() * 2)
+                        {
+                            let matches_merged = (0..orig.len())
+                                .all(|k| try_read::<u16>(*pm + k * 2) == Some(sp.merged_u16[k]));
+                            if matches_merged {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    let _ = try_write(*pm + k * 2, bi);
+                                }
+                                reverted.0 += 1;
+                            }
+                        }
+                    }
+                    if plausible(cur_dh) && !sp.merged_u16.is_empty() && sp.orig_u16.len() == sp.merged_u16.len() {
+                        let (p, r) = unsafe {
+                            revert_rebuilt_rd_palette(
+                                cur_dh,
+                                sp.comp_idx,
+                                &sp.orig_u16,
+                                &sp.merged_u16,
+                                &self.skel_parents,
+                                &self.glb_fallback_parents,
+                                self.pelvis_bi,
+                                &mut revert_flush,
+                            )
+                        };
+                        reverted.0 += p;
+                        reverted.1 += r;
+                    }
                 }
                 if readable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                     for (k, &id) in sp.orig_ids.iter().enumerate() {
@@ -4906,6 +4941,7 @@ fn install_pack_on_ped(
                         None
                     };
                     let mut matched_edges = 0usize;
+                    let mut valid_neck_edges = 0usize;
                     let mut extra_bones_added = 0usize;
                     let mut top_retail_bones: Vec<u32> = Vec::new();
                     for e in &closed_loop {
@@ -4913,12 +4949,21 @@ fn install_pack_on_ped(
                         let wb = lookup_retail_w(e[1]);
                         if let (Some(wa), Some(wb)) = (wa, wb) {
                             matched_edges += 1;
+                            let mut all_valid = true;
                             for &(bid, w) in wa.iter().chain(wb.iter()) {
                                 if bid != 0 && w > 1e-4 {
                                     if !top_retail_bones.contains(&bid) && top_retail_bones.len() < 8 {
                                         top_retail_bones.push(bid);
                                     }
-                                    if !joint_ids.contains(&Some(bid)) {
+                                    if !is_valid_neck_collar_bone(bid) {
+                                        all_valid = false;
+                                    }
+                                }
+                            }
+                            if all_valid {
+                                valid_neck_edges += 1;
+                                for &(bid, w) in wa.iter().chain(wb.iter()) {
+                                    if bid != 0 && w > 1e-4 && !joint_ids.contains(&Some(bid)) {
                                         if let Some(bi) = skeleton_bone_index(skel, bid) {
                                             let bi_u = bi as usize;
                                             joint_ids.push(Some(bid));
@@ -4933,17 +4978,16 @@ fn install_pack_on_ped(
                                         }
                                     }
                                 }
+                                edge_weights.push((wa, wb));
+                            } else {
+                                edge_weights.push(([(0, 0.0); 4], [(0, 0.0); 4]));
                             }
-                            edge_weights.push((wa, wb));
-                        } else if let Some(w) = wa.or(wb) {
-                            matched_edges += 1;
-                            edge_weights.push((w, w));
                         } else {
                             edge_weights.push(([(0, 0.0); 4], [(0, 0.0); 4]));
                         }
                     }
                     let all_edges_have_weights =
-                        !closed_loop.is_empty() && matched_edges * 2 >= closed_loop.len();
+                        !closed_loop.is_empty() && valid_neck_edges * 2 >= closed_loop.len();
                     if extra_bones_added > 0 {
                         for cand in &mut cands {
                             let (m, _) = map_to_palette(skel, &cand.stock_pal, &targets, &parents, &binds);
@@ -5005,13 +5049,15 @@ fn install_pack_on_ped(
                         st.max_move * 1000.0,
                         st.residual * 1000.0,
                     );
+                    let top_bones_str: Vec<String> = top_retail_bones.iter().map(|b| format!("{b:#x}")).collect();
                     viper::log!(
-                        "body_packs: neck_weld: mode={w_mode} weights={w_aligned} matched_edges={matched_edges}/{} fmt=(st16={},st20={},st17={},st21={}) extra_bones={extra_bones_added} skirt=+{skirt_v}v/+{skirt_t}t top_bones={top_retail_bones:#x?}",
+                        "body_packs: neck_weld: mode={w_mode} weights={w_aligned} matched_edges={matched_edges}/{} valid_neck_edges={valid_neck_edges} fmt=(st16={},st20={},st17={},st21={}) extra_bones={extra_bones_added} skirt=+{skirt_v}v/+{skirt_t}t top_bones=[{}]",
                         closed_loop.len(),
                         neck_w_fmt.0,
                         neck_w_fmt.1,
                         neck_w_fmt.2,
                         neck_w_fmt.3,
+                        top_bones_str.join(","),
                     );
                 }
                 Err(why) => viper::log!("body_packs: neck seam left as exported: {why}"),
@@ -5702,14 +5748,20 @@ fn install_pack_on_ped(
                         }
                     }
                     if is_cloned && pmaps_written > 0 {
-                        // Cloned drawable already owns its private `m_BoneIds` palette; do NOT
-                        // mutate the shared `cand.model::m_BoneIds`! Still record per-ped `pmaps`
-                        // backup so restore reverts `dh`'s pmaps cleanly.
+                        // Cloned drawable already owns its private `m_BoneIds` palette (`pal_ptr: 0`
+                        // so shared `cand.model::m_BoneIds` is never mutated). Still store `orig_u16`
+                        // and `merged_u16` so hairstyle/outfit rebuilds (`!same_rd`) revert `dh`'s
+                        // `pmaps` cleanly back to Lucia's stock bones (preventing `pmaps=0/0` -> `(stock)`!).
+                        let orig_u16: Vec<u16> = cand
+                            .stock_pal
+                            .iter()
+                            .map(|&id| skeleton_bone_index(skel, id).unwrap_or(0) as u16)
+                            .collect();
                         saved_palettes.push(SavedModelPalette {
                             pal_ptr: 0,
                             orig_ids: Vec::new(),
-                            orig_u16: Vec::new(),
-                            merged_u16: Vec::new(),
+                            orig_u16,
+                            merged_u16,
                             pmaps: pmap_backups,
                             comp_idx: cand.idx,
                         });
@@ -6451,21 +6503,16 @@ fn bind_all_pack_textures_on_sg(
     if let Some(p) = n_bump {
         total += bind_shader_group_texture_hashes(sg, &[HASH_DETAIL_BUMP], p, &mut swap.tex_backup);
     }
-    // Keep wetness/blood/dirt/overlay masks (`12f4ebeb`, `0814a7fc`, `127e25e2`, `cdb6a6b5`)
-    // strictly at `n_zero = [0,0,0,0]` (dry/off — binding `128` caused 50% wet/oily skin gloss!),
-    // while keeping `SKIN_ONLY_HASHES` (`50786037`, `f7589342`, `7190cd19`) at neutral mid-grey
-    // `n_detail = [128,128,128,255]` so skin cavity/shading stays clean and blotch-free!
-    const DRY_OVERLAY_MASKS: [u32; 4] = [0x12F4_EBEB, 0x0814_A7FC, 0x127E_25E2, 0xCDB6_A6B5];
-    if let Some(p) = n_zero {
-        total += bind_shader_group_texture_hashes(sg, &DRY_OVERLAY_MASKS, p, &mut swap.tex_backup);
-    }
-    let skin_only_neutral = if DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed) {
+    // Keep ALL 7 `HASH_ZERO_OVERLAYS` at neutral mid-grey `n_detail = [128,128,128,255]` when
+    // `DEBUG_NO_OVERLAYS` is ON (binding `0` to the overlay masks made RAGE9's `ped_skin` shader
+    // evaluate 0 roughness = wet baby-oil mirror specular!).
+    let overlay_neutral = if DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed) {
         n_detail.or(n_zero)
     } else {
         n_zero
     };
-    if let Some(p) = skin_only_neutral {
-        total += bind_shader_group_texture_hashes(sg, &SKIN_ONLY_HASHES, p, &mut swap.tex_backup);
+    if let Some(p) = overlay_neutral {
+        total += bind_shader_group_texture_hashes(sg, &HASH_ZERO_OVERLAYS, p, &mut swap.tex_backup);
     }
     if swap.used_ped_tex_hooks {
         ped_tex::set_pack_sg_full(
@@ -6476,11 +6523,10 @@ fn bind_all_pack_textures_on_sg(
             alt_ptr,
             n_detail.unwrap_or(0),
             n_bump.unwrap_or(0),
-            // Enforce `n_zero` on overlay masks in `setter_hook` so wetness/blood/dirt stay dry.
             if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
                 0
             } else {
-                n_zero.unwrap_or(0)
+                overlay_neutral.unwrap_or(0)
             },
         );
     }
@@ -6629,17 +6675,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
-    /// `MatchHead` is tuned to the golden-olive sweet spot matching Lucia's retail head (`warmer.png`),
-    /// avoiding both the pinkish-cool cast of heavy desaturation and the orange excess of raw VaM.
+    /// `MatchHead` sits in the natural olive-tan sweet spot matching Lucia's retail head (slightly
+    /// cooler and less orange-saturated than raw VaM, without any pinkish cast).
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.90, [0.92, 0.95, 1.04]),
+            Self::MatchHead => (0.85, [0.87, 0.94, 1.09]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
             Self::Cooler => (0.76, [0.80, 0.94, 1.18]),
-            Self::Warmer => (0.96, [0.98, 0.95, 0.98]),
-            Self::Lighter => (0.90, [1.04, 1.07, 1.16]),
-            Self::Darker => (0.90, [0.78, 0.81, 0.89]),
+            Self::Warmer => (0.94, [0.95, 0.95, 1.00]),
+            Self::Lighter => (0.85, [0.99, 1.06, 1.21]),
+            Self::Darker => (0.85, [0.74, 0.80, 0.93]),
         }
     }
 }
@@ -6676,18 +6722,18 @@ pub(crate) fn apply_skin_tone_to_linear_rgba(rgba: &mut [u8], preset: SkinTonePr
     }
 }
 
-/// Calibrates a VaM external specular/roughness map for RAGE9's `ped_skin` shader (`R`=spec
-/// intensity, `G`=smoothness/glossiness, `B`=micro-AO): attenuates excess VaM glossiness so
-/// body skin has the same natural matte finish as Lucia's retail head instead of looking oiled.
+/// Calibrates a VaM external specular/roughness map for RAGE9's `ped_skin` PBR shader:
+/// - `R` = specular F0 / intensity (low dielectric skin: `24..64`)
+/// - `G` = **PBR Roughness** (**HIGH = MATTE**, low = wet baby-oil mirror! Clamped `195..242`
+///   to match Lucia's velvety matte retail head!)
+/// - `B` = micro-AO (`>= 200` so it never darkens skin).
 pub(crate) fn calibrate_ped_skin_spec_rgba(rgba: &mut [u8]) {
     for px in rgba.chunks_exact_mut(4) {
-        // Linearize + gently attenuate spec intensity (R) and smoothness (G) to match retail matte skin.
-        let r = srgb_to_linear_u8(px[0]) as f32 * 0.58;
-        let g = srgb_to_linear_u8(px[1]) as f32 * 0.52;
-        px[0] = (r + 0.5).clamp(16.0, 96.0) as u8;
-        px[1] = (g + 0.5).clamp(24.0, 108.0) as u8;
-        // Keep B (micro-AO) high so it never darkens skin.
-        px[2] = px[2].max(192);
+        let r = (px[0] as f32) * 0.35;
+        let g = 185.0 + (px[1] as f32) * 0.22;
+        px[0] = (r + 0.5).clamp(24.0, 64.0) as u8;
+        px[1] = (g + 0.5).clamp(195.0, 242.0) as u8;
+        px[2] = px[2].max(200);
     }
 }
 
@@ -7378,7 +7424,7 @@ impl BodyPackManager {
             let name = format!("mr_bp_{}_s", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
         } else {
-            solid(&format!("mr_bp_{}_s", pack.folder_name), [52, 82, 220, 255])
+            solid(&format!("mr_bp_{}_s", pack.folder_name), [42, 220, 220, 255])
         };
         let tex_neutral = [
             solid(&format!("mr_bp_{}_nd", pack.folder_name), [128, 128, 128, 255]),
@@ -7896,10 +7942,19 @@ mod tests {
         assert_eq!(p_match[3], 255);
         assert_eq!(SkinTonePreset::from_name("cooler"), Some(SkinTonePreset::Cooler));
         assert_eq!(SkinTonePreset::from_name("auto"), Some(SkinTonePreset::MatchHead));
-        // Glossy VaM spec pixel (200, 210, 120, 255) is matte-calibrated for RAGE9 ped_skin.
-        let mut spx = [200u8, 210, 120, 255];
+        // Glossy VaM spec pixel (200, 100, 120, 255) is matte-calibrated for RAGE9 ped_skin PBR
+        // (low R specular F0, HIGH G roughness = matte natural skin, high B micro-AO).
+        let mut spx = [200u8, 100, 120, 255];
         super::calibrate_ped_skin_spec_rgba(&mut spx);
-        assert!(spx[0] <= 96 && spx[1] <= 108 && spx[2] >= 192 && spx[3] == 255, "spec={spx:?}");
+        assert!(
+            spx[0] <= 64 && spx[1] >= 195 && spx[1] <= 242 && spx[2] >= 200 && spx[3] == 255,
+            "matte spec={spx:?}"
+        );
+        // Neck-collar bone allowlist accepts real neck/clavicle bones and rejects facial/bogus IDs.
+        assert!(super::is_valid_neck_collar_bone(nm::BONE_NECK0));
+        assert!(super::is_valid_neck_collar_bone(super::joaat_lower("skel_l_clavicle")));
+        assert!(!super::is_valid_neck_collar_bone(0x28b8_76e6));
+        assert!(!super::is_valid_neck_collar_bone(0xef03_cfef));
     }
 
     #[test]

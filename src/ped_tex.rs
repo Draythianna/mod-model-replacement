@@ -1009,9 +1009,7 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
                     }
                     if zero != 0 {
                         for &h in &HASH_ZERO_OVERLAYS {
-                            let is_skin_only = matches!(h, 0x5078_6037 | 0xF758_9342 | 0x7190_CD19);
-                            let tex = if is_skin_only && det != 0 { det } else { zero };
-                            set(tex, sg, h as u64);
+                            set(zero, sg, h as u64);
                         }
                     }
                 }
