@@ -2170,6 +2170,260 @@ pub(crate) fn transfer_vanilla_body_neck_weights(
     updated
 }
 
+/// Decodes a RAGE9 ped vertex normal from channel 4 (`fmt4 == 41` packed octahedral frame or
+/// `fmt4 == 24` signed 10_10_10_2) into a bind-frame unit vector `[nx, ny, nz]`.
+pub(crate) fn decode_packed_normal_frame(word: u32, fmt: u8) -> Option<[f32; 3]> {
+    let v = match fmt {
+        41 => {
+            let qu = word & 0x3ff;
+            let qv = (word >> 10) & 0x3ff;
+            let uu = qu as f32 / 511.5 - 1.0;
+            let vv = qv as f32 / 511.5 - 1.0;
+            let zz = 1.0 - uu.abs() - vv.abs();
+            let one = |x: f32| if x < 0.0 { -1.0f32 } else { 1.0f32 };
+            let (xx, yy) = if zz < 0.0 {
+                ((1.0 - vv.abs()) * one(uu), (1.0 - uu.abs()) * one(vv))
+            } else {
+                (uu, vv)
+            };
+            [xx, yy, zz]
+        }
+        24 => {
+            let sx = (((word & 0x3ff) as i32) << 22) >> 22;
+            let sy = ((((word >> 10) & 0x3ff) as i32) << 22) >> 22;
+            let sz = ((((word >> 20) & 0x3ff) as i32) << 22) >> 22;
+            [sx as f32, sy as f32, sz as f32]
+        }
+        _ => return None,
+    };
+    let len = crate::fallback_raster::sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if !len.is_finite() || len < 1e-4 {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// Transfers exact Rockstar vanilla-body (`comp[6]`/`comp[4]`) vertex normals onto the snapped
+/// VaM collar ring (`alpha = 1.0`) via IDW k-NN (k=4, 8 cm max radius) and blends smoothly into
+/// VaM's welded smooth normals over a 3 cm C1 smoothstep band below the collar.
+pub(crate) fn transfer_vanilla_body_neck_normals(
+    pos_bind: &[[f32; 3]],
+    vanilla_normals: &[([f32; 3], [f32; 3])],
+    ring_verts: &[u32],
+    neck_center: [f32; 2],
+    norm_bind: &mut [[f32; 3]],
+) -> usize {
+    if vanilla_normals.is_empty() || ring_verts.is_empty() || pos_bind.len() != norm_bind.len() {
+        return 0;
+    }
+    let sample_at = |p: [f32; 3]| -> Option<[f32; 3]> {
+        let mut best: [(f32, usize); 4] = [(f32::MAX, usize::MAX); 4];
+        for (si, &(sp, _)) in vanilla_normals.iter().enumerate() {
+            let dx = p[0] - sp[0];
+            let dy = p[1] - sp[1];
+            let dz = p[2] - sp[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best[3].0 {
+                best[3] = (d2, si);
+                let mut j = 3;
+                while j > 0 && best[j].0 < best[j - 1].0 {
+                    best.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        if best[0].1 == usize::MAX || best[0].0 > 0.08 * 0.08 {
+            return None;
+        }
+        let mut acc = [0.0f32; 3];
+        for &(d2, si) in &best {
+            if si == usize::MAX || d2 > 0.08 * 0.08 {
+                continue;
+            }
+            let iw = 1.0 / (d2 + 1e-6);
+            let sn = vanilla_normals[si].1;
+            acc[0] += sn[0] * iw;
+            acc[1] += sn[1] * iw;
+            acc[2] += sn[2] * iw;
+        }
+        let len = crate::fallback_raster::sqrt_f32(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+        if !len.is_finite() || len < 1e-4 {
+            return None;
+        }
+        Some([acc[0] / len, acc[1] / len, acc[2] / len])
+    };
+
+    let mut is_ring = vec![false; pos_bind.len()];
+    let mut max_ring_r = NECK_RADIUS;
+    let mut ring_samples: Vec<([f32; 2], f32, [f32; 3])> = Vec::with_capacity(ring_verts.len());
+    let mut updated = 0usize;
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi >= pos_bind.len() {
+            continue;
+        }
+        is_ring[vi] = true;
+        let p = pos_bind[vi];
+        if let Some((dir, pr)) = hdir(p, neck_center) {
+            max_ring_r = max_ring_r.max(pr);
+            if let Some(rn) = sample_at(p) {
+                norm_bind[vi] = rn;
+                ring_samples.push((dir, p[2], rn));
+                updated += 1;
+            }
+        }
+    }
+    if ring_samples.is_empty() {
+        return updated;
+    }
+
+    // Smoothly blend Rockstar neck normals into VaM normals over 3 cm below the collar.
+    let normal_blend = 0.03f32;
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.45).max(NECK_RADIUS * 1.35);
+    let r_span = (r_outer - r_inner).max(0.02);
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if is_ring[i] {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, neck_center) else { continue };
+        if r >= r_outer {
+            continue;
+        }
+        let Some(&(_, local_z, fallback_n)) = ring_samples.iter().max_by(|a, b| {
+            let da = a.0[0] * dir[0] + a.0[1] * dir[1];
+            let db = b.0[0] * dir[0] + b.0[1] * dir[1];
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if p[2] > local_z + 0.015 || p[2] <= local_z - normal_blend {
+            continue;
+        }
+        let dz = (local_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / normal_blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let alpha = w_z * w_r;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let target_n = sample_at(p).unwrap_or(fallback_n);
+        let cur = norm_bind[i];
+        let bx = cur[0] * (1.0 - alpha) + target_n[0] * alpha;
+        let by = cur[1] * (1.0 - alpha) + target_n[1] * alpha;
+        let bz = cur[2] * (1.0 - alpha) + target_n[2] * alpha;
+        let bl = crate::fallback_raster::sqrt_f32(bx * bx + by * by + bz * bz);
+        if bl.is_finite() && bl > 1e-4 {
+            norm_bind[i] = [bx / bl, by / bl, bz / bl];
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Extrudes a single 1-ring deep-inward anti-daylight bevel (`+3 mm` up, `-10 mm` radially inward,
+/// clamped to `r >= 0.020 m`) from the snapped VaM neck collar boundary. Sits ~8–10 mm strictly
+/// INSIDE Lucia's tapered retail neck so it can NEVER protrude as external fins, while blocking
+/// any sub-millimeter T-junction daylight slit with skin-shaded, Rockstar-weighted geometry!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extrude_deep_inward_neck_bevel(
+    pos_bind: &mut Vec<[f32; 3]>,
+    norm_bind: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    skin_joints: &mut Vec<[u16; 4]>,
+    skin_weights: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+    ring_verts: &[u32],
+    neck_center: [f32; 2],
+) -> (usize, usize) {
+    let n_orig = pos_bind.len();
+    if ring_verts.len() < 3
+        || indices.len() < 3
+        || norm_bind.len() != n_orig
+        || uvs.len() != n_orig
+        || skin_joints.len() != n_orig
+        || skin_weights.len() != n_orig
+    {
+        return (0, 0);
+    }
+    let mut is_ring = vec![false; n_orig];
+    for &v in ring_verts {
+        if (v as usize) < n_orig {
+            is_ring[v as usize] = true;
+        }
+    }
+    // Collect all directed half-edges `(u, v)` belonging to triangles where both endpoints are on
+    // the neck collar ring; a directed edge `u -> v` whose reverse `v -> u` is absent is an open
+    // boundary edge on the collar rim.
+    let mut directed: alloc::collections::BTreeSet<(u32, u32)> = alloc::collections::BTreeSet::new();
+    let mut ring_edges: Vec<(u32, u32)> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        let edges = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+        for (a, b) in edges {
+            if (a as usize) < n_orig && (b as usize) < n_orig && is_ring[a as usize] && is_ring[b as usize] {
+                directed.insert((a, b));
+                ring_edges.push((a, b));
+            }
+        }
+    }
+    let open_edges: Vec<(u32, u32)> = ring_edges
+        .into_iter()
+        .filter(|&(a, b)| !directed.contains(&(b, a)))
+        .collect();
+    if open_edges.is_empty() {
+        return (0, 0);
+    }
+
+    const BEVEL_UP: f32 = 0.003;
+    const BEVEL_IN: f32 = 0.010;
+    const MIN_RADIUS: f32 = 0.020;
+
+    let mut clone_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut added_verts = 0usize;
+    for &(u, v) in &open_edges {
+        for orig in [u, v] {
+            if clone_map.contains_key(&orig) {
+                continue;
+            }
+            let oi = orig as usize;
+            let p = pos_bind[oi];
+            let dx = p[0] - neck_center[0];
+            let dy = p[1] - neck_center[1];
+            let r = crate::fallback_raster::sqrt_f32(dx * dx + dy * dy);
+            let (nx, ny) = if r > 1e-4 {
+                let new_r = (r - BEVEL_IN).max(MIN_RADIUS).min(r);
+                let s = new_r / r;
+                (neck_center[0] + dx * s, neck_center[1] + dy * s)
+            } else {
+                (p[0], p[1])
+            };
+            let new_idx = pos_bind.len() as u32;
+            pos_bind.push([nx, ny, p[2] + BEVEL_UP]);
+            norm_bind.push(norm_bind[oi]);
+            uvs.push(uvs[oi]);
+            skin_joints.push(skin_joints[oi]);
+            skin_weights.push(skin_weights[oi]);
+            clone_map.insert(orig, new_idx);
+            added_verts += 1;
+        }
+    }
+
+    let mut added_tris = 0usize;
+    for &(u, v) in &open_edges {
+        if let (Some(&u2), Some(&v2)) = (clone_map.get(&u), clone_map.get(&v)) {
+            // Outward-facing winding matching the original mesh triangle `(u, v, w_below)`:
+            // `(v, u, u2)` and `(v, u2, v2)`.
+            indices.extend_from_slice(&[v, u, u2, v, u2, v2]);
+            added_tris += 2;
+        }
+    }
+    (added_verts, added_tris)
+}
+
 /// Human-readable name for common upper-body/neck GTA VI bone hashes (diagnostic logging).
 fn neck_bone_label(bid: u32) -> alloc::string::String {
     if bid == nm::BONE_NECK0 {
@@ -5012,10 +5266,10 @@ fn install_pack_on_ped(
                 neck_z,
                 diag_summary.join(" "),
             );
-            // Clean flush collar snap (`+2.0 mm` up / `-1.5 mm` inward, NO protruding skirt fins!)
-            // combined with exact Rockstar vanilla-body (`comp[6]`/`comp[4]`, `st20=4`) neck bone
-            // weights so the seam moves in 100% lockstep with Lucia's retail head!
-            let (tuck_up, tuck_in) = (0.002f32, 0.0015f32);
+            // Exact flush collar snap (`0.0 mm` vertical, `0.0 mm` radial) + exact Rockstar
+            // vanilla-body (`comp[6]`/`comp[4]`, `st20=4`) neck bone weights AND vertex normals,
+            // backed by a 1-ring deep-inward (`+3 mm` up / `-10 mm` radial) anti-daylight bevel!
+            let (tuck_up, tuck_in) = (0.0f32, 0.0f32);
             match snap_neck_ring_with_tuck(
                 &mut pos_bind,
                 &asset.indices,
@@ -5037,9 +5291,10 @@ fn install_pack_on_ped(
 
                     // 1. Sample Lucia's/Jason's OWN vanilla body (`cands`, e.g. `comp[6]`/`comp[4]`
                     //    with standard `st20=4`, `pal=199`) upper-neck vertices (`z >= neck_z - 0.08`)
-                    //    BEFORE replacing them! Rockstar authored these exact weights to fuse 100%
-                    //    seamlessly to `c2.g0` under every animation in GTA VI.
+                    //    BEFORE replacing them! Rockstar authored these exact weights & normals to
+                    //    fuse 100% seamlessly to `c2.g0` under every animation in GTA VI.
                     let mut vanilla_neck_samples: Vec<([f32; 3], [(u32, f32); 4])> = Vec::new();
+                    let mut vanilla_neck_normals: Vec<([f32; 3], [f32; 3])> = Vec::new();
                     let mut extra_bones_added = 0usize;
                     let mut top_vanilla_bones: Vec<u32> = Vec::new();
                     for cand in &cands {
@@ -5047,6 +5302,14 @@ fn install_pack_on_ped(
                             continue;
                         }
                         let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                        let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+                        let st4 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 4).unwrap_or(0);
+                        let vdecl = try_read::<usize>(cand.gd.geom + nm::GEOM_VDECL).unwrap_or(0);
+                        let fmt4 = if plausible(vdecl) {
+                            try_read::<u8>(vdecl + nm::VDECL_FORMATS + 4).unwrap_or(0)
+                        } else {
+                            0
+                        };
                         let off16 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
                         let st16 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 16).unwrap_or(0);
                         let off20 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
@@ -5060,6 +5323,9 @@ fn install_pack_on_ped(
                         if vn == 0 || !readable(cand.gd.vb_gpu_addr, off0 + vn * 8) {
                             continue;
                         }
+                        let can_read_nrm = st4 == 4
+                            && (fmt4 == 41 || fmt4 == 24)
+                            && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
                         for vi in 0..vn {
                             let v = viper::native_mesh::decode_position(cand.gd.vb_gpu_addr, off0, vi);
                             if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
@@ -5073,6 +5339,13 @@ fn install_pack_on_ped(
                             let dy = bp[1] - retail_center[1];
                             if dx * dx + dy * dy > 0.16 * 0.16 {
                                 continue;
+                            }
+                            if can_read_nrm {
+                                if let Some(word) = try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4) {
+                                    if let Some(vnrm) = decode_packed_normal_frame(word, fmt4) {
+                                        vanilla_neck_normals.push((bp, vnrm));
+                                    }
+                                }
                             }
                             if let Some(raw_w) = decode_retail_vert_weights(
                                 cand.gd.vb_gpu_addr,
@@ -5155,9 +5428,30 @@ fn install_pack_on_ped(
                         );
                         (n_al, "heuristic_neck")
                     };
+                    let nrm_tr = if vanilla_neck_normals.len() >= 12 {
+                        transfer_vanilla_body_neck_normals(
+                            &pos_bind,
+                            &vanilla_neck_normals,
+                            &ring_verts,
+                            retail_center,
+                            &mut norm_bind,
+                        )
+                    } else {
+                        0
+                    };
+                    let (bev_v, bev_t) = extrude_deep_inward_neck_bevel(
+                        &mut pos_bind,
+                        &mut norm_bind,
+                        &mut uvs,
+                        &mut skin_joints,
+                        &mut skin_weights,
+                        &mut work_indices,
+                        &ring_verts,
+                        retail_center,
+                    );
                     let top_bones_str: Vec<String> = top_vanilla_bones.iter().map(|&b| neck_bone_label(b)).collect();
                     viper::log!(
-                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, smoothed {} normal(s), max move {:.1} mm, max residual {:.1} mm",
+                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, flush={:.1}mm/{:.1}mm), blended {} below, smoothed {} normal(s), max move {:.1} mm, max residual {:.1} mm",
                         st.ring,
                         st.retail_ring,
                         st.ring_z,
@@ -5169,8 +5463,9 @@ fn install_pack_on_ped(
                         st.residual * 1000.0,
                     );
                     viper::log!(
-                        "body_packs: neck_weld: mode={w_mode} vanilla_samples={} weights={w_aligned} extra_bones={extra_bones_added} top_bones=[{}]",
+                        "body_packs: neck_weld: mode={w_mode} vanilla_samples={} weights={w_aligned} normals={nrm_tr}/{} extra_bones={extra_bones_added} bevel=+{bev_v}v/+{bev_t}t top_bones=[{}]",
                         vanilla_neck_samples.len(),
+                        vanilla_neck_normals.len(),
                         top_bones_str.join(","),
                     );
                 }
@@ -6789,18 +7084,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
-    /// `MatchHead` is pixel-calibrated from `beta.18` `cooler_olive.png` (Lucia retail neck `[177,124,93]`
-    /// vs `beta.18` `Cooler / Olive` body `[182,115,82]` -> linear ratio `[0.941, 1.180, 1.319]` applied to
-    /// `[0.64, 0.65, 0.66]` = `[0.60, 0.77, 0.87]`) to land dead-center on Lucia's cool olive-beige neck!
+    /// `MatchHead` is micro-polished from `beta.19` `shot1.png` (`(0.80, [0.60, 0.77, 0.87])` ->
+    /// `(0.88, [0.63, 0.83, 0.96])`) to match Lucia's matte retail neck luminance and cool olive tone.
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.80, [0.60, 0.77, 0.87]),
+            Self::MatchHead => (0.88, [0.63, 0.83, 0.96]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
-            Self::Cooler => (0.76, [0.56, 0.76, 0.92]),
-            Self::Warmer => (0.86, [0.68, 0.76, 0.78]),
-            Self::Lighter => (0.80, [0.69, 0.88, 0.99]),
-            Self::Darker => (0.80, [0.51, 0.65, 0.74]),
+            Self::Cooler => (0.82, [0.58, 0.82, 1.00]),
+            Self::Warmer => (0.94, [0.71, 0.82, 0.86]),
+            Self::Lighter => (0.88, [0.72, 0.94, 1.08]),
+            Self::Darker => (0.88, [0.54, 0.71, 0.82]),
         }
     }
 }
@@ -8169,6 +8463,68 @@ mod tests {
         // Interior vertex 1 (3 cm below = 50% fade) blends ~50% Spine5 + ~50% Rockstar neck!
         let spine1: f32 = (0..4).filter(|&k| sj[1][k] == 0).map(|k| sw[1][k]).sum();
         assert!((spine1 - 0.5).abs() < 0.1, "3cm below spine1={spine1}");
+    }
+
+    #[test]
+    fn deep_inward_neck_bevel_insets_10mm_and_vanilla_normal_transfer_blends_smoothly() {
+        use super::{
+            decode_packed_normal_frame, extrude_deep_inward_neck_bevel,
+            transfer_vanilla_body_neck_normals,
+        };
+        // 1. Round-trip RAGE9 packed octahedral normal (fmt 41).
+        let packed = viper::native_mesh::pack_normal_frame([0.0, 0.8, 0.6], None, 1.0);
+        let dec = decode_packed_normal_frame(packed, 41).expect("fmt 41 decode");
+        assert!((dec[1] - 0.8).abs() < 0.02 && (dec[2] - 0.6).abs() < 0.02, "dec={dec:?}");
+
+        // 2. Vanilla-body normal transfer locks top ring (alpha=1.0) and blends smoothly 1.5 cm below.
+        let mut pos = vec![
+            [0.06, 0.0, 0.43],
+            [0.0, 0.06, 0.43],
+            [-0.06, 0.0, 0.43],
+            [0.0, -0.06, 0.43],
+            [0.06, 0.0, 0.415], // 1.5 cm below top ring -> 50% blend
+        ];
+        let mut nrm = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let van_nrm = [
+            ([0.06, 0.0, 0.43], [1.0, 0.0, 0.0]),
+            ([0.0, 0.06, 0.43], [0.0, 1.0, 0.0]),
+            ([-0.06, 0.0, 0.43], [-1.0, 0.0, 0.0]),
+            ([0.0, -0.06, 0.43], [0.0, -1.0, 0.0]),
+        ];
+        let updated = transfer_vanilla_body_neck_normals(&pos, &van_nrm, &[0, 1, 2, 3], [0.0, 0.0], &mut nrm);
+        assert_eq!(updated, 5);
+        assert!(nrm[0][0] > 0.98, "ring vert 0 gets Rockstar +X normal: {:?}", nrm[0]);
+        assert!(nrm[4][0] > 0.5 && nrm[4][2] > 0.5, "1.5cm below blends smoothly: {:?}", nrm[4]);
+
+        // 3. 1-ring deep-inward bevel insets >= 8 mm radially inside the 60 mm collar & rises +3 mm.
+        let mut uvs = vec![[0.5, 0.5]; 5];
+        let mut sj = vec![[1u16, 0, 0, 0]; 5];
+        let mut sw = vec![[1.0f32, 0.0, 0.0, 0.0]; 5];
+        // Open top edges: (0,1), (1,2), (2,3), (3,0) shared with apex 4 below.
+        let mut idx = vec![0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let (av, at) = extrude_deep_inward_neck_bevel(
+            &mut pos,
+            &mut nrm,
+            &mut uvs,
+            &mut sj,
+            &mut sw,
+            &mut idx,
+            &[0, 1, 2, 3],
+            [0.0, 0.0],
+        );
+        assert_eq!(av, 4);
+        assert_eq!(at, 8);
+        for bp in &pos[5..] {
+            let r = crate::fallback_raster::sqrt_f32(bp[0] * bp[0] + bp[1] * bp[1]);
+            assert!((r - 0.050).abs() < 1e-4, "bevel inset must be 10mm (r=0.050m): r={r}");
+            assert!((bp[2] - 0.433).abs() < 1e-4, "bevel must rise +3mm: z={}", bp[2]);
+        }
     }
 
     #[test]
