@@ -4332,10 +4332,26 @@ impl EnhancedAvatarSwap {
                             }
                         }
                     }
+                    let bucket_mask = crate::emissive::shader_bucket_mask(em_sh) as u32;
+                    for &(_, d) in &self.host_drws {
+                        if plausible(d) && pal_mem_writable(d + nm::DRAWABLE_BUCKET_MASKS, 16) {
+                            let masks = unsafe { rd::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS) };
+                            let mut new_masks = masks;
+                            for m in new_masks.iter_mut().filter(|m| **m != 0) {
+                                *m |= bucket_mask;
+                            }
+                            if new_masks != masks {
+                                if !self.saved_bucket_masks.iter().any(|&(dd, _)| dd == d) {
+                                    self.saved_bucket_masks.push((d, masks));
+                                }
+                                unsafe { wr::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS, new_masks) };
+                            }
+                        }
+                    }
                     self.custom_emissive_shader = Some(em_sh);
                     self.last_emissive_nits = nits;
                     viper::log!(
-                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, swapped={swapped} slot(s))"
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={bucket_mask:#x}, swapped={swapped} slot(s))"
                     );
                 } else {
                     viper::log!(

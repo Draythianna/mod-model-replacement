@@ -205,6 +205,11 @@ pub fn enable_vb_emissive_ch25_alpha(
 mod r9 {
     use viper_rt::layout::game::native_mesh as nm;
 
+    const GRC_EFFECT_LOOKUP_REGISTERED_RVA: usize = 0x01AD_CC20;
+    const GRC_EFFECT_LOOKUP_SIG: [u8; 16] = [
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00, 0x89, 0xD3, 0x48, 0x89,
+        0xCE,
+    ];
     const EFFECT_REGISTRY_RVA: usize = 0x0842_0AA0;
     const EFFECT_REGISTRY_BASE_RVA: usize = 0x0AB8_3EC0;
     const GRM_SHADER_INIT_FROM_EFFECT_RVA: usize = 0x01AD_CE60;
@@ -215,9 +220,12 @@ mod r9 {
     const GAME_ALLOC_ALIGNED16_RVA: usize = 0x04F9_7130;
     const GAME_ALLOC_SIG: [u8; 10] = [0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9, 0x36, 0x50, 0xE0, 0xFF];
 
+    /// Byte offset of `sga::TextureView*` inside `grcTexture` (`+0x28` = 40).
+    pub const GRC_TEXTURE_VIEW: usize = 40;
     const SHADER_SIZE: usize = 0x40;
     const SHADER_CONSTANTS: usize = 0x08;
     const SHADER_GPU_CONSTANTS: usize = 0x30;
+    const SHADER_BUCKET_MASK: usize = 60;
     const EFFECT_PARAM_TABLE: usize = 0xC88;
     const VARS_BUFFER_SIZES: usize = 0x18;
     const EFFECT_LOCAL_COUNT: usize = 0x04;
@@ -226,6 +234,19 @@ mod r9 {
     #[inline]
     fn plausible(p: usize) -> bool {
         p >= 0x1_0000 && p < 0x0000_8000_0000_0000
+    }
+
+    #[inline]
+    fn is_writable(addr: usize, len: usize) -> bool {
+        if !plausible(addr) || len == 0 {
+            return false;
+        }
+        viper_rt::sys::query(addr).is_some_and(|r| {
+            r.writable()
+                && r.base
+                    .checked_add(r.size)
+                    .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
+        })
     }
 
     #[inline]
@@ -241,6 +262,19 @@ mod r9 {
     fn ptr(addr: usize) -> Option<usize> {
         let v = rd::<usize>(addr)?;
         plausible(v).then_some(v)
+    }
+
+    /// Reads the `sga::TextureView*` (`*(grcTexture + 40)`) required by
+    /// `grmShader::SetTextureBySlot`. Passing raw `grcTexture*` instead of its view pointer
+    /// crashes RAGE9's render thread!
+    pub fn texture_view_of(grc_tex: Option<usize>) -> Option<usize> {
+        let t = grc_tex?;
+        ptr(t.checked_add(GRC_TEXTURE_VIEW)?)
+    }
+
+    /// Returns `grmShader::m_BucketMask` (`*(shader + 60)`), defaulting to `1`.
+    pub fn shader_bucket_mask(shader: usize) -> u8 {
+        rd::<u8>(shader + SHADER_BUCKET_MASK).unwrap_or(1)
     }
 
     fn joaat_lower(s: &str) -> u32 {
@@ -261,6 +295,10 @@ mod r9 {
         if base < 0x1_0000 {
             return None;
         }
+        let lookup_f = base + GRC_EFFECT_LOOKUP_REGISTERED_RVA;
+        if rd::<[u8; 16]>(lookup_f)? != GRC_EFFECT_LOOKUP_SIG {
+            return None;
+        }
         let reg = base + EFFECT_REGISTRY_RVA;
         let cap = rd::<u32>(reg)? as usize;
         if cap == 0 || cap > 65536 {
@@ -275,10 +313,13 @@ mod r9 {
         for i in 0..cap {
             let slot_addr = slots + i * 8;
             let h = rd::<u32>(slot_addr)?;
+            let off = rd::<u32>(slot_addr + 4)? as usize;
+            if h == 0 || off == 0 {
+                continue;
+            }
             if h == want_hash {
-                let off = rd::<u32>(slot_addr + 4)? as usize;
                 let eff = eff_base.wrapping_add(off);
-                if plausible(eff) {
+                if plausible(eff) && ptr(eff).is_some() {
                     return Some(eff);
                 }
             }
@@ -331,7 +372,50 @@ mod r9 {
             return false;
         };
         viper::native_mesh::shader_set_texture_by_slot(shader, slot, 0, view, 0);
+        if plausible(view) {
+            viper::native_mesh::OUR_VIEWS.add(view);
+        }
         true
+    }
+
+    /// Safety pass matching `crates/viper/src/native_mesh.rs:5448`: fills any remaining NULL
+    /// texture slot on a freshly initialized `grmShader*` with `fallback_view` so RAGE9's
+    /// descriptor table builder never dereferences a NULL view.
+    pub fn fill_null_texture_slots(shader: usize, fallback_view: usize) -> usize {
+        if !plausible(fallback_view) {
+            return 0;
+        }
+        let Some(data) = ptr(shader + nm::SHADER_DATA) else {
+            return 0;
+        };
+        let Some(tpl) = ptr(shader + nm::SHADER_TEMPLATE) else {
+            return 0;
+        };
+        let Some(vars) = ptr(tpl) else {
+            return 0;
+        };
+        let Some(n) = rd::<u8>(vars + EFFECT_LOCAL_COUNT).map(|v| v as usize) else {
+            return 0;
+        };
+        let Some(locals) = ptr(vars + EFFECT_LOCALS) else {
+            return 0;
+        };
+        let mut filled = 0usize;
+        for i in 0..n {
+            let e = locals + i * 16;
+            if rd::<u8>(e + 12) != Some(0) {
+                continue;
+            }
+            let Some(slot) = rd::<u16>(e + 8) else {
+                continue;
+            };
+            if crate::sga_flush::safe_instance_get_texture_view(data, slot) == Some(0) {
+                viper::native_mesh::shader_set_texture_by_slot(shader, slot, 0, fallback_view, 0);
+                viper::native_mesh::OUR_VIEWS.add(fallback_view);
+                filled += 1;
+            }
+        }
+        filled
     }
 
     pub fn shader_set_constant(shader: usize, hash: u32, value: &[f32]) -> bool {
@@ -358,7 +442,7 @@ mod r9 {
             return false;
         };
         let dst = block + off as usize;
-        if !plausible(dst) || !crate::live_ptrs::is_readable(dst, value.len() * 4) {
+        if !is_writable(dst, value.len() * 4) {
             return false;
         }
         unsafe {
@@ -371,7 +455,7 @@ mod r9 {
                 .unwrap_or(0) as usize;
             if let Some(gdst) = ptr(gpu + buf as usize * 16) {
                 if size > 0
-                    && crate::live_ptrs::is_readable(gdst, size)
+                    && is_writable(gdst, size)
                     && crate::live_ptrs::is_readable(block, size)
                 {
                     unsafe { core::ptr::copy_nonoverlapping(block as *const u8, gdst as *mut u8, size) };
@@ -384,18 +468,31 @@ mod r9 {
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 mod r9 {
+    pub const GRC_TEXTURE_VIEW: usize = 40;
+    pub fn texture_view_of(_grc_tex: Option<usize>) -> Option<usize> {
+        None
+    }
+    pub fn shader_bucket_mask(_shader: usize) -> u8 {
+        1
+    }
     pub fn create_shader_from_effect(_effect_name: &str) -> Option<usize> {
         None
     }
     pub fn shader_set_texture(_shader: usize, _hash: u32, _view: usize) -> bool {
         false
     }
+    pub fn fill_null_texture_slots(_shader: usize, _fallback_view: usize) -> usize {
+        0
+    }
     pub fn shader_set_constant(_shader: usize, _hash: u32, _value: &[f32]) -> bool {
         false
     }
 }
 
-pub use r9::{create_shader_from_effect, shader_set_constant, shader_set_texture};
+pub use r9::{
+    create_shader_from_effect, fill_null_texture_slots, shader_bucket_mask, shader_set_constant,
+    shader_set_texture, texture_view_of, GRC_TEXTURE_VIEW,
+};
 
 /// Cloth-ribbing / detail-layer uniforms on `ped_standard_emissive_layer` that must be zeroed so
 /// vanilla denim/fabric micro-ribbing never stamps onto a custom emissive avatar.
@@ -417,37 +514,42 @@ const HASH_INDEX_PICTURE: u32 = 0xCDB6_A6B5;
 /// `.glb`/`.vrm` avatar, binding all PBR + emissive textures, zeroing vanilla cloth-ribbing
 /// uniforms, and setting the initial EV100 time-of-day radiance.
 pub fn build_ped_emissive_shader(
-    diff_ptr: usize,
-    bump_ptr: Option<usize>,
-    spec_ptr: Option<usize>,
-    emissive_ptr: usize,
-    n_detail: Option<usize>,
-    n_bump: Option<usize>,
-    n_zero: Option<usize>,
+    diff_tex: usize,
+    bump_tex: Option<usize>,
+    spec_tex: Option<usize>,
+    emissive_tex: usize,
+    n_detail_tex: Option<usize>,
+    n_bump_tex: Option<usize>,
+    n_zero_tex: Option<usize>,
     nits: f32,
 ) -> Option<usize> {
+    let v_diff = texture_view_of(Some(diff_tex))?;
+    let v_emi = texture_view_of(Some(emissive_tex))?;
+    let v_bump = texture_view_of(bump_tex).or_else(|| texture_view_of(n_bump_tex));
+    let v_spec = texture_view_of(spec_tex);
+    let v_zero = texture_view_of(n_zero_tex);
+    let v_detail = v_zero.or_else(|| texture_view_of(n_detail_tex));
+
     let sh = create_shader_from_effect("ped_standard_emissive_layer")?;
-    let _ = shader_set_texture(sh, HASH_DIFFUSE, diff_ptr);
-    if let Some(p) = bump_ptr {
-        let _ = shader_set_texture(sh, HASH_BUMP, p);
+    let _ = shader_set_texture(sh, HASH_DIFFUSE, v_diff);
+    if let Some(v) = v_bump {
+        let _ = shader_set_texture(sh, HASH_BUMP, v);
     }
-    if let Some(p) = spec_ptr {
-        let _ = shader_set_texture(sh, HASH_SPEC, p);
+    if let Some(v) = v_spec {
+        let _ = shader_set_texture(sh, HASH_SPEC, v);
     }
-    let _ = shader_set_texture(sh, EMISSIVE_TEX_PRIMARY, emissive_ptr);
-    let _ = shader_set_texture(sh, EMISSIVE_TEX_ALT, emissive_ptr);
-    if let Some(p) = n_zero {
-        let _ = shader_set_texture(sh, viper::native_mesh::HASH_ALT_DIFFUSE, p);
-        let _ = shader_set_texture(sh, HASH_INDEX_PICTURE, p);
+    let _ = shader_set_texture(sh, EMISSIVE_TEX_PRIMARY, v_emi);
+    let _ = shader_set_texture(sh, EMISSIVE_TEX_ALT, v_emi);
+    if let Some(v) = v_zero {
+        let _ = shader_set_texture(sh, viper::native_mesh::HASH_ALT_DIFFUSE, v);
+        let _ = shader_set_texture(sh, HASH_INDEX_PICTURE, v);
+        let _ = shader_set_texture(sh, crate::shader_restore::HASH_DETAIL_BUMP, v);
         for &h in &crate::shader_restore::HASH_ZERO_OVERLAYS {
-            let _ = shader_set_texture(sh, h, p);
+            let _ = shader_set_texture(sh, h, v);
         }
     }
-    if let Some(p) = n_detail {
-        let _ = shader_set_texture(sh, crate::shader_restore::HASH_DETAIL_TEX, p);
-    }
-    if let Some(p) = n_bump {
-        let _ = shader_set_texture(sh, crate::shader_restore::HASH_DETAIL_BUMP, p);
+    if let Some(v) = v_detail {
+        let _ = shader_set_texture(sh, crate::shader_restore::HASH_DETAIL_TEX, v);
     }
     let _ = shader_set_constant(sh, CLOTH_RIB_VEC4, &[0.0, 0.0, 0.0, 0.0]);
     for &h in &CLOTH_RIB_SCALARS {
@@ -456,6 +558,8 @@ pub fn build_ped_emissive_shader(
     let _ = shader_set_constant(sh, EMISSIVE_MULTIPLIER, &[55.0]);
     let _ = shader_set_constant(sh, EMISSIVE_LAYER_ALWAYS_ON, &[nits]);
     let _ = shader_set_constant(sh, EMISSIVE_LAYER_TINT, &[1.0, 1.0, 1.0]);
+    // Safety pass: guarantee zero NULL texture views on the newly created shader.
+    let _ = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
     Some(sh)
 }
 
@@ -523,5 +627,11 @@ mod tests {
         assert!((emissive_always_on_for_clock(23, 0) - 45.0).abs() < 1.0);
         let dawn = emissive_always_on_for_clock(6, 45);
         assert!(dawn > 45.0 && dawn < 5500.0, "dawn={dawn}");
+    }
+
+    #[test]
+    fn grc_texture_view_offset_matches_rage9_layout() {
+        assert_eq!(GRC_TEXTURE_VIEW, 40);
+        assert_eq!(texture_view_of(None), None);
     }
 }
