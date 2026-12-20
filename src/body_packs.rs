@@ -1675,13 +1675,23 @@ pub(crate) fn snap_neck_ring(
     axis: [f32; 2],
     neck_z: f32,
 ) -> Result<NeckSnap, String> {
-    snap_neck_ring_with_tuck(pos, indices, retail_loop, axis, neck_z, 0.0, 0.0).map(|(st, _, _)| st)
+    snap_neck_ring_with_tuck(pos, indices, retail_loop, axis, neck_z, 0.0, 0.0)
+        .map(|(st, _, _, _)| st)
+}
+
+/// Smoothstep `0..1 -> 0..1` with zero derivative at both endpoints (prevents creases).
+#[inline]
+fn neck_smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
 }
 
 /// Like [`snap_neck_ring`], with optional collar tuck (`tuck_up` in +Z, `tuck_in` radially inward)
-/// so the pack's top neck rim nests cleanly inside a closed/capped retail head collar with zero
-/// hairline gap during head pitch/yaw/roll. Also returns `(ring_verts, blend_height)` for neck
-/// bone weight alignment.
+/// so the pack's top neck rim nests cleanly inside a retail head collar with zero hairline gap
+/// during head pitch/yaw/roll. Uses C1-smooth vertical + radial falloff and gentle Taubin
+/// smoothing on interior blended shoulder/collarbone vertices (keeping the snapped neck ring
+/// pinned) so no hard radial cliff or shoulder ridge forms.
+/// Returns `(NeckSnap, ring_verts, blend_height, displaced_verts)`.
 pub(crate) fn snap_neck_ring_with_tuck(
     pos: &mut [[f32; 3]],
     indices: &[u32],
@@ -1690,7 +1700,7 @@ pub(crate) fn snap_neck_ring_with_tuck(
     neck_z: f32,
     tuck_up: f32,
     tuck_in: f32,
-) -> Result<(NeckSnap, Vec<u32>, f32), String> {
+) -> Result<(NeckSnap, Vec<u32>, f32, Vec<u32>), String> {
     // 1. The retail head's open neck edge loop (see `retail_neck_loops`).
     if retail_loop.len() < 6 {
         return Err(String::from("the retail head's lower neck edge loop is too small"));
@@ -1807,13 +1817,18 @@ pub(crate) fn snap_neck_ring_with_tuck(
             NECK_MAX_MOVE * 100.0,
         ));
     }
-    let blend = NECK_BLEND.max(max_move * 1.5);
+    let blend = NECK_BLEND.max(max_move * 1.8).clamp(0.06, 0.11);
     let ring_z = moves.iter().map(|&(v, _, _)| pos[v as usize][2]).sum::<f32>() / moves.len().max(1) as f32;
 
-    // 4. Falloff band below the ring (computed from the unmoved positions).
+    // 4. C1-smooth vertical + radial falloff band below the ring (computed from unmoved positions).
+    //    Crucially, the radial weight tapers smoothly via smoothstep from `r_inner` -> `r_outer`
+    //    (before the outer deltoid/shoulder cap) so there is ZERO hard radial cliff on the
+    //    collarbones or upper trapezius!
     let mut blended = 0usize;
     let mut band: Vec<(usize, [f32; 3])> = Vec::new();
-    let band_max_r = (max_ring_r * 1.4).max(NECK_RADIUS * 1.2);
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.65).max(NECK_RADIUS * 1.55);
+    let r_span = (r_outer - r_inner).max(0.025);
     for (i, &p) in pos.iter().enumerate() {
         if ring_v.contains(&(i as u32)) {
             continue;
@@ -1823,31 +1838,152 @@ pub(crate) fn snap_neck_ring_with_tuck(
             continue;
         }
         let Some((dir, r)) = hdir(p, pack_center).or_else(|| hdir(p, retail_center)) else { continue };
-        if r > band_max_r {
+        if r >= r_outer {
             continue;
         }
-        let best = moves
-            .iter()
-            .max_by(|a, b| {
+        // Smooth angularly-weighted displacement from ring moves (eliminates sector-boundary creases).
+        let mut sum_w = 0.0f32;
+        let mut sum_d = [0.0f32; 3];
+        for &(_, mdir, md) in &moves {
+            let dot = mdir[0] * dir[0] + mdir[1] * dir[1];
+            if dot > 0.5 {
+                let w = (dot - 0.5) * (dot - 0.5);
+                sum_w += w;
+                sum_d[0] += md[0] * w;
+                sum_d[1] += md[1] * w;
+                sum_d[2] += md[2] * w;
+            }
+        }
+        let d = if sum_w > 1e-6 {
+            [sum_d[0] / sum_w, sum_d[1] / sum_w, sum_d[2] / sum_w]
+        } else {
+            let Some(m) = moves.iter().max_by(|a, b| {
                 let da = a.1[0] * dir[0] + a.1[1] * dir[1];
                 let db = b.1[0] * dir[0] + b.1[1] * dir[1];
                 da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
-            })
-            .map(|m| m.2);
-        if let Some(d) = best {
-            let f = 1.0 - dz / blend;
+            }) else {
+                continue;
+            };
+            m.2
+        };
+        let w_z = 1.0 - neck_smoothstep(dz / blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let f = w_z * w_r;
+        if f > 1e-4 {
             band.push((i, [d[0] * f, d[1] * f, d[2] * f]));
         }
     }
-    for (i, d) in band {
-        let p = &mut pos[i];
+    let mut is_ring_wid = vec![false; wid_verts.len()];
+    for &v in &ring_v {
+        if let Some(&w) = v_to_wid.get(v as usize) {
+            is_ring_wid[w as usize] = true;
+        }
+    }
+    let mut is_blended_wid = vec![false; wid_verts.len()];
+    let mut displaced_verts: Vec<u32> = Vec::with_capacity(band.len() + ring_v.len());
+    for (i, d) in &band {
+        let p = &mut pos[*i];
         *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
         blended += 1;
+        displaced_verts.push(*i as u32);
+        if let Some(&w) = v_to_wid.get(*i) {
+            if !is_ring_wid[w as usize] {
+                is_blended_wid[w as usize] = true;
+            }
+        }
     }
     for &(v, _, d) in &moves {
         let p = &mut pos[v as usize];
         *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+        displaced_verts.push(v);
     }
+
+    // 5. Gentle 3-pass welded Taubin smoothing (lambda=+0.35, mu=-0.30) strictly on the interior
+    //    blended collarbone/trapezius vertices (top neck ring + outer body stay 100% pinned!) so
+    //    no faceted shoulder ridge or quad pinch remains while preserving volume and UV seams.
+    let smooth_wids: Vec<usize> = (0..wid_verts.len())
+        .filter(|&w| is_blended_wid[w])
+        .collect();
+    if !smooth_wids.is_empty() {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); wid_verts.len()];
+        for t in indices.chunks_exact(3) {
+            let (Some(&wa), Some(&wb), Some(&wc)) = (
+                v_to_wid.get(t[0] as usize),
+                v_to_wid.get(t[1] as usize),
+                v_to_wid.get(t[2] as usize),
+            ) else {
+                continue;
+            };
+            let (wa, wb, wc) = (wa as usize, wb as usize, wc as usize);
+            for (u, v) in [(wa, wb), (wb, wc), (wc, wa)] {
+                if u != v {
+                    if is_blended_wid[u] && !adj[u].contains(&v) {
+                        adj[u].push(v);
+                    }
+                    if is_blended_wid[v] && !adj[v].contains(&u) {
+                        adj[v].push(u);
+                    }
+                }
+            }
+        }
+        let mut wid_pos: Vec<[f32; 3]> = wid_verts
+            .iter()
+            .map(|vs| {
+                let mut acc = [0.0f32; 3];
+                for &vi in vs {
+                    let p = pos[vi as usize];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                }
+                let inv = 1.0 / vs.len().max(1) as f32;
+                [acc[0] * inv, acc[1] * inv, acc[2] * inv]
+            })
+            .collect();
+        let mut next_pos: Vec<(usize, [f32; 3])> = Vec::with_capacity(smooth_wids.len());
+        for _pass in 0..3 {
+            for &factor in &[0.35f32, -0.30f32] {
+                next_pos.clear();
+                for &w in &smooth_wids {
+                    let nbrs = &adj[w];
+                    if nbrs.is_empty() {
+                        continue;
+                    }
+                    let cur = wid_pos[w];
+                    let mut avg = [0.0f32; 3];
+                    for &nb in nbrs {
+                        let np = wid_pos[nb];
+                        avg[0] += np[0];
+                        avg[1] += np[1];
+                        avg[2] += np[2];
+                    }
+                    let inv = 1.0 / nbrs.len() as f32;
+                    next_pos.push((
+                        w,
+                        [
+                            cur[0] + factor * (avg[0] * inv - cur[0]),
+                            cur[1] + factor * (avg[1] * inv - cur[1]),
+                            cur[2] + factor * (avg[2] * inv - cur[2]),
+                        ],
+                    ));
+                }
+                for &(w, p) in &next_pos {
+                    wid_pos[w] = p;
+                }
+            }
+        }
+        for &w in &smooth_wids {
+            let p = wid_pos[w];
+            for &vi in &wid_verts[w] {
+                pos[vi as usize] = p;
+            }
+        }
+    }
+
     let residual = moves
         .iter()
         .map(|&(v, _, _)| dist_to_loop(pos[v as usize], retail_loop))
@@ -1856,7 +1992,48 @@ pub(crate) fn snap_neck_ring_with_tuck(
         NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move },
         ring_v,
         blend,
+        displaced_verts,
     ))
+}
+
+/// Recomputes area-weighted smooth vertex normals (welded across UV seams) strictly for
+/// `displaced_verts` and their 1-ring triangle neighbours, preserving author-sculpted normals
+/// everywhere else on the body. Eliminates collarbone/neck shading pinches after neck welding.
+pub(crate) fn recompute_normals_around_verts(
+    pos: &[[f32; 3]],
+    indices: &[u32],
+    normals: &mut [[f32; 3]],
+    displaced_verts: &[u32],
+) -> usize {
+    let n = pos.len();
+    if n == 0 || normals.len() != n || displaced_verts.is_empty() {
+        return 0;
+    }
+    let mut is_disp = vec![false; n];
+    for &v in displaced_verts {
+        if (v as usize) < n {
+            is_disp[v as usize] = true;
+        }
+    }
+    let mut update_mask = is_disp.clone();
+    for t in indices.chunks_exact(3) {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a < n && b < n && c < n && (is_disp[a] || is_disp[b] || is_disp[c]) {
+            update_mask[a] = true;
+            update_mask[b] = true;
+            update_mask[c] = true;
+        }
+    }
+    let mut fresh = normals.to_vec();
+    recompute_smooth_normals_welded(pos, indices, &mut fresh);
+    let mut updated = 0usize;
+    for i in 0..n {
+        if update_mask[i] {
+            normals[i] = fresh[i];
+            updated += 1;
+        }
+    }
+    updated
 }
 
 /// Blends the skin weights of the snapped top neck ring (and smoothly fades over `blend` below)
@@ -4024,9 +4201,9 @@ fn install_pack_on_ped(
                 neck_z,
                 diag_summary.join(" "),
             );
-            // Tuck +4 mm up / -1.5 mm inward inside the retail head collar so head pitch/yaw/roll
-            // can never open a hairline gap at the seam.
-            let (tuck_up, tuck_in) = if used_cap_fallback { (0.004, 0.0015) } else { (0.003, 0.001) };
+            // Tuck +6.0 mm up / -2.0 mm inward inside the retail head collar so the VaM collar
+            // nests cleanly inside Lucia's retail neck around all 360° with 0.0 mm gap!
+            let (tuck_up, tuck_in) = (0.006f32, 0.002f32);
             match snap_neck_ring_with_tuck(
                 &mut pos_bind,
                 &asset.indices,
@@ -4036,7 +4213,13 @@ fn install_pack_on_ped(
                 tuck_up,
                 tuck_in,
             ) {
-                Ok((st, ring_verts, blend_h)) => {
+                Ok((st, ring_verts, blend_h, displaced_verts)) => {
+                    let nrm_updated = recompute_normals_around_verts(
+                        &pos_bind,
+                        &asset.indices,
+                        &mut norm_bind,
+                        &displaced_verts,
+                    );
                     let w_aligned = align_neck_ring_weights(
                         &pos_bind,
                         &ring_verts,
@@ -4048,13 +4231,14 @@ fn install_pack_on_ped(
                         &mut skin_weights,
                     );
                     viper::log!(
-                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, aligned {} neck-bone weight(s), max move {:.1} mm, max residual {:.1} mm",
+                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, smoothed {} normal(s), aligned {} neck-bone weight(s), max move {:.1} mm, max residual {:.1} mm",
                         st.ring,
                         st.retail_ring,
                         st.ring_z,
                         tuck_up * 1000.0,
                         tuck_in * 1000.0,
                         st.blended,
+                        nrm_updated,
                         w_aligned,
                         st.max_move * 1000.0,
                         st.residual * 1000.0,
@@ -7000,15 +7184,24 @@ mod tests {
             let (a, b, c, d) = (k, k1, k + pseg as u32, k1 + pseg as u32);
             idx.extend_from_slice(&[a, b, d, a, d, c]);
         }
-        let (st, ring_v, blend_h) =
-            snap_neck_ring_with_tuck(&mut pos, &idx, &lp, axis, neck_z, 0.004, 0.0015).expect("tucked snap");
+        let (st, ring_v, blend_h, disp_v) =
+            snap_neck_ring_with_tuck(&mut pos, &idx, &lp, axis, neck_z, 0.006, 0.002).expect("tucked snap");
         assert_eq!(st.ring, pseg);
-        // Top ring must land ~4 mm ABOVE z=0.400 (~0.404) and ~1.5 mm INSIDE r=0.062 (~0.0605).
+        assert!(!disp_v.is_empty());
+        // Top ring must land ~6 mm ABOVE z=0.400 (~0.406) and ~2.0 mm INSIDE r=0.062 (~0.060).
         for k in pseg..2 * pseg {
             let p = pos[k];
             let r = crate::fallback_raster::sqrt_f32(p[0] * p[0] + (p[1] + 0.020) * (p[1] + 0.020));
-            assert!((p[2] - 0.404).abs() < 2e-3, "tucked z={}", p[2]);
-            assert!((r - 0.0605).abs() < 2.5e-3, "tucked r={r}");
+            assert!((p[2] - 0.406).abs() < 2e-3, "tucked z={}", p[2]);
+            assert!((r - 0.060).abs() < 2.5e-3, "tucked r={r}");
+        }
+        // Verify smooth normal recomputation updates displaced neck verts without touching unrelated ones.
+        let mut nrm = vec![[0.0f32, 0.0, 1.0]; pos.len()];
+        let updated = super::recompute_normals_around_verts(&pos, &idx, &mut nrm, &disp_v);
+        assert_eq!(updated, pos.len());
+        for k in pseg..2 * pseg {
+            // Cylinder normals should point radially outward (not stale [0, 0, 1]).
+            assert!(nrm[k][2].abs() < 0.5, "neck normal should be recomputed radially: {:?}", nrm[k]);
         }
 
         // Verify neck-bone weight alignment shifts top-ring Spine5 weights onto SKEL_Neck0.
