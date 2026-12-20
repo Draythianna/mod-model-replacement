@@ -94,7 +94,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.7";
+pub const MOD_VERSION: &str = "0.4.3-beta.8";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -6333,7 +6333,7 @@ impl ReplaceMenu {
                 "Disable game overlay textures",
                 body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
             )
-            .description("Debug A/B (off by default): every texture slot of the body's shader except the pack's diffuse, normal and spec gets a flat neutral texture (game detail, wrinkle, dirt and other overlays)."),
+            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
             Row::toggle(
                 "Unbind pack spec map",
                 body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),

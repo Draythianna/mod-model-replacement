@@ -5395,7 +5395,12 @@ fn bind_all_pack_textures_on_sg(
     if let Some(p) = n_bump {
         total += bind_shader_group_texture_hashes(sg, &[HASH_DETAIL_BUMP], p, &mut swap.tex_backup);
     }
-    if let Some(p) = n_zero {
+    let overlay_neutral = if DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed) {
+        n_detail.or(n_zero)
+    } else {
+        n_zero
+    };
+    if let Some(p) = overlay_neutral {
         total += bind_shader_group_texture_hashes(sg, &HASH_ZERO_OVERLAYS, p, &mut swap.tex_backup);
     }
     if swap.used_ped_tex_hooks {
@@ -5408,7 +5413,11 @@ fn bind_all_pack_textures_on_sg(
             n_detail.unwrap_or(0),
             n_bump.unwrap_or(0),
             // With the skin maps borrowed from the head, the per-draw zeroing must not undo them.
-            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) { 0 } else { n_zero.unwrap_or(0) },
+            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                overlay_neutral.unwrap_or(0)
+            },
         );
     }
     total
@@ -5476,13 +5485,23 @@ fn retail_head_sg(swap: &PedPackSwap) -> Option<usize> {
 /// with a zero texture, which may be what kills the skin's soft light wrap).
 use crate::skin_probe::SKIN_ONLY_HASHES;
 
-/// Test-only A/B switches (`viper_model_replacement.toml`), off by default, for the skin shading
-/// verification run: `bp_linear_diffuse` converts the pack's colour texture from sRGB to linear on
-/// load (in case the game reads our uncompressed texture as linear where its own are sRGB);
-/// `bp_skin_maps_from_head` binds the retail head's own textures to the skin-only slots instead
-/// of the zero texture.
-pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Body-pack colour-space & skin-map switches (`viper_model_replacement.toml`):
+/// - `bp_linear_diffuse` (default **true**): converts pack diffuse PNG/atlas from sRGB -> linear
+///   before `g.create_texture` (`dds_rgba` uploads to linear `R8G8B8A8_UNORM` without hardware
+///   sRGB decode, matching `crates/viper/src/textures.rs` so skin matches Lucia's BC7 sRGB head
+///   without pale double-gamma wash-out!).
+/// - `bp_skin_maps_from_head` (default false): test switch to borrow retail head skin-only slots.
+pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static AB_SKIN_MAPS_FROM_HEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Decodes sRGB RGBA8 pixel bytes in-place to linear RGBA8 (leaving alpha untouched).
+pub(crate) fn decode_srgb_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = srgb_to_linear_u8(px[0]);
+        px[1] = srgb_to_linear_u8(px[1]);
+        px[2] = srgb_to_linear_u8(px[2]);
+    }
+}
 
 /// sRGB-encoded 8-bit value to linear 8-bit (exact piecewise sRGB curve).
 pub(crate) fn srgb_to_linear_u8(v: u8) -> u8 {
@@ -5515,8 +5534,10 @@ fn powf_approx(x: f32, p: f32) -> f32 {
     ef * f32::from_bits(((yi + 127) as u32) << 23)
 }
 
-/// Body-pack texture A/B toggles (menu, default off). Bumping [`TEX_DEBUG_GEN`] rebinds.
-pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Body-pack texture toggles (menu): `DEBUG_NO_OVERLAYS` defaults **true** so RAGE9's `ped_skin`
+/// overlay/cavity/mask slots (`HASH_ZERO_OVERLAYS`) receive neutral mid-grey `[128,128,128,255]`
+/// instead of `[0,0,0,0]` (eliminating dark blotchy patches while keeping `HASH_DETAIL_BUMP` flat).
+pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static DEBUG_NO_PACK_SPEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static TEX_DEBUG_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
@@ -5603,10 +5624,16 @@ fn tick_swap_textures(
                 }
             }
             if no_overlays {
-                // A/B: every other texture slot of the shader (game overlays the known lists
-                // don't name) gets the flat grey neutral too.
+                // Neutralise any remaining unknown overlay slots with flat mid-grey `[128,128,128,255]`,
+                // preserving core PBR slots AND flat `HASH_DETAIL_BUMP` (`0cd27763`).
                 if let Some(p) = n_detail {
-                    let keep = [HASH_DIFFUSE_TEX, HASH_BUMP_TEX, HASH_SPEC_TEX, HASH_ALT_DIFFUSE];
+                    let keep = [
+                        HASH_DIFFUSE_TEX,
+                        HASH_BUMP_TEX,
+                        HASH_SPEC_TEX,
+                        HASH_ALT_DIFFUSE,
+                        HASH_DETAIL_BUMP,
+                    ];
                     let others: Vec<u32> = collect_sg_texture_hashes(sg).into_iter().filter(|h| !keep.contains(h)).collect();
                     total += bind_shader_group_texture_hashes(sg, &others, p, &mut swap.tex_backup);
                 }
@@ -6004,18 +6031,14 @@ impl BodyPackManager {
 
         let mut pbr_count = 0u8;
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
-            if AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed) {
-                for px in rgba.chunks_exact_mut(4) {
-                    for c in px.iter_mut().take(3) {
-                        *c = srgb_to_linear_u8(*c);
-                    }
-                }
-                viper::log!("body_packs: A/B: pack colour texture converted sRGB -> linear");
+            if linear_diffuse {
+                decode_srgb_rgba_in_place(&mut rgba);
             }
             viper::log!(
-                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised})",
+                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, linear_srgb={linear_diffuse})",
                 pack.folder_name
             );
             let name = format!("mr_bp_{}_d", pack.folder_name);
@@ -6025,8 +6048,11 @@ impl BodyPackManager {
             asset = atlas.asset;
             if let Some((w, h, mut rgba)) = atlas.diffuse {
                 let raised = force_opaque_rgba8_alpha(&mut rgba);
+                if linear_diffuse {
+                    decode_srgb_rgba_in_place(&mut rgba);
+                }
                 viper::log!(
-                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}) for '{}'",
+                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, linear_srgb={linear_diffuse}) for '{}'",
                     atlas.material_count,
                     atlas.decoded_textures,
                     pack.folder_name,
@@ -6517,12 +6543,22 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 mod tests {
     #[test]
     fn srgb_to_linear_matches_the_srgb_curve() {
-        use super::srgb_to_linear_u8;
+        use super::{AB_LINEAR_DIFFUSE, DEBUG_NO_OVERLAYS, decode_srgb_rgba_in_place, srgb_to_linear_u8};
         assert_eq!(srgb_to_linear_u8(0), 0);
         assert_eq!(srgb_to_linear_u8(255), 255);
         // sRGB 188 is linear 0.5; sRGB 128 is linear 0.2158.
         assert!((srgb_to_linear_u8(188) as i32 - 128).abs() <= 1, "{}", srgb_to_linear_u8(188));
         assert!((srgb_to_linear_u8(128) as i32 - 55).abs() <= 1, "{}", srgb_to_linear_u8(128));
+        // Tan skin pixel (195, 145, 118, 255) decodes cleanly to linear (140, 72, 46, 255), alpha preserved.
+        let mut px = [195u8, 145, 118, 255];
+        decode_srgb_rgba_in_place(&mut px);
+        assert!((px[0] as i32 - 140).abs() <= 2, "r={}", px[0]);
+        assert!((px[1] as i32 - 72).abs() <= 2, "g={}", px[1]);
+        assert!((px[2] as i32 - 46).abs() <= 2, "b={}", px[2]);
+        assert_eq!(px[3], 255);
+        // Both linear sRGB decode and neutral overlay suppression default ON for clean skin shading.
+        assert!(AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed));
+        assert!(DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
