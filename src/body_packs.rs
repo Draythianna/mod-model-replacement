@@ -3057,6 +3057,8 @@ struct PedPackSwap {
     upkeep_perf: crate::avatar_swap::UpkeepPerf,
     tex_bound: bool,
     used_ped_tex_hooks: bool,
+    alt_logged: usize,
+    clone_verified_logged: bool,
     bone_stats: DirectBoneStats,
     swapped_verts: usize,
     swapped_tris: usize,
@@ -3100,6 +3102,7 @@ impl PedPackSwap {
     /// the subsequent reapply finds `pmaps=1/1`!
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
         if self.used_ped_tex_hooks {
+            ped_tex::set_alt_suppress(0, &[]);
             ped_tex::set_pack_sg_map(&[]);
             ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
             for &sg in &self.host_sgs {
@@ -4463,8 +4466,33 @@ fn install_pack_on_ped(
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
 
+    // Install `ped_tex` render-thread hooks BEFORE building `ClonedHostDrawable` so we ONLY take
+    // the isolated cloned-drawable path when BOTH `get_comp_hook` (`0x027A_5C41/6443`) AND
+    // `alt_drw_hook` (`0x027A_5CE1`) are confirmed live! Without `alt_drw_hook` suppressing
+    // `*(entry + 0x50)` per-ped alternate-drawable lists (`cloth=...`), RAGE9 ignores `*out_drw`
+    // and draws the untouched vanilla `orig_drw` with VaM's texture and bone remap!
+    let used_ped_tex_hooks = match ped_tex::install() {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
+            false
+        }
+    };
+    let can_clone_drawable = used_ped_tex_hooks
+        && ped_tex::can_use_cloned_host_drawable(
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    if !can_clone_drawable {
+        viper::log!(
+            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    }
+
     // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
-    //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer fails.
+    //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer or hooks fail.
     let mut parts: Vec<HostPatch> = Vec::new();
     let mut cloned_drws: Vec<ClonedHostDrawable> = Vec::new();
     let mut hosts_used: Vec<usize> = Vec::new();
@@ -4519,24 +4547,28 @@ fn install_pack_on_ped(
 
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
-        let cloned_opt = ClonedHostDrawable::build(
-            cand.idx,
-            cand.drw,
-            cand.model,
-            cand.gd.geom,
-            cand.gd.vb,
-            cand.vcl,
-            cand.gd.meshlet_data,
-            cand.gd.meshlet_buf,
-            &b.vb.bytes,
-            &b.vb.channel_offsets,
-            b.vb.vert_count,
-            &b.md_words,
-            b.md_hdr,
-            eff_bone_ids,
-            sym_lo,
-            sym_hi,
-        );
+        let cloned_opt = if can_clone_drawable {
+            ClonedHostDrawable::build(
+                cand.idx,
+                cand.drw,
+                cand.model,
+                cand.gd.geom,
+                cand.gd.vb,
+                cand.vcl,
+                cand.gd.meshlet_data,
+                cand.gd.meshlet_buf,
+                &b.vb.bytes,
+                &b.vb.channel_offsets,
+                b.vb.vert_count,
+                &b.md_words,
+                b.md_hdr,
+                eff_bone_ids,
+                sym_lo,
+                sym_hi,
+            )
+        } else {
+            None
+        };
         let is_cloned = cloned_opt.is_some();
 
         let (vcl_ok, md_ok, mut drw_b, mut maabbs);
@@ -5208,21 +5240,52 @@ fn install_pack_on_ped(
         lender.map(|l| l.comp_idx)
     };
 
-    let used_ped_tex_hooks = match ped_tex::install() {
-        Ok(()) => {
-            ped_tex::set_pack_sg_and_drw_map(&pack_sg_overrides);
-            if let Some(lcomp) = mat_lender_comp {
-                ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
-            } else if !pack_mat_targets.is_empty() {
-                ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
+    if used_ped_tex_hooks {
+        ped_tex::set_pack_sg_and_drw_map(&pack_sg_overrides);
+        if let Some(lcomp) = mat_lender_comp {
+            ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
+        } else if !pack_mat_targets.is_empty() {
+            ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
+        }
+        if !cloned_drws.is_empty() {
+            let mut host_mask = 0u64;
+            for &h in &hosts_used {
+                if h < 64 {
+                    host_mask |= 1u64 << h;
+                }
             }
-            true
+            ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
+            // Pass `&[]` for `host_drws` so we ONLY suppress this ped's per-ped `alt_list` heads
+            // (`*(entry + 0x50)`) and NEVER suppress the shared `orig_drw` on nearby NPCs!
+            ped_tex::set_alt_suppress(host_mask, &[]);
+            ped_tex::begin_alt_snapshot();
+            let mut noted_alt = 0usize;
+            for rdp in render_data_ptrs(dh) {
+                let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                if plausible(ep) {
+                    for &h in &hosts_used {
+                        if h < cc {
+                            if let Some(head) = try_read::<usize>(
+                                ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST,
+                            ) {
+                                if plausible(head) {
+                                    ped_tex::note_alt_list(head, h);
+                                    noted_alt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            viper::log!(
+                "body_packs:   isolated cloned drawables active for hosts={:?} (alt_lists_suppressed={noted_alt}, get_comp={}, alt_drw={})",
+                hosts_used,
+                ped_tex::get_comp_hook_active(),
+                ped_tex::alt_hook_active(),
+            );
         }
-        Err(e) => {
-            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
-            false
-        }
-    };
+    }
 
     // 7. Flush EVERY exact patched VB + Meshlet buffer to GPU VRAM via 4-layer `sga_flush`!
     let flush = sga_flush::flush_buffers(&sga_bufs, "body_pack_install");
@@ -5355,6 +5418,8 @@ fn install_pack_on_ped(
         upkeep_perf: crate::avatar_swap::UpkeepPerf::default(),
         tex_bound: false,
         used_ped_tex_hooks,
+        alt_logged: 0,
+        clone_verified_logged: false,
         bone_stats,
         swapped_verts,
         swapped_tris,
@@ -5670,6 +5735,39 @@ fn tick_swap_textures(
     let dh = crate::live_ptrs::ped_draw_handler(ped);
     if !plausible(dh) {
         return;
+    }
+    if swap.used_ped_tex_hooks && !swap.cloned_drws.is_empty() {
+        ped_tex::begin_alt_snapshot();
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+            let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
+            let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+                .min(MAX_PED_COMPS);
+            if plausible(ep) {
+                for &h in &swap.hosts {
+                    if h < cc {
+                        let head = unsafe {
+                            core::ptr::read_unaligned(
+                                (ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST)
+                                    as *const usize,
+                            )
+                        };
+                        if plausible(head) {
+                            ped_tex::note_alt_list(head, h);
+                        }
+                    }
+                }
+            }
+        }
+        let hit = ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
+        let drw_hits = ped_tex::DRW_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
+        if (!swap.clone_verified_logged && drw_hits > 0) || (hit & !swap.alt_logged != 0) {
+            swap.clone_verified_logged = swap.clone_verified_logged || drw_hits > 0;
+            swap.alt_logged |= hit;
+            let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
+            viper::log!(
+                "body_packs: cloned drawable render verified (drw_hits={drw_hits}, alt_suppressed_comps={comps:?})"
+            );
+        }
     }
     let skin_sig: Vec<(usize, [u64; 3])> = crate::live_ptrs::render_data_ptrs(dh)
         .iter()

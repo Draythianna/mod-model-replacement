@@ -371,6 +371,9 @@ static SG_MAP: [[AtomicUsize; 2]; SLOTS] = [const { [const { AtomicUsize::new(0)
 static SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static SG_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
+/// Diagnostic counter for cloned-drawable substitutions in `get_comp_hook` (capped at 64 to avoid
+/// render-thread atomic contention).
+pub static DRW_CLONE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Independent avatar-swap / body-pack LOD-0 pin & borrowed-SG table in `sub_1402A8970`:
 /// `[drw_hd, expected_orig_sg_hd, target_sg_or_zero]`.
@@ -592,6 +595,19 @@ pub fn alt_hook_active() -> bool {
     (INSTALLED.load(Relaxed) & FLAG_ALT_DRW) != 0
 }
 
+/// `true` once the per-component drawable/shader-group lookup hook (`sub_1402A8970`) is in place.
+pub fn get_comp_hook_active() -> bool {
+    (INSTALLED.load(Relaxed) & FLAG_GET_COMP) != 0
+}
+
+/// Pure guard: isolated `ClonedHostDrawable` substitution requires BOTH `get_comp_hook` (to swap
+/// `*out_drw = cloned_drw`) AND `alt_drw_hook` (to suppress per-component `*(entry + 0x50)`
+/// alternate-drawable lists that would otherwise bypass `*out_drw` and draw the vanilla mesh).
+#[inline]
+pub fn can_use_cloned_host_drawable(get_comp_active: bool, alt_active: bool) -> bool {
+    get_comp_active && alt_active
+}
+
 unsafe extern "C" fn get_comp_hook(
     entry: usize,
     lod: u8,
@@ -619,9 +635,17 @@ unsafe extern "C" fn get_comp_hook(
                 if slot[0].load(Relaxed) == hd_drw && slot[1].load(Relaxed) == hd_sg {
                     let target_sg = slot[2].load(Relaxed);
                     let cloned_drw = slot[3].load(Relaxed);
-                    let r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
-                    if cloned_drw != 0 && !out_drw.is_null() {
-                        unsafe { *out_drw = cloned_drw };
+                    let mut r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
+                    if cloned_drw != 0 {
+                        if !out_drw.is_null() {
+                            unsafe { *out_drw = cloned_drw };
+                        }
+                        if r == hd_drw {
+                            r = cloned_drw;
+                        }
+                        if DRW_CLONE_HITS.load(Relaxed) < 64 {
+                            DRW_CLONE_HITS.fetch_add(1, Relaxed);
+                        }
                     }
                     if target_sg != 0 && !out_sg.is_null() {
                         unsafe { *out_sg = target_sg };
@@ -1268,6 +1292,7 @@ pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
 /// `cloned_drw != 0` so a per-ped cloned `rmcDrawable` draws strictly for the target ped without
 /// ever mutating the shared streamed drawable used by nearby NPCs!
 pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
+    DRW_CLONE_HITS.store(0, Relaxed);
     let n = entries.len().min(PACK_SLOTS);
     for (i, &(drw, orig_sg, target_sg, cloned_drw)) in entries.iter().take(n).enumerate() {
         PACK_SG_MAP[i][0].store(drw, Relaxed);
@@ -1423,5 +1448,10 @@ mod tests {
             match_pack_comp_override_with_drw(shared_drw, npc_sg, &entries),
             None
         );
+        // Both `get_comp_hook` AND `alt_drw_hook` must be active before enabling cloned drawables.
+        assert!(can_use_cloned_host_drawable(true, true));
+        assert!(!can_use_cloned_host_drawable(true, false));
+        assert!(!can_use_cloned_host_drawable(false, true));
+        assert!(!can_use_cloned_host_drawable(false, false));
     }
 }
