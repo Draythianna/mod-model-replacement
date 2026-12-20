@@ -94,7 +94,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.21";
+pub const MOD_VERSION: &str = "0.4.3-beta.22";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -5657,6 +5657,9 @@ struct ReplaceMenu {
     staged_to: Option<StagedTo>,
     /// Index of the selected pack on [`PAGE_BODY_PACK_DETAIL`].
     selected_body_pack: usize,
+    /// Edge/repeat state for Left/Right stepping on the 5 Skin Tone Tuner sliders (`PAGE_BODY_PACKS`).
+    skin_lr_last: u8,
+    skin_lr_ms: u64,
 }
 
 /// A replacement picked in the menu, applied only by Apply (picking one side never swaps anyone).
@@ -5987,6 +5990,8 @@ impl ReplaceMenu {
             staged_target: None,
             staged_to: None,
             selected_body_pack: 0,
+            skin_lr_last: 0,
+            skin_lr_ms: 0,
         }
     }
 
@@ -6350,7 +6355,25 @@ impl ReplaceMenu {
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
             Row::action("Skin Tone Match")
                 .detail(body_packs::current_skin_tone().label())
-                .description("Head-to-body linear skin tone matching (Auto matches Lucia/Jason retail head tone). Click to cycle live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+                .description("Head-to-body linear skin tone preset (syncs sliders below). Click to cycle live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+            Row::action("Skin Brightness")
+                .detail(format!("< {:.2} >", body_packs::current_skin_tune().luma))
+                .description("Live linear skin brightness (0.40..1.50, default 0.82). Left/Right (or Numpad 4/6) steps -0.02/+0.02 live on GPU; Enter steps +0.02."),
+            Row::action("Skin Red (R)")
+                .detail(format!("< {:.2} >", body_packs::current_skin_tune().r))
+                .description("Live linear Red gain (0.30..1.40, default 0.62). Left/Right (or Numpad 4/6) steps -0.02/+0.02 live on GPU; Enter steps +0.02."),
+            Row::action("Skin Green (G)")
+                .detail(format!("< {:.2} >", body_packs::current_skin_tune().g))
+                .description("Live linear Green gain (0.30..1.40, default 0.78). Left/Right (or Numpad 4/6) steps -0.02/+0.02 live on GPU; Enter steps +0.02."),
+            Row::action("Skin Blue (B)")
+                .detail(format!("< {:.2} >", body_packs::current_skin_tune().b))
+                .description("Live linear Blue gain (0.30..1.40, default 0.86). Left/Right (or Numpad 4/6) steps -0.02/+0.02 live on GPU; Enter steps +0.02."),
+            Row::action("Skin Matte / Roughness")
+                .detail(format!("< {:.2} >", body_packs::current_skin_tune().rough))
+                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Left/Right (or Numpad 4/6) steps -0.02/+0.02 live on GPU."),
+            Row::action("Log Current Skin Tone")
+                .detail("Save to log")
+                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -6874,6 +6897,53 @@ impl MenuHandler for ReplaceMenu {
                 }
             }
         }
+        // Left/Right (Arrow or Numpad 4/6) live stepping for the 5 Skin Tone Tuner rows on `PAGE_BODY_PACKS`.
+        if let Some(sel) = menu.page().filter(|p| p.id == PAGE_BODY_PACKS).map(|p| p.selected()) {
+            let field = match sel {
+                8 => Some(body_packs::SkinTuneField::Luma),
+                9 => Some(body_packs::SkinTuneField::R),
+                10 => Some(body_packs::SkinTuneField::G),
+                11 => Some(body_packs::SkinTuneField::B),
+                12 => Some(body_packs::SkinTuneField::Rough),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let kt = viper_rt::keys::read_game_keyboard();
+                let left = kt.vk_down(0x25) || kt.vk_down(0x64);
+                let right = kt.vk_down(0x27) || kt.vk_down(0x66);
+                let mask = (left as u8) | ((right as u8) << 1);
+                let now = g.now_ms();
+                if mask == 0 {
+                    self.skin_lr_last = 0;
+                } else if mask != self.skin_lr_last || now.saturating_sub(self.skin_lr_ms) >= 140 {
+                    self.skin_lr_last = mask;
+                    self.skin_lr_ms = now;
+                    let delta = if right && !left { 0.02f32 } else if left && !right { -0.02f32 } else { 0.0 };
+                    if delta != 0.0 {
+                        let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, delta, false);
+                        let val = match field {
+                            body_packs::SkinTuneField::Luma => t.luma,
+                            body_packs::SkinTuneField::R => t.r,
+                            body_packs::SkinTuneField::G => t.g,
+                            body_packs::SkinTuneField::B => t.b,
+                            body_packs::SkinTuneField::Rough => t.rough,
+                        };
+                        if let Some(pg) = menu.page_mut() {
+                            if let Some(r7) = pg.rows.get_mut(7) {
+                                r7.detail = String::from(body_packs::current_skin_tone().label());
+                            }
+                            if let Some(rs) = pg.rows.get_mut(sel) {
+                                rs.detail = format!("< {:.2} >", val);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.skin_lr_last = 0;
+            }
+        } else {
+            self.skin_lr_last = 0;
+        }
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -7011,8 +7081,60 @@ impl MenuHandler for ReplaceMenu {
                         let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                         let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     }
-                    r if r >= 8 => {
-                        let idx = r - 8;
+                    8..=12 => {
+                        let field = match row {
+                            8 => body_packs::SkinTuneField::Luma,
+                            9 => body_packs::SkinTuneField::R,
+                            10 => body_packs::SkinTuneField::G,
+                            11 => body_packs::SkinTuneField::B,
+                            _ => body_packs::SkinTuneField::Rough,
+                        };
+                        let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.02, true);
+                        let val = match field {
+                            body_packs::SkinTuneField::Luma => t.luma,
+                            body_packs::SkinTuneField::R => t.r,
+                            body_packs::SkinTuneField::G => t.g,
+                            body_packs::SkinTuneField::B => t.b,
+                            body_packs::SkinTuneField::Rough => t.rough,
+                        };
+                        if let Some(p) = menu.page_mut() {
+                            if let Some(r7) = p.rows.get_mut(7) {
+                                r7.detail = String::from(body_packs::current_skin_tone().label());
+                            }
+                            if let Some(rs) = p.rows.get_mut(row) {
+                                rs.detail = format!("< {:.2} >", val);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    13 => {
+                        let t = body_packs::current_skin_tune();
+                        let pack_id = {
+                            let s = self.shared.borrow();
+                            String::from(
+                                body_packs::TargetSlot::ALL
+                                    .iter()
+                                    .find_map(|&slot| s.body_packs.active_folder_for(slot))
+                                    .unwrap_or("none"),
+                            )
+                        };
+                        viper::log!(
+                            "[SKIN_TONE_MATCH] pack={} luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+                            pack_id,
+                            t.luma,
+                            t.r,
+                            t.g,
+                            t.b,
+                            t.rough,
+                        );
+                        let _ = g.notify(&format!(
+                            "Skin Tone Logged: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+                            t.luma, t.r, t.g, t.b, t.rough
+                        ));
+                        return Ok(());
+                    }
+                    r if r >= 14 => {
+                        let idx = r - 14;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;

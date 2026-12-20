@@ -3893,6 +3893,10 @@ struct LoadedPackAssets {
     /// and re-upload live in-game without restarting.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
     diffuse_gen: u32,
+    /// Unmodified spec RGBA8 `(w, h, pixels)` kept so `Skin Matte / Roughness` can re-calibrate
+    /// and re-upload live in-game without restarting.
+    raw_spec_rgba: Option<(u32, u32, Vec<u8>)>,
+    spec_gen: u32,
     tex_diffuse: Option<RuntimeTexture>,
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
@@ -7040,6 +7044,8 @@ pub enum SkinTonePreset {
     Lighter = 4,
     /// Slightly darker (-15% linear).
     Darker = 5,
+    /// Live user-tuned values from the 5 `Body Packs` skin tone sliders.
+    Custom = 6,
 }
 
 impl SkinTonePreset {
@@ -7050,6 +7056,7 @@ impl SkinTonePreset {
             3 => Self::Warmer,
             4 => Self::Lighter,
             5 => Self::Darker,
+            6 => Self::Custom,
             _ => Self::MatchHead,
         }
     }
@@ -7062,12 +7069,17 @@ impl SkinTonePreset {
             "warmer" | "warm" | "tan" => Some(Self::Warmer),
             "lighter" | "light" | "brighter" => Some(Self::Lighter),
             "darker" | "dark" => Some(Self::Darker),
+            "custom" | "sliders" => Some(Self::Custom),
             _ => None,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_u8((self as u8 + 1) % 6)
+        if self == Self::Custom {
+            Self::MatchHead
+        } else {
+            Self::from_u8((self as u8 + 1) % 6)
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -7078,6 +7090,7 @@ impl SkinTonePreset {
             Self::Warmer => "Warmer / Tan",
             Self::Lighter => "Lighter",
             Self::Darker => "Darker",
+            Self::Custom => "Custom (Sliders)",
         }
     }
 
@@ -7090,6 +7103,7 @@ impl SkinTonePreset {
             Self::Warmer => "warmer",
             Self::Lighter => "lighter",
             Self::Darker => "darker",
+            Self::Custom => "custom",
         }
     }
 
@@ -7105,8 +7119,86 @@ impl SkinTonePreset {
             Self::Warmer => (0.88, [0.70, 0.77, 0.77]),
             Self::Lighter => (0.82, [0.71, 0.89, 0.98]),
             Self::Darker => (0.82, [0.53, 0.66, 0.73]),
+            Self::Custom => {
+                let t = current_skin_tune();
+                let scale = t.luma / 0.82;
+                (0.82, [t.r * scale, t.g * scale, t.b * scale])
+            }
         }
     }
+}
+
+/// Live in-game Skin Tone Tuner slider values (lock-free atomics, zero TLS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinTune {
+    pub luma: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub rough: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinTuneField {
+    Luma,
+    R,
+    G,
+    B,
+    Rough,
+}
+
+pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 0.82;
+pub const SKIN_TUNE_DEFAULT_R: f32 = 0.62;
+pub const SKIN_TUNE_DEFAULT_G: f32 = 0.78;
+pub const SKIN_TUNE_DEFAULT_B: f32 = 0.86;
+pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 0.86;
+
+static SKIN_TUNE_LUMA: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_LUMA.to_bits());
+static SKIN_TUNE_R: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_R.to_bits());
+static SKIN_TUNE_G: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_G.to_bits());
+static SKIN_TUNE_B: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_B.to_bits());
+static SKIN_TUNE_ROUGH: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_ROUGH.to_bits());
+
+pub fn current_skin_tune() -> SkinTune {
+    use core::sync::atomic::Ordering::Relaxed;
+    SkinTune {
+        luma: f32::from_bits(SKIN_TUNE_LUMA.load(Relaxed)),
+        r: f32::from_bits(SKIN_TUNE_R.load(Relaxed)),
+        g: f32::from_bits(SKIN_TUNE_G.load(Relaxed)),
+        b: f32::from_bits(SKIN_TUNE_B.load(Relaxed)),
+        rough: f32::from_bits(SKIN_TUNE_ROUGH.load(Relaxed)),
+    }
+}
+
+pub fn clamp_skin_tune_field(field: SkinTuneField, val: f32) -> f32 {
+    let v = if val.is_finite() { val } else { 0.82 };
+    match field {
+        SkinTuneField::Luma => v.clamp(0.40, 1.50),
+        SkinTuneField::R | SkinTuneField::G | SkinTuneField::B => v.clamp(0.30, 1.40),
+        SkinTuneField::Rough => v.clamp(0.50, 1.00),
+    }
+}
+
+pub fn sync_skin_tune_from_preset(preset: SkinTonePreset) {
+    if preset == SkinTonePreset::Custom {
+        return;
+    }
+    let (sat, [r, g, b]) = preset.linear_params();
+    let luma = if preset == SkinTonePreset::Original {
+        SKIN_TUNE_DEFAULT_LUMA
+    } else {
+        sat.clamp(0.40, 1.50)
+    };
+    use core::sync::atomic::Ordering::Relaxed;
+    SKIN_TUNE_LUMA.store(clamp_skin_tune_field(SkinTuneField::Luma, luma).to_bits(), Relaxed);
+    SKIN_TUNE_R.store(clamp_skin_tune_field(SkinTuneField::R, r).to_bits(), Relaxed);
+    SKIN_TUNE_G.store(clamp_skin_tune_field(SkinTuneField::G, g).to_bits(), Relaxed);
+    SKIN_TUNE_B.store(clamp_skin_tune_field(SkinTuneField::B, b).to_bits(), Relaxed);
 }
 
 pub static SKIN_TONE_PRESET: core::sync::atomic::AtomicU8 =
@@ -7118,6 +7210,7 @@ pub fn current_skin_tone() -> SkinTonePreset {
 
 pub fn set_skin_tone_preset(preset: SkinTonePreset) {
     SKIN_TONE_PRESET.store(preset as u8, core::sync::atomic::Ordering::Relaxed);
+    sync_skin_tune_from_preset(preset);
 }
 
 /// Applies the selected [`SkinTonePreset`] in-place to linear RGBA8 pixel bytes (leaving alpha
@@ -7141,19 +7234,29 @@ pub(crate) fn apply_skin_tone_to_linear_rgba(rgba: &mut [u8], preset: SkinTonePr
     }
 }
 
-/// Calibrates a VaM external specular/roughness map for RAGE9's `ped_skin` PBR shader:
+/// Calibrates a VaM external specular/roughness map for RAGE9's `ped_skin` PBR shader using
+/// the target roughness `rough` (`0.50..=1.00`, default `0.86` = velvety matte matching Lucia's
+/// retail head):
 /// - `R` = specular F0 / intensity (low dielectric skin: `24..64`)
-/// - `G` = **PBR Roughness** (**HIGH = MATTE**, low = wet baby-oil mirror! Clamped `195..242`
-///   to match Lucia's velvety matte retail head!)
+/// - `G` = **PBR Roughness** (**HIGH = MATTE**, low = wet baby-oil mirror! Centered on `rough * 255`
+///   with subtle VaM micro-variation preserved!)
 /// - `B` = micro-AO (`>= 200` so it never darkens skin).
-pub(crate) fn calibrate_ped_skin_spec_rgba(rgba: &mut [u8]) {
+pub(crate) fn calibrate_ped_skin_spec_rgba_with_rough(rgba: &mut [u8], rough: f32) {
+    let rough = rough.clamp(0.50, 1.00);
+    let target_g = (rough * 255.0).clamp(128.0, 252.0);
+    let lo_g = (target_g - 24.0).max(115.0);
+    let hi_g = (target_g + 24.0).min(252.0);
     for px in rgba.chunks_exact_mut(4) {
         let r = (px[0] as f32) * 0.35;
-        let g = 185.0 + (px[1] as f32) * 0.22;
+        let g = target_g + ((px[1] as f32) - 128.0) * 0.18;
         px[0] = (r + 0.5).clamp(24.0, 64.0) as u8;
-        px[1] = (g + 0.5).clamp(195.0, 242.0) as u8;
+        px[1] = (g + 0.5).clamp(lo_g, hi_g) as u8;
         px[2] = px[2].max(200);
     }
+}
+
+pub(crate) fn calibrate_ped_skin_spec_rgba(rgba: &mut [u8]) {
+    calibrate_ped_skin_spec_rgba_with_rough(rgba, current_skin_tune().rough);
 }
 
 /// Decodes sRGB RGBA8 pixel bytes in-place to linear RGBA8 (leaving alpha untouched).
@@ -7640,14 +7743,104 @@ impl BodyPackManager {
         next
     }
 
-    /// Cycles the Head-to-Body `Skin Tone Match` preset and re-uploads cached pack diffuse
-    /// textures live so the new skin tone appears on the character immediately.
+    /// Cycles the Head-to-Body `Skin Tone Match` preset, syncs the 4 RGB/Brightness sliders, and
+    /// re-uploads cached pack diffuse textures live so the new skin tone appears immediately.
     pub fn cycle_skin_tone(&mut self, g: &Game<'_>) -> SkinTonePreset {
         let next = current_skin_tone().next();
         set_skin_tone_preset(next);
         self.rebuild_diffuse_for_skin_tone(g);
-        viper::log!("body_packs: skin_tone -> {}", next.label());
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tone -> {} (luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2})",
+            next.label(),
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
         next
+    }
+
+    /// Steps one of the 5 live Skin Tone Tuner sliders by `delta` (optionally wrapping from max to
+    /// min when `wrap == true` on Enter), re-uploads live on GPU, and logs the 5-tuple.
+    pub fn step_skin_tune_field(&mut self, g: &Game<'_>, field: SkinTuneField, delta: f32, wrap: bool) -> SkinTune {
+        let cur = current_skin_tune();
+        let (old, lo, hi) = match field {
+            SkinTuneField::Luma => (cur.luma, 0.40f32, 1.50f32),
+            SkinTuneField::R => (cur.r, 0.30f32, 1.40f32),
+            SkinTuneField::G => (cur.g, 0.30f32, 1.40f32),
+            SkinTuneField::B => (cur.b, 0.30f32, 1.40f32),
+            SkinTuneField::Rough => (cur.rough, 0.50f32, 1.00f32),
+        };
+        let mut next = ((old + delta) * 100.0 + if old + delta >= 0.0 { 0.5 } else { -0.5 }) as i32 as f32 / 100.0;
+        if wrap && delta > 0.0 && old >= hi - 0.005 {
+            next = lo;
+        }
+        self.set_skin_tune_field(g, field, next)
+    }
+
+    /// Updates one of the 5 live Skin Tone Tuner sliders, switches preset to `Custom`, re-uploads
+    /// diffuse (or spec for `Rough`) immediately on the GPU, and logs the exact 5-tuple.
+    pub fn set_skin_tune_field(&mut self, g: &Game<'_>, field: SkinTuneField, val: f32) -> SkinTune {
+        use core::sync::atomic::Ordering::Relaxed;
+        let clamped = clamp_skin_tune_field(field, val);
+        match field {
+            SkinTuneField::Luma => SKIN_TUNE_LUMA.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::R => SKIN_TUNE_R.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::G => SKIN_TUNE_G.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::B => SKIN_TUNE_B.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::Rough => SKIN_TUNE_ROUGH.store(clamped.to_bits(), Relaxed),
+        }
+        SKIN_TONE_PRESET.store(SkinTonePreset::Custom as u8, Relaxed);
+        if field == SkinTuneField::Rough {
+            self.rebuild_spec_for_skin_tune(g);
+        } else {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tune: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
+        t
+    }
+
+    /// Re-calibrates and re-uploads every cached pack's specular/roughness texture using the live
+    /// `SKIN_TUNE_ROUGH` slider and triggers an immediate live rebind.
+    pub fn rebuild_spec_for_skin_tune(&mut self, g: &Game<'_>) {
+        let rough = current_skin_tune().rough;
+        let target_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
+        let mut rebuilt = 0usize;
+        for entry in &mut self.cache {
+            entry.spec_gen = entry.spec_gen.wrapping_add(1);
+            let name = format!("mr_bp_{}_s{}", entry.folder_name, entry.spec_gen);
+            let created = if let Some((w, h, ref raw)) = entry.raw_spec_rgba {
+                let mut rgba = raw.clone();
+                calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
+                g.create_texture(&name, w, h, &rgba).ok()
+            } else {
+                let mut v = Vec::with_capacity(64);
+                for _ in 0..16 {
+                    v.extend_from_slice(&[42, target_g, 220, 255]);
+                }
+                g.create_texture(&name, 4, 4, &v).ok()
+            };
+            if let Some(rt) = created {
+                if let Some(d) = rt.dict(g) {
+                    d.hold(g, true);
+                }
+                entry.tex_spec = Some(rt);
+                rebuilt += 1;
+            }
+        }
+        if rebuilt > 0 {
+            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Re-grades and re-uploads every cached pack's diffuse texture using the active
@@ -7837,13 +8030,17 @@ impl BodyPackManager {
             );
         }
         let tex_bump = solid(&format!("mr_bp_{}_n", pack.folder_name), FLAT_NORMAL_RGBA);
+        let mut raw_spec_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        let rough = current_skin_tune().rough;
+        let fallback_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
         let tex_spec = if let Some((w, h, mut rgba)) = pack.load_texture_rgba(pack.manifest.textures.spec.as_deref()) {
-            calibrate_ped_skin_spec_rgba(&mut rgba);
-            viper::log!("body_packs: decoded & matte-calibrated external spec {w}x{h} for '{}'", pack.folder_name);
+            raw_spec_rgba = Some((w, h, rgba.clone()));
+            calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
+            viper::log!("body_packs: decoded & matte-calibrated external spec {w}x{h} for '{}' (rough={:.2})", pack.folder_name, rough);
             let name = format!("mr_bp_{}_s", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
         } else {
-            solid(&format!("mr_bp_{}_s", pack.folder_name), [42, 220, 220, 255])
+            solid(&format!("mr_bp_{}_s", pack.folder_name), [42, fallback_g, 220, 255])
         };
         let tex_neutral = [
             solid(&format!("mr_bp_{}_nd", pack.folder_name), [128, 128, 128, 255]),
@@ -7856,6 +8053,8 @@ impl BodyPackManager {
             asset,
             raw_diffuse_srgb,
             diffuse_gen: 0,
+            raw_spec_rgba,
+            spec_gen: 0,
             tex_diffuse,
             tex_bump,
             tex_spec,
@@ -8397,6 +8596,26 @@ mod tests {
         // Sample with only unknown/non-skeleton bones is dropped cleanly.
         let only_unknown = [(0xdead_beef, 0.6), (0xbaad_f00d, 0.4), (0, 0.0), (0, 0.0)];
         assert!(super::filter_skeleton_weights(&only_unknown, |b| skel_tags.contains(&b)).is_none());
+
+        // Skin Tone Tuner sliders: clamping, preset->slider sync, and roughness scaling.
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Luma, 0.10), 0.40);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Luma, 2.50), 1.50);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::R, 0.10), 0.30);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::B, 1.90), 1.40);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Rough, 0.20), 0.50);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Rough, 1.20), 1.00);
+        super::sync_skin_tune_from_preset(SkinTonePreset::Cooler);
+        let tc = super::current_skin_tune();
+        assert!((tc.r - 0.57).abs() < 1e-4 && (tc.b - 0.91).abs() < 1e-4, "cooler sync={tc:?}");
+        super::sync_skin_tune_from_preset(SkinTonePreset::MatchHead);
+        let tm = super::current_skin_tune();
+        assert!((tm.luma - 0.82).abs() < 1e-4 && (tm.r - 0.62).abs() < 1e-4, "match sync={tm:?}");
+        let mut s_gloss = [120u8, 128, 120, 255];
+        let mut s_matte = [120u8, 128, 120, 255];
+        super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_gloss, 0.50);
+        super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_matte, 0.96);
+        assert!(s_matte[1] > s_gloss[1] + 90, "roughness scaling: gloss={} matte={}", s_gloss[1], s_matte[1]);
+        assert_eq!(SkinTonePreset::from_name("custom"), Some(SkinTonePreset::Custom));
     }
 
     #[test]
