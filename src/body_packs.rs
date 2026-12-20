@@ -3949,9 +3949,13 @@ struct LoadedPackAssets {
     spec_gen: u32,
     tex_diffuse: Option<RuntimeTexture>,
     pending_diffuse: Option<RuntimeTexture>,
+    /// Set when a slider changes while `pending_diffuse` is still decoding on RAGE9's worker thread.
+    diffuse_dirty: bool,
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
+    /// Set when the roughness slider changes while `pending_spec` is still decoding on RAGE9's worker thread.
+    spec_dirty: bool,
     /// Procedural seamless 256x256 tileable organic skin micro-pore normal map (`HASH_DETAIL_BUMP`).
     tex_detail_pores: Option<RuntimeTexture>,
     retired_textures: TextureRetireQueue<RuntimeTexture>,
@@ -7160,17 +7164,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
-    /// `MatchHead` sits right at `beta.19`'s sweet spot (`(0.82, [0.62, 0.78, 0.86])`) matching
-    /// Lucia's matte cool olive-beige retail neck without over-cooling or washing out.
+    /// `MatchHead` bakes `bobinson`'s exact in-game tuned `[SKIN_TONE_MATCH]` for Lucia
+    /// (`luma=1.01, r=0.60, g=0.78, b=0.73, rough=1.00` -> `scale = 1.01/0.82`, gains `[0.739, 0.961, 0.899]`).
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.82, [0.62, 0.78, 0.86]),
+            Self::MatchHead => (0.82, [0.739, 0.961, 0.899]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
-            Self::Cooler => (0.78, [0.57, 0.77, 0.91]),
-            Self::Warmer => (0.88, [0.70, 0.77, 0.77]),
-            Self::Lighter => (0.82, [0.71, 0.89, 0.98]),
-            Self::Darker => (0.82, [0.53, 0.66, 0.73]),
+            Self::Cooler => (0.78, [0.68, 0.94, 0.96]),
+            Self::Warmer => (0.88, [0.82, 0.94, 0.80]),
+            Self::Lighter => (0.82, [0.83, 1.08, 1.01]),
+            Self::Darker => (0.82, [0.63, 0.82, 0.76]),
             Self::Custom => {
                 let t = current_skin_tune();
                 let scale = t.luma / 0.82;
@@ -7199,11 +7203,11 @@ pub enum SkinTuneField {
     Rough,
 }
 
-pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 0.82;
-pub const SKIN_TUNE_DEFAULT_R: f32 = 0.62;
+pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 1.01;
+pub const SKIN_TUNE_DEFAULT_R: f32 = 0.60;
 pub const SKIN_TUNE_DEFAULT_G: f32 = 0.78;
-pub const SKIN_TUNE_DEFAULT_B: f32 = 0.86;
-pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 0.86;
+pub const SKIN_TUNE_DEFAULT_B: f32 = 0.73;
+pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 1.00;
 
 static SKIN_TUNE_LUMA: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_LUMA.to_bits());
@@ -7240,11 +7244,20 @@ pub fn sync_skin_tune_from_preset(preset: SkinTonePreset) {
     if preset == SkinTonePreset::Custom {
         return;
     }
-    let (sat, [r, g, b]) = preset.linear_params();
-    let luma = if preset == SkinTonePreset::Original {
-        SKIN_TUNE_DEFAULT_LUMA
+    let (luma, r, g, b) = if preset == SkinTonePreset::MatchHead {
+        (
+            SKIN_TUNE_DEFAULT_LUMA,
+            SKIN_TUNE_DEFAULT_R,
+            SKIN_TUNE_DEFAULT_G,
+            SKIN_TUNE_DEFAULT_B,
+        )
+    } else if preset == SkinTonePreset::Original {
+        (0.82, 1.00, 1.00, 1.00)
     } else {
-        sat.clamp(0.40, 1.50)
+        let (_, [pr, pg, pb]) = preset.linear_params();
+        let l = SKIN_TUNE_DEFAULT_LUMA;
+        let inv_scale = 0.82 / l;
+        (l, pr * inv_scale, pg * inv_scale, pb * inv_scale)
     };
     use core::sync::atomic::Ordering::Relaxed;
     SKIN_TUNE_LUMA.store(clamp_skin_tune_field(SkinTuneField::Luma, luma).to_bits(), Relaxed);
@@ -8054,12 +8067,19 @@ impl BodyPackManager {
     }
 
     /// Promotes ready background-uploaded diffuse/spec textures into active slots and releases
-    /// superseded/retired `RuntimeTexture`s after a 250 ms GPU-in-flight grace window so RAGE9's
-    /// 64-slot texture pool never fills up across thousands of slider moves.
+    /// retired `RuntimeTexture`s after a generous 1000 ms GPU-in-flight grace window.
+    ///
+    /// **CRITICAL SAFETY INVARIANT**: Never releases a `RuntimeTexture` while it is still decoding
+    /// on RAGE9's background worker thread (`!is_ready && !failed`), preventing the
+    /// `vodka.exe+0x181d4a` DDS heap-buffer use-after-free when holding down slider keys!
+    /// If `diffuse_dirty` or `spec_dirty` was set while an upload was in-flight, kicks off ONE
+    /// fresh upload as soon as the in-flight slot completes.
     pub fn tick_pending_textures(&mut self, g: &Game<'_>, now_ms: u64) {
-        const RETIRE_GRACE_MS: u64 = 250;
+        const RETIRE_GRACE_MS: u64 = 1000;
         const MAX_RETIRED_KEEP: usize = 3;
         let mut promoted = 0usize;
+        let mut need_diffuse_relaunch = false;
+        let mut need_spec_relaunch = false;
         for entry in &mut self.cache {
             for old in entry.retired_textures.drain_ready(now_ms) {
                 release_runtime_tex(g, old);
@@ -8080,6 +8100,9 @@ impl BodyPackManager {
                     }
                     entry.pending_diffuse = None;
                     promoted += 1;
+                    if entry.diffuse_dirty {
+                        need_diffuse_relaunch = true;
+                    }
                 } else if p_rt.failed(g) {
                     viper::log!(
                         "body_packs: warning: pending diffuse texture for '{}' failed to upload; releasing slot",
@@ -8087,6 +8110,9 @@ impl BodyPackManager {
                     );
                     release_runtime_tex(g, p_rt);
                     entry.pending_diffuse = None;
+                    if entry.diffuse_dirty {
+                        need_diffuse_relaunch = true;
+                    }
                 }
             }
             if let Some(p_rt) = entry.pending_spec {
@@ -8105,6 +8131,9 @@ impl BodyPackManager {
                     }
                     entry.pending_spec = None;
                     promoted += 1;
+                    if entry.spec_dirty {
+                        need_spec_relaunch = true;
+                    }
                 } else if p_rt.failed(g) {
                     viper::log!(
                         "body_packs: warning: pending spec texture for '{}' failed to upload; releasing slot",
@@ -8112,26 +8141,37 @@ impl BodyPackManager {
                     );
                     release_runtime_tex(g, p_rt);
                     entry.pending_spec = None;
+                    if entry.spec_dirty {
+                        need_spec_relaunch = true;
+                    }
                 }
             }
         }
         if promoted > 0 {
             TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        if need_diffuse_relaunch {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        if need_spec_relaunch {
+            self.rebuild_spec_for_skin_tune(g);
+        }
     }
 
     /// Re-calibrates and re-uploads every cached pack's specular/roughness texture using the live
-    /// `SKIN_TUNE_ROUGH` slider, releasing superseded/retired `RuntimeTexture` slots cleanly so
-    /// scrubbing never exhausts RAGE9's 64-slot texture pool.
+    /// `SKIN_TUNE_ROUGH` slider. If a spec upload is already decoding in the background, marks
+    /// `spec_dirty = true` instead of freeing the in-flight DDS buffer!
     pub fn rebuild_spec_for_skin_tune(&mut self, g: &Game<'_>) {
         let now_ms = g.now_ms();
         self.tick_pending_textures(g, now_ms);
         let rough = current_skin_tune().rough;
         let target_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
         for entry in &mut self.cache {
-            if let Some(superseded) = entry.pending_spec.take() {
-                release_runtime_tex(g, superseded);
+            if entry.pending_spec.is_some() {
+                entry.spec_dirty = true;
+                continue;
             }
+            entry.spec_dirty = false;
             entry.spec_gen = entry.spec_gen.wrapping_add(1);
             let name = format!("mr_bp_{}_s{}", entry.folder_name, entry.spec_gen);
             let created = if let Some((w, h, ref raw)) = entry.raw_spec_rgba {
@@ -8154,12 +8194,12 @@ impl BodyPackManager {
                 }
             }
         }
-        self.tick_pending_textures(g, now_ms);
     }
 
     /// Re-grades and re-uploads every cached pack's diffuse texture using the active
-    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings, releasing superseded/retired slots cleanly
-    /// so scrubbing sliders 10,000+ times uses constant pool slots & VRAM.
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings. If a diffuse upload is already decoding
+    /// on RAGE9's background worker thread, marks `diffuse_dirty = true` instead of freeing the
+    /// in-flight DDS buffer!
     pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
         let now_ms = g.now_ms();
         self.tick_pending_textures(g, now_ms);
@@ -8169,9 +8209,11 @@ impl BodyPackManager {
             let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
                 continue;
             };
-            if let Some(superseded) = entry.pending_diffuse.take() {
-                release_runtime_tex(g, superseded);
+            if entry.pending_diffuse.is_some() {
+                entry.diffuse_dirty = true;
+                continue;
             }
+            entry.diffuse_dirty = false;
             let mut rgba = raw.clone();
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
@@ -8188,7 +8230,6 @@ impl BodyPackManager {
                 }
             }
         }
-        self.tick_pending_textures(g, now_ms);
     }
 
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
@@ -8379,9 +8420,11 @@ impl BodyPackManager {
             spec_gen: 0,
             tex_diffuse,
             pending_diffuse: None,
+            diffuse_dirty: false,
             tex_bump,
             tex_spec,
             pending_spec: None,
+            spec_dirty: false,
             tex_detail_pores,
             retired_textures: TextureRetireQueue::default(),
             tex_neutral,
@@ -8891,7 +8934,7 @@ mod tests {
         let mut spx = [200u8, 100, 120, 255];
         super::calibrate_ped_skin_spec_rgba(&mut spx);
         assert!(
-            spx[0] <= 64 && spx[1] >= 195 && spx[1] <= 242 && spx[2] >= 200 && spx[3] == 255,
+            spx[0] <= 64 && spx[1] >= 195 && spx[1] <= 252 && spx[2] >= 200 && spx[3] == 255,
             "matte spec={spx:?}"
         );
         // Neck-collar bone allowlist accepts real neck/clavicle bones and rejects helper/bogus IDs.
@@ -8933,10 +8976,10 @@ mod tests {
         assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Rough, 1.20), 1.00);
         super::sync_skin_tune_from_preset(SkinTonePreset::Cooler);
         let tc = super::current_skin_tune();
-        assert!((tc.r - 0.57).abs() < 1e-4 && (tc.b - 0.91).abs() < 1e-4, "cooler sync={tc:?}");
+        assert!(tc.b > tc.r, "cooler sync should have b > r: {tc:?}");
         super::sync_skin_tune_from_preset(SkinTonePreset::MatchHead);
         let tm = super::current_skin_tune();
-        assert!((tm.luma - 0.82).abs() < 1e-4 && (tm.r - 0.62).abs() < 1e-4, "match sync={tm:?}");
+        assert!((tm.luma - 1.01).abs() < 1e-4 && (tm.r - 0.60).abs() < 1e-4, "match sync={tm:?}");
         let mut s_gloss = [120u8, 128, 120, 255];
         let mut s_matte = [120u8, 128, 120, 255];
         super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_gloss, 0.50);

@@ -550,7 +550,7 @@ fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
 /// from `dh + 0x880` (0.4.3-beta.2: removed all tattoos but two) and empty the material block's
 /// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
 /// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
-pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(false);
+pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
 #[inline]

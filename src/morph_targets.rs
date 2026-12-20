@@ -607,6 +607,164 @@ pub fn parse_glb_morph_targets(data: &[u8]) -> Option<MorphBank> {
     bank.has_any().then_some(bank)
 }
 
+/// Returns `true` if `name` is a lower-jaw / mandible joint on a custom `.glb`/`.vrm` rig.
+fn is_jaw_joint_name(name: &str) -> bool {
+    let c: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if c.is_empty()
+        || c.contains("upperjaw")
+        || c.contains("jawupper")
+        || c.contains("jawclose")
+        || c.contains("jawline")
+    {
+        return false;
+    }
+    c == "jaw"
+        || c == "lowerjaw"
+        || c == "facialjaw"
+        || c == "facialcjaw"
+        || c == "fbjaw"
+        || c == "mandible"
+        || c.ends_with("jaw")
+        || c.starts_with("jaw")
+}
+
+/// Synthesizes a virtual `MorphChannel::JawOpen` deformation for bone-only `.glb`/`.vrm` rigs
+/// (e.g. `Beast_classic`) that have a skinned `jaw` joint (and optional lower-teeth/tongue
+/// descendants) but NO authored `JawOpen`/`aa` morph targets.
+///
+/// Rotating jaw-weighted vertices around the GLB's own `jaw` joint pivot (`~22 deg` downward)
+/// inside the CPU->GPU morph pipeline drives both live speech (`FACIAL_jaw`) and the manual
+/// `Facial Expressions -> Jaw Open` menu slider with ZERO 19 cm bone-pivot detachment!
+pub fn synthesize_jawbone_morph_if_missing(
+    asset: &viper::glb::GlbAsset,
+    bank: &mut Option<MorphBank>,
+) -> usize {
+    let jaw_pivot_from_ibm = |ji: usize| -> Option<[f32; 3]> {
+        let m = asset.inverse_bind_matrices.get(ji)?;
+        // Column-major rigid inverse-bind matrix: joint bind pos = -(R^T * t).
+        let p = [
+            -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]),
+            -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]),
+            -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]),
+        ];
+        (p[0].is_finite() && p[1].is_finite() && p[2].is_finite()).then_some(p)
+    };
+    synthesize_jawbone_morph_from_slices(
+        &asset.positions,
+        &asset.joints,
+        &asset.weights,
+        &asset.joint_names,
+        &asset.joint_parents,
+        jaw_pivot_from_ibm,
+        bank,
+    )
+}
+
+pub(crate) fn synthesize_jawbone_morph_from_slices<F: Fn(usize) -> Option<[f32; 3]>>(
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    joint_names: &[String],
+    joint_parents: &[Option<u16>],
+    joint_bind_pos: F,
+    bank: &mut Option<MorphBank>,
+) -> usize {
+    if bank
+        .as_ref()
+        .is_some_and(|b| !b.channels[MorphChannel::JawOpen as usize].is_empty())
+    {
+        return 0;
+    }
+    let Some(jaw_idx) = joint_names.iter().position(|n| is_jaw_joint_name(n)) else {
+        return 0;
+    };
+    let n_joints = joint_names.len();
+    let mut is_jaw_subtree = vec![false; n_joints];
+    is_jaw_subtree[jaw_idx] = true;
+    // Include any descendant joints parented under `jaw` (lower teeth, chin, tongue, lower lip).
+    for _ in 0..8 {
+        let mut changed = false;
+        for j in 0..n_joints {
+            if !is_jaw_subtree[j] {
+                if let Some(p) = joint_parents.get(j).copied().flatten() {
+                    if (p as usize) < n_joints && is_jaw_subtree[p as usize] {
+                        is_jaw_subtree[j] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Collect every vertex weighted to the jaw subtree.
+    let mut jaw_verts: Vec<(usize, f32)> = Vec::new();
+    let mut sum_p = [0.0f32; 3];
+    let mut sum_w = 0.0f32;
+    for vi in 0..positions.len() {
+        let js = joints.get(vi).copied().unwrap_or([0; 4]);
+        let ws = weights.get(vi).copied().unwrap_or([0.0; 4]);
+        let mut jw = 0.0f32;
+        for k in 0..4 {
+            let ji = js[k] as usize;
+            if ji < n_joints && is_jaw_subtree[ji] && ws[k] > 1e-4 {
+                jw += ws[k];
+            }
+        }
+        if jw > 0.02 {
+            let jw = jw.clamp(0.0, 1.0);
+            jaw_verts.push((vi, jw));
+            let p = positions[vi];
+            sum_p[0] += p[0] * jw;
+            sum_p[1] += p[1] * jw;
+            sum_p[2] += p[2] * jw;
+            sum_w += jw;
+        }
+    }
+    if jaw_verts.is_empty() || sum_w <= 1e-4 {
+        return 0;
+    }
+
+    let pivot = joint_bind_pos(jaw_idx)
+        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+        .unwrap_or([sum_p[0] / sum_w, sum_p[1] / sum_w + 0.03, sum_p[2] / sum_w - 0.04]);
+
+    // Detect whether the snout/chin points +Z or -Z relative to the jaw pivot so opening ALWAYS
+    // rotates the chin DOWNWARD (-Y)!
+    let mean_dz = (sum_p[2] / sum_w) - pivot[2];
+    let dir_sign = if mean_dz < -1e-4 { -1.0f32 } else { 1.0f32 };
+    // ~22 deg max opening: cos(0.384) = 0.9272, sin(0.384) = 0.3746.
+    const COS_A: f32 = 0.927_183_9;
+    let sin_a = 0.374_606_6 * dir_sign;
+
+    let mut samples: Vec<MorphSample> = Vec::with_capacity(jaw_verts.len());
+    for (vi, jw) in jaw_verts {
+        let p = positions[vi];
+        let dy = p[1] - pivot[1];
+        let dz = p[2] - pivot[2];
+        let ny = dy * COS_A - dz * sin_a;
+        let nz = dy * sin_a + dz * COS_A;
+        let delta = [0.0, (ny - dy) * jw, (nz - dz) * jw];
+        if delta[1] * delta[1] + delta[2] * delta[2] > 1e-10 {
+            samples.push(MorphSample { base_pos: p, delta });
+        }
+    }
+    if samples.is_empty() {
+        return 0;
+    }
+    let count = samples.len();
+    let b = bank.get_or_insert_with(MorphBank::default);
+    b.channels[MorphChannel::JawOpen as usize] = samples;
+    b.matched_names.push(alloc::format!("JawBone:{}", joint_names[jaw_idx]));
+    count
+}
+
 /// Applies `GlbToBind`'s linear transform (scale + axis + sign, without translation) to a delta.
 #[inline]
 pub fn map_delta_to_bind(map: &GlbToBind, d: [f32; 3]) -> [f32; 3] {
@@ -1114,5 +1272,45 @@ mod tests {
         assert!(active[MorphChannel::BlinkLeft as usize] == 0.0);
         assert!(active[MorphChannel::BlinkRight as usize] > 0.7);
         assert!(active[MorphChannel::BlinkBoth as usize] > 0.35);
+    }
+
+    #[test]
+    fn synthesize_jawbone_morph_drives_jaw_and_descendant_verts_downward() {
+        let joint_names = [
+            String::from("Head"),
+            String::from("Jaw"),
+            String::from("LowerTeeth"),
+        ];
+        let joint_parents = [None, Some(0), Some(1)];
+        let bind_pos = [
+            [0.0, 1.60, 0.0],
+            [0.0, 1.54, 0.02], // jaw pivot
+            [0.0, 1.51, 0.08], // lower teeth under jaw
+        ];
+        let positions = [
+            [0.0, 1.65, 0.05], // forehead (Head only -> must NOT move)
+            [0.0, 1.50, 0.12], // chin (Jaw -> must move DOWN -Y)
+            [0.0, 1.51, 0.10], // lower teeth (descendant -> must move DOWN -Y)
+        ];
+        let joints = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]];
+        let weights = [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+
+        let mut bank: Option<MorphBank> = None;
+        let n = synthesize_jawbone_morph_from_slices(
+            &positions,
+            &joints,
+            &weights,
+            &joint_names,
+            &joint_parents,
+            |ji| bind_pos.get(ji).copied(),
+            &mut bank,
+        );
+        assert_eq!(n, 2, "chin + lower teeth must get virtual JawOpen deltas");
+        let b = bank.expect("bank synthesized");
+        let ch = &b.channels[MorphChannel::JawOpen as usize];
+        assert_eq!(ch.len(), 2);
+        // Both chin and lower teeth sit in front (+Z) of pivot, so opening moves them downward (-Y).
+        assert!(ch[0].delta[1] < -0.02, "chin delta={:?}", ch[0].delta);
+        assert!(ch[1].delta[1] < -0.02, "teeth delta={:?}", ch[1].delta);
     }
 }

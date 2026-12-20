@@ -102,7 +102,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.26";
+pub const MOD_VERSION: &str = "0.4.3-beta.27";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -1920,6 +1920,13 @@ impl FrontendState {
             }
             viper::log!(
                 "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                display_mesh_label(&glb_path),
+            );
+        }
+        let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
+        if virt_jaw > 0 {
+            viper::log!(
+                "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
                 display_mesh_label(&glb_path),
             );
         }
@@ -6625,9 +6632,16 @@ impl ReplaceMenu {
                 } else {
                     truncate_display_label(&clean, MAX_ROW_CHARS)
                 };
+                let src_badge = if !stored_path.contains('\\') && !stored_path.contains('/') {
+                    "Game"
+                } else if stored_path.to_ascii_lowercase().contains("appdata") {
+                    "AppData"
+                } else {
+                    "Ext"
+                };
                 rows.push(
                     Row::action(label)
-                        .detail(kind)
+                        .detail(format!("{kind} · {src_badge}"))
                         .description(format!("{clean}  [{kind} | {src_hint}] — {}", TR.t("glb.file_desc"))),
                 );
             }
