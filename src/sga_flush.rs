@@ -36,6 +36,9 @@ pub const SGA_DEVICE_CREATE_PLACED_SRV_RVA: usize = 0x04EC_C800;
 pub const SGA_IMAGE_MAP_RVA: usize = 0x0512_1690;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const SGA_IMAGE_UNMAP_RVA: usize = 0x04E8_ABE0;
+/// RAGE9 `grcInstanceData::GetTextureView(data, slot)` (`0x144EE12A0`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const GRC_INSTANCE_GET_TEXTURE_VIEW_RVA: usize = 0x04EE_12A0;
 /// RAGE9 `sga::CreateBuffer` (`0x140AD0AD0`, called by `CPedRenderData_BuildSkinRemap` `0x1427BB1C3`).
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const SGA_CREATE_BUFFER_RVA: usize = 0x00AD_0AD0;
@@ -1479,6 +1482,46 @@ mod win64 {
         Some(buf)
     }
 
+    #[repr(C)]
+    struct CallGetTexViewArg {
+        fn_addr: usize,
+        data: usize,
+        slot: u16,
+        _pad: [u8; 6],
+        out_view: usize,
+    }
+
+    extern "win64" fn thunk_get_tex_view(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallGetTexViewArg);
+            type FnGetTexView = unsafe extern "C" fn(usize, u16) -> usize;
+            let f: FnGetTexView = core::mem::transmute(a.fn_addr);
+            a.out_view = f(a.data, a.slot);
+            1
+        }
+    }
+
+    pub unsafe fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+        if !plausible(data) || slot >= 256 {
+            return None;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return None;
+        }
+        let mut arg = CallGetTexViewArg {
+            fn_addr: base + GRC_INSTANCE_GET_TEXTURE_VIEW_RVA,
+            data,
+            slot,
+            _pad: [0; 6],
+            out_view: 0,
+        };
+        if call_guarded(thunk_get_tex_view, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            return None;
+        }
+        Some(arg.out_view)
+    }
+
     pub unsafe fn deferred_delete_sga_buffer(sga_buf: usize) -> bool {
         if !plausible(sga_buf) {
             return false;
@@ -1687,6 +1730,22 @@ pub unsafe fn create_skin_remap_sga_buffer(data: &[u16]) -> Option<usize> {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn create_skin_remap_sga_buffer(_data: &[u16]) -> Option<usize> {
     None
+}
+
+/// VEH-guarded `grcInstanceData::GetTextureView(data, slot)` (`0x144EE12A0`).
+/// Returns `None` if `data` is invalid, `slot >= 256`, or RAGE9 freed/recycled `grcInstanceData`
+/// concurrently during an outfit rebuild (prevents `0xC0000005` at `game+0x4ee12b8`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+    unsafe { win64::safe_instance_get_texture_view(data, slot) }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+    if data < 0x1_0000 || slot >= 256 {
+        return None;
+    }
+    Some(0)
 }
 
 /// Queues a replaced `sgaBuffer*` into RAGE9's frame-safe deferred-delete ring (`0x1400F9E50`,
@@ -2143,5 +2202,14 @@ mod tests {
         };
         assert_eq!(del.ptr, 0x1234_5678);
         assert_eq!(del.kind, 1);
+    }
+
+    #[test]
+    fn safe_instance_get_texture_view_rejects_null_and_oob_slot() {
+        assert_eq!(safe_instance_get_texture_view(0, 0), None);
+        assert_eq!(safe_instance_get_texture_view(0x100, 0), None);
+        assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, 256), None);
+        assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, u16::MAX), None);
+        assert!(safe_instance_get_texture_view(0x1_0000_0000, 4).is_some());
     }
 }

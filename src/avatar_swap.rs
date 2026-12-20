@@ -26,8 +26,7 @@ use viper::native_mesh::{
     PedComponentGuard, ShaderTextureBackup, SoaTemplate, TextureBindings,
     bind_shader_group_texture_hashes, bind_shader_group_textures, bind_to_vertex_space,
     build_color_palette, build_native_vb, build_rage_meshlet_buf, drawable_first_shader_index,
-    glb_joint_positions, hide_ped_components_keep, inspect_geometry, instance_get_texture_view,
-    map_to_palette, model_palette, native_joint_ids, OUR_VIEWS, ped_draw_handler, ped_skeleton,
+    glb_joint_positions, hide_ped_components_keep, inspect_geometry, map_to_palette, model_palette, native_joint_ids, OUR_VIEWS, ped_draw_handler, ped_skeleton,
     plausible, render_data_ptrs, resolve_runtime_texture_ptr, restore_ped_components,
     set_all_geometry_shaders, sg_diffuse_shader, skeleton_bone_index,
     sort_triangles_spatially,
@@ -4384,7 +4383,8 @@ impl EnhancedAvatarSwap {
                 }
                 for slot in self.slot_cache.slots(sh).into_iter().flatten() {
                     {
-                        let cur_view = instance_get_texture_view(data, slot);
+                        let cur_view = crate::sga_flush::safe_instance_get_texture_view(data, slot)
+                            .unwrap_or(0);
                         if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                             drifted = true;
                             break;

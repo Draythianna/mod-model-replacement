@@ -24,8 +24,7 @@ use viper::native_mesh::{
     ShaderTextureBackup, SoaTemplate, TextureBindings, bind_shader_group_texture_hashes,
     bind_shader_group_textures, bind_to_vertex_space, build_color_palette, build_native_vb,
     build_rage_meshlet_buf, drawable_first_shader_index, glb_joint_positions,
-    hide_ped_components_keep, inspect_geometry, inspect_model, instance_get_texture_view,
-    map_to_palette, model_palette, ped_draw_handler, ped_skeleton, plausible, render_data_ptrs,
+    hide_ped_components_keep, inspect_geometry, inspect_model, map_to_palette, model_palette, ped_draw_handler, ped_skeleton, plausible, render_data_ptrs,
     resolve_runtime_texture_ptr, restore_ped_components, set_all_geometry_shaders,
     sg_diffuse_shader, skeleton_bone_index, sort_triangles_spatially,
 };
@@ -6678,6 +6677,7 @@ fn tick_swap_textures(
         swap.skin_sync_wrote = false;
     }
     crate::avatar_swap::SKIN_TRUST.store(skin_sync_due && trusted, core::sync::atomic::Ordering::Relaxed);
+    let mut any_skin_rebuilt = false;
     if skin_sync_due && swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
         let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
         for rdp in crate::live_ptrs::render_data_ptrs(dh) {
@@ -6688,6 +6688,7 @@ fn tick_swap_textures(
                 &mut swap.gpu_skin_u32_backup,
                 &mut swap.gpu_skin_u16_backup,
             ) {
+                any_skin_rebuilt = true;
                 viper::log!("body_packs: the game rebuilt the character's skin tables (a piece was added); re-applying the pack's bones on the new ones");
             }
             let _ = unsafe {
@@ -6727,8 +6728,15 @@ fn tick_swap_textures(
         }
     }
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
+    if any_skin_rebuilt {
+        // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries
+        // and defer the shader-group texture walk until the rebuild settles (prevents dereferencing
+        // freed/recycled `grcInstanceData` pointers at `game+0x4ee12b8`!).
+        swap.slot_cache = Default::default();
+        swap.last_walk_ms = now_ms;
+    }
     let t_a = viper_rt::sys::now_us();
-    if !walk_due {
+    if !walk_due || any_skin_rebuilt {
         if let Some(line) = swap.upkeep_perf.record(now_ms, t_a.saturating_sub(t_start), None) {
             viper::log!("body_packs: upkeep {line}");
         }
@@ -6773,25 +6781,27 @@ fn tick_swap_textures(
     let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
 
     for sg in live_sgs {
-        // Groups of the live entries: plain reads.
+        if !outfit_unchanged && !readable(sg, 0x20) {
+            continue;
+        }
+        // Groups of the live entries: plain reads (validated above during outfit transitions).
         let sh_arr = rdu(sg + nm::SG_SHADERS);
         let sh_cnt = (unsafe { core::ptr::read_unaligned((sg + nm::SG_COUNT) as *const u16) } as usize).min(64);
-        if sh_cnt == 0 || !plausible(sh_arr) {
+        if sh_cnt == 0 || !plausible(sh_arr) || (!outfit_unchanged && !readable(sh_arr, sh_cnt * 8)) {
             continue;
         }
         let mut drifted = false;
         for si in 0..sh_cnt {
             let sh = rdu(sh_arr + si * 8);
-            if !plausible(sh) {
+            if !plausible(sh) || (!outfit_unchanged && !readable(sh, 0x30)) {
                 continue;
             }
             let data = rdu(sh + nm::SHADER_DATA);
-            if !plausible(data) {
+            if !plausible(data) || (!outfit_unchanged && !readable(data, 0x30)) {
                 continue;
             }
             for slot in swap.slot_cache.slots(sh).into_iter().flatten() {
-                {
-                    let cur_view = instance_get_texture_view(data, slot);
+                if let Some(cur_view) = sga_flush::safe_instance_get_texture_view(data, slot) {
                     if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                         drifted = true;
                         break;
