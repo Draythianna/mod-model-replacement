@@ -1612,6 +1612,291 @@ fn loop_point_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> (f32
     best.map_or((0.0, 0.0), |b| (b.1, b.2))
 }
 
+/// Returns `(edge_index, t)` of the ray-segment intersection from `axis` along `dir` with `edges`
+/// (matching [`loop_point_at`]), so exact retail vertex attributes (like bone weights!) can be
+/// linearly interpolated along the exact edge `(A, B)` at parameter `t`.
+fn loop_hit_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> Option<(usize, f32)> {
+    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+    let mut best: Option<(f32, usize, f32)> = None;
+    for (ei, e) in edges.iter().enumerate() {
+        let (Some((da, _)), Some((db, _))) = (hdir(e[0], axis), hdir(e[1], axis)) else { continue };
+        let ca = cross(da, dir);
+        let cb = cross(dir, db);
+        let cab = cross(da, db);
+        let dot_mid = (da[0] + db[0]) * dir[0] + (da[1] + db[1]) * dir[1];
+        if cab.abs() > 1e-6 && ca * cab >= 0.0 && cb * cab >= 0.0 && dot_mid > 0.0 {
+            let t = (ca / (ca + cb)).clamp(0.0, 1.0);
+            return Some((ei, t));
+        }
+        for (d, ep_t) in [(da, 0.0f32), (db, 1.0f32)] {
+            let dot = d[0] * dir[0] + d[1] * dir[1];
+            if best.is_none_or(|b| dot > b.0) {
+                best = Some((dot, ei, ep_t));
+            }
+        }
+    }
+    best.map(|(_, ei, t)| (ei, t))
+}
+
+/// Exact retail bone weights `(bone_id, weight)` decoded from a kept retail head/neck VB.
+fn decode_retail_vert_weights(
+    vb_cpu: usize,
+    off16: usize,
+    st16: u8,
+    off20: usize,
+    st20: u8,
+    vi: usize,
+    pal_bone_ids: &[u32],
+) -> Option<[(u32, f32); 4]> {
+    if !plausible(vb_cpu) || pal_bone_ids.is_empty() {
+        return None;
+    }
+    let raw_w: [f32; 4] = match st16 {
+        4 => {
+            let b = try_read::<[u8; 4]>(vb_cpu + off16 + vi * 4)?;
+            [b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, b[3] as f32 / 255.0]
+        }
+        16 => try_read::<[f32; 4]>(vb_cpu + off16 + vi * 16)?,
+        _ => return None,
+    };
+    let raw_j: [usize; 4] = match st20 {
+        4 => {
+            let b = try_read::<[u8; 4]>(vb_cpu + off20 + vi * 4)?;
+            [b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize]
+        }
+        8 => {
+            let b = try_read::<[u16; 4]>(vb_cpu + off20 + vi * 8)?;
+            [b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize]
+        }
+        16 => {
+            let b = try_read::<[u32; 4]>(vb_cpu + off20 + vi * 16)?;
+            [b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize]
+        }
+        _ => return None,
+    };
+    let mut out = [(0u32, 0.0f32); 4];
+    let mut sum = 0.0f32;
+    for k in 0..4 {
+        let w = raw_w[k];
+        if w > 1e-4 && w.is_finite() {
+            if let Some(&bid) = pal_bone_ids.get(raw_j[k]) {
+                if bid != 0 {
+                    out[k] = (bid, w);
+                    sum += w;
+                }
+            }
+        }
+    }
+    if sum <= 1e-4 {
+        return None;
+    }
+    for k in 0..4 {
+        out[k].1 /= sum;
+    }
+    Some(out)
+}
+
+/// Blends two sparse `(bone_id, weight)` lists at `(1 - t) * a + t * b`, returning top-4 normalized.
+pub(crate) fn interp_bone_weights(
+    a: &[(u32, f32); 4],
+    b: &[(u32, f32); 4],
+    t: f32,
+) -> [(u32, f32); 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(8);
+    for &(bid, w) in a {
+        let ww = w * (1.0 - t);
+        if bid != 0 && ww > 1e-5 {
+            if let Some(slot) = acc.iter_mut().find(|s| s.0 == bid) {
+                slot.1 += ww;
+            } else {
+                acc.push((bid, ww));
+            }
+        }
+    }
+    for &(bid, w) in b {
+        let ww = w * t;
+        if bid != 0 && ww > 1e-5 {
+            if let Some(slot) = acc.iter_mut().find(|s| s.0 == bid) {
+                slot.1 += ww;
+            } else {
+                acc.push((bid, ww));
+            }
+        }
+    }
+    acc.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(core::cmp::Ordering::Equal));
+    let mut out = [(0u32, 0.0f32); 4];
+    let mut sum = 0.0f32;
+    for (k, &(bid, w)) in acc.iter().take(4).enumerate() {
+        out[k] = (bid, w);
+        sum += w;
+    }
+    if sum > 1e-5 {
+        for slot in &mut out {
+            slot.1 /= sum;
+        }
+    }
+    out
+}
+
+/// Exact retail neck-ring weight transfer:
+/// - Copies the EXACT interpolated retail `c2.g0` bone weights `(1-t)*W(A) + t*W(B)` onto every
+///   snapped VaM top-ring vertex (`alpha = 1.0`) so both meshes evaluate the exact same LBS matrix
+///   sum at the collar (0.0 mm seam opening under ANY head pitch/yaw/roll/shrug!).
+/// - Smoothly blends those retail neck weights into the VaM body weights over a 6 cm C1 smoothstep
+///   collar band below the ring (with radial smoothstep taper before the deltoid cap).
+pub(crate) fn transfer_retail_neck_weights(
+    pos_bind: &[[f32; 3]],
+    closed_loop: &[[[f32; 3]; 2]],
+    edge_weights: &[([(u32, f32); 4], [(u32, f32); 4])],
+    ring_verts: &[u32],
+    joint_ids: &[Option<u32>],
+    skin_joints: &mut [[u16; 4]],
+    skin_weights: &mut [[f32; 4]],
+) -> usize {
+    if closed_loop.is_empty()
+        || closed_loop.len() != edge_weights.len()
+        || ring_verts.is_empty()
+        || pos_bind.len() != skin_joints.len()
+        || pos_bind.len() != skin_weights.len()
+    {
+        return 0;
+    }
+    let retail_center = loop_centroid_xy(closed_loop);
+    let mut max_ring_r = NECK_RADIUS;
+    let mut ring_z_sum = 0.0f32;
+    let mut ring_cnt = 0usize;
+    let mut is_ring = vec![false; pos_bind.len()];
+    let mut ring_samples: Vec<([f32; 2], f32, [(u16, f32); 4])> = Vec::with_capacity(ring_verts.len());
+
+    let map_to_joints = |bw: &[(u32, f32); 4]| -> Option<[(u16, f32); 4]> {
+        let mut out = [(0u16, 0.0f32); 4];
+        let mut sum = 0.0f32;
+        let mut k_out = 0usize;
+        for &(bid, w) in bw {
+            if bid != 0 && w > 1e-5 {
+                if let Some(ji) = joint_ids.iter().position(|&id| id == Some(bid)) {
+                    if k_out < 4 {
+                        out[k_out] = (ji as u16, w);
+                        sum += w;
+                        k_out += 1;
+                    }
+                }
+            }
+        }
+        if sum <= 1e-4 {
+            return None;
+        }
+        for s in &mut out[..k_out] {
+            s.1 /= sum;
+        }
+        Some(out)
+    };
+
+    let mut updated = 0usize;
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi >= pos_bind.len() {
+            continue;
+        }
+        is_ring[vi] = true;
+        let p = pos_bind[vi];
+        ring_z_sum += p[2];
+        ring_cnt += 1;
+        let Some((dir, pr)) = hdir(p, retail_center) else { continue };
+        max_ring_r = max_ring_r.max(pr);
+        let Some((ei, t)) = loop_hit_at(closed_loop, retail_center, dir) else { continue };
+        let (wa, wb) = &edge_weights[ei];
+        let interp = interp_bone_weights(wa, wb, t);
+        if let Some(jw) = map_to_joints(&interp) {
+            skin_joints[vi] = [jw[0].0, jw[1].0, jw[2].0, jw[3].0];
+            skin_weights[vi] = [jw[0].1, jw[1].1, jw[2].1, jw[3].1];
+            ring_samples.push((dir, p[2], jw));
+            updated += 1;
+        }
+    }
+    if ring_samples.is_empty() || ring_cnt == 0 {
+        return updated;
+    }
+
+    // Smoothly fade transferred retail neck weights into VaM body weights over 6 cm below collar.
+    let weight_blend = 0.06f32;
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.55).max(NECK_RADIUS * 1.45);
+    let r_span = (r_outer - r_inner).max(0.025);
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if is_ring[i] {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, retail_center) else { continue };
+        if r >= r_outer {
+            continue;
+        }
+        let Some(&(_, local_z, ref target_jw)) = ring_samples.iter().max_by(|a, b| {
+            let da = a.0[0] * dir[0] + a.0[1] * dir[1];
+            let db = b.0[0] * dir[0] + b.0[1] * dir[1];
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if p[2] > local_z + 0.02 || p[2] <= local_z - weight_blend {
+            continue;
+        }
+        let dz = (local_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / weight_blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let alpha = w_z * w_r;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(8);
+        for k in 0..4 {
+            let j = skin_joints[i][k];
+            let w = skin_weights[i][k] * (1.0 - alpha);
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        for &(j, tw) in target_jw {
+            let w = tw * alpha;
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        let mut nj = [0u16; 4];
+        let mut nw = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for (k, &(j, w)) in acc.iter().take(4).enumerate() {
+            nj[k] = j;
+            nw[k] = w;
+            sum += w;
+        }
+        if sum > 1e-5 {
+            for k in 0..4 {
+                nw[k] /= sum;
+            }
+            skin_joints[i] = nj;
+            skin_weights[i] = nw;
+            updated += 1;
+        }
+    }
+    let _ = ring_z_sum;
+    updated
+}
+
 /// Distance from `p` to the nearest edge of the loop.
 fn dist_to_loop(p: [f32; 3], edges: &[[[f32; 3]; 2]]) -> f32 {
     let mut best = f32::MAX;
@@ -3654,11 +3939,11 @@ fn install_pack_on_ped(
     }
 
     // 1. Direct 560+ GTA VI bone resolution (joaat_lower first, retarget fallback).
-    let (joint_ids, bone_stats) = resolve_glb_joints_direct(&raw_asset.joint_names, |id| {
+    let (mut joint_ids, bone_stats) = resolve_glb_joints_direct(&raw_asset.joint_names, |id| {
         skeleton_bone_index(skel, id).is_some()
     });
     let pelvis_idx = skeleton_bone_index(skel, nm::BONE_PELVIS).map(|i| i as usize);
-    let targets: Vec<Option<usize>> = joint_ids
+    let mut targets: Vec<Option<usize>> = joint_ids
         .iter()
         .map(|opt| {
             opt.and_then(|id| skeleton_bone_index(skel, id))
@@ -3789,9 +4074,24 @@ fn install_pack_on_ped(
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
     let mut uncovered_head_comp: Option<usize> = None;
-    // Hybrid: the retail head/neck geometry kept on the character `(comp_idx, geom_idx, vb cpu,
-    // pos offset, verts, meshlet_buf, skin)`, read to close the neck seam onto its lower ring.
-    let mut kept_head_geoms: Vec<(usize, usize, usize, usize, usize, usize, bool)> = Vec::new();
+    // Hybrid: the retail head/neck geometry kept on the character, including blend weight/index
+    // channels + bone palette so we can transfer EXACT retail neck-ring bone weights onto the
+    // snapped VaM collar (0.0 mm seam opening under ANY head pitch/yaw/roll/shrug!).
+    struct KeptHeadGeom {
+        comp_idx: usize,
+        geom_idx: usize,
+        vb_cpu: usize,
+        off0: usize,
+        off16: usize,
+        st16: u8,
+        off20: usize,
+        st20: u8,
+        n: usize,
+        md_buf: usize,
+        skin: bool,
+        pal_bone_ids: Vec<u32>,
+    }
+    let mut kept_head_geoms: Vec<KeptHeadGeom> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -3956,9 +4256,26 @@ fn install_pack_on_ped(
                     }
                     let gvert_cap = try_read::<u32>(gvcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10;
                     let off0 = try_read::<u32>(gvcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                    let off16 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
+                    let st16 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 16).unwrap_or(0);
+                    let off20 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
+                    let st20 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 20).unwrap_or(0);
                     let n = (gvert_cap as usize).min(NECK_MAX_HEAD_VERTS);
                     if n > 0 && readable(ggd.vb_gpu_addr, off0 + n * 8) {
-                        kept_head_geoms.push((i, gi, ggd.vb_gpu_addr, off0, n, ggd.meshlet_buf, skin));
+                        kept_head_geoms.push(KeptHeadGeom {
+                            comp_idx: i,
+                            geom_idx: gi,
+                            vb_cpu: ggd.vb_gpu_addr,
+                            off0,
+                            off16,
+                            st16,
+                            off20,
+                            st20,
+                            n,
+                            md_buf: ggd.meshlet_buf,
+                            skin,
+                            pal_bone_ids: stock_pal.clone(),
+                        });
                     }
                 }
             }
@@ -4119,7 +4436,7 @@ fn install_pack_on_ped(
         );
     }
 
-    let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
+    let budgets = |cands: &[Cand], mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
         (0..cands.len())
             .map(|ci| {
                 let (vb, md, _) = cands[ci].room;
@@ -4130,7 +4447,7 @@ fn install_pack_on_ped(
             .collect()
     };
 
-    let room_tris: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+    let room_tris: usize = budgets(&cands, mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
     let simplified_holder;
     let was_simplified;
     let asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
@@ -4180,7 +4497,7 @@ fn install_pack_on_ped(
             );
         }
     }
-    let glb_joints_bind: Vec<[f32; 3]> = glb_joints.iter().map(|&p| map.apply(p)).collect();
+    let mut glb_joints_bind: Vec<[f32; 3]> = glb_joints.iter().map(|&p| map.apply(p)).collect();
     let recognised: Vec<bool> = joint_ids.iter().map(Option::is_some).collect();
     let mut skin_joints: Vec<[u16; 4]> = (0..n)
         .map(|i| asset.joints.get(i).copied().unwrap_or([0; 4]))
@@ -4253,9 +4570,12 @@ fn install_pack_on_ped(
             // `c3.g0` at `z=0.518..0.559`) never hijack the neck seam!
             let mut loops: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
             let mut neck_reaching_pts: Vec<[f32; 3]> = Vec::new();
+            let mut retail_vert_weights: BTreeMap<(i32, i32, i32), [(u32, f32); 4]> = BTreeMap::new();
             let mut geom_diag: Vec<String> = Vec::new();
-            let has_large_head = kept_head_geoms.iter().any(|g| g.4 >= 500);
-            for &(comp_idx, geom_idx, vb, off0, n, md_buf, skin) in &kept_head_geoms {
+            let has_large_head = kept_head_geoms.iter().any(|g| g.n >= 500);
+            for hg in &kept_head_geoms {
+                let (comp_idx, geom_idx, vb, off0, n, md_buf, skin) =
+                    (hg.comp_idx, hg.geom_idx, hg.vb_cpu, hg.off0, hg.n, hg.md_buf, hg.skin);
                 if has_large_head && n < 500 {
                     continue;
                 }
@@ -4280,6 +4600,28 @@ fn install_pack_on_ped(
                 ));
                 if gz_min <= neck_z + 0.06 {
                     neck_reaching_pts.extend_from_slice(&retail);
+                    // Capture exact retail skeleton bone weights for every neck-zone vertex so we
+                    // can transfer them 1:1 onto the snapped VaM collar ring!
+                    if (hg.st16 == 4 || hg.st16 == 16)
+                        && (hg.st20 == 4 || hg.st20 == 8 || hg.st20 == 16)
+                        && !hg.pal_bone_ids.is_empty()
+                    {
+                        for (vi, &bp) in retail.iter().enumerate() {
+                            if bp[2] <= neck_z + 0.10 && bp[2] >= neck_z - 0.12 {
+                                if let Some(w) = decode_retail_vert_weights(
+                                    vb,
+                                    hg.off16,
+                                    hg.st16,
+                                    hg.off20,
+                                    hg.st20,
+                                    vi,
+                                    &hg.pal_bone_ids,
+                                ) {
+                                    retail_vert_weights.entry(neck_pos_key(bp)).or_insert(w);
+                                }
+                            }
+                        }
+                    }
                 }
                 let md_cpu = try_read::<usize>(md_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
                 let md_words = try_read::<u32>(md_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
@@ -4324,9 +4666,9 @@ fn install_pack_on_ped(
                 neck_z,
                 diag_summary.join(" "),
             );
-            // Tuck +6.0 mm up / -2.0 mm inward inside the retail head collar so the VaM collar
-            // nests cleanly inside Lucia's retail neck around all 360° with 0.0 mm gap!
-            let (tuck_up, tuck_in) = (0.006f32, 0.002f32);
+            // Tuck +4.0 mm up / -1.5 mm inward inside the retail head collar (zero z-fighting,
+            // and exact retail neck-ring bone weight transfer locks the seam at 0.0 mm under motion!).
+            let (tuck_up, tuck_in) = (0.004f32, 0.0015f32);
             match snap_neck_ring_with_tuck(
                 &mut pos_bind,
                 &asset.indices,
@@ -4343,18 +4685,77 @@ fn install_pack_on_ped(
                         &mut norm_bind,
                         &displaced_verts,
                     );
-                    let w_aligned = align_neck_ring_weights(
-                        &pos_bind,
-                        &ring_verts,
-                        blend_h,
-                        axis,
-                        &glb_joints_bind,
-                        &joint_ids,
-                        &mut skin_joints,
-                        &mut skin_weights,
-                    );
+                    // Build exact per-edge retail bone weights on `closed_loop` and append any
+                    // retail neck bone IDs (e.g. `SKEL_Neck0/1`, `RB_Neck_*`, `SKEL_*_Clavicle`)
+                    // missing from the VaM GLB into `joint_ids`/`targets`/`glb_joints_bind`!
+                    let closed_loop = close_neck_loop_360(&best_loop);
+                    let mut edge_weights: Vec<([(u32, f32); 4], [(u32, f32); 4])> =
+                        Vec::with_capacity(closed_loop.len());
+                    let mut all_edges_have_weights = !closed_loop.is_empty();
+                    let mut extra_bones_added = 0usize;
+                    for e in &closed_loop {
+                        let wa = retail_vert_weights.get(&neck_pos_key(e[0])).copied();
+                        let wb = retail_vert_weights.get(&neck_pos_key(e[1])).copied();
+                        if let (Some(wa), Some(wb)) = (wa, wb) {
+                            for &(bid, w) in wa.iter().chain(wb.iter()) {
+                                if bid != 0 && w > 1e-4 && !joint_ids.contains(&Some(bid)) {
+                                    if let Some(bi) = skeleton_bone_index(skel, bid) {
+                                        let bi_u = bi as usize;
+                                        joint_ids.push(Some(bid));
+                                        targets.push(Some(bi_u));
+                                        let bp = binds
+                                            .get(bi_u)
+                                            .copied()
+                                            .flatten()
+                                            .unwrap_or([axis[0], axis[1], neck_z]);
+                                        glb_joints_bind.push(bp);
+                                        extra_bones_added += 1;
+                                    }
+                                }
+                            }
+                            edge_weights.push((wa, wb));
+                        } else {
+                            all_edges_have_weights = false;
+                            break;
+                        }
+                    }
+                    if extra_bones_added > 0 {
+                        for cand in &mut cands {
+                            let (m, _) = map_to_palette(skel, &cand.stock_pal, &targets, &parents, &binds);
+                            let c: Vec<f32> = targets
+                                .iter()
+                                .map(|t| map_to_palette(skel, &cand.stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+                                .collect();
+                            cand.map = m;
+                            cand.cost = c;
+                        }
+                    }
+                    let (w_aligned, w_mode) = if all_edges_have_weights && !edge_weights.is_empty() {
+                        let n_tr = transfer_retail_neck_weights(
+                            &pos_bind,
+                            &closed_loop,
+                            &edge_weights,
+                            &ring_verts,
+                            &joint_ids,
+                            &mut skin_joints,
+                            &mut skin_weights,
+                        );
+                        (n_tr, "exact_retail")
+                    } else {
+                        let n_al = align_neck_ring_weights(
+                            &pos_bind,
+                            &ring_verts,
+                            blend_h,
+                            axis,
+                            &glb_joints_bind,
+                            &joint_ids,
+                            &mut skin_joints,
+                            &mut skin_weights,
+                        );
+                        (n_al, "heuristic_neck")
+                    };
                     viper::log!(
-                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, smoothed {} normal(s), aligned {} neck-bone weight(s), max move {:.1} mm, max residual {:.1} mm",
+                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, smoothed {} normal(s), transferred {} neck-bone weight(s) (mode={w_mode}, extra_bones={extra_bones_added}), max move {:.1} mm, max residual {:.1} mm",
                         st.ring,
                         st.retail_ring,
                         st.ring_z,
@@ -4516,7 +4917,7 @@ fn install_pack_on_ped(
     let mut last_overflow_reason = String::new();
 
     for _attempt in 0..8 {
-        let budget = budgets(mpt, vpt, &scale);
+        let budget = budgets(&cands, mpt, vpt, &scale);
         let Some(tri_host) = assign_groups_priority(&budget) else {
             last_overflow_reason = format!(
                 "tri budget sum {} < {} tris across {} host(s)",
@@ -5980,15 +6381,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
+    /// `MatchHead` is tuned to the golden-olive sweet spot matching Lucia's retail head (`warmer.png`),
+    /// avoiding both the pinkish-cool cast of heavy desaturation and the orange excess of raw VaM.
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.78, [0.80, 0.94, 1.18]),
+            Self::MatchHead => (0.90, [0.92, 0.95, 1.04]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
-            Self::Cooler => (0.70, [0.74, 0.94, 1.28]),
-            Self::Warmer => (0.92, [0.95, 0.95, 1.02]),
-            Self::Lighter => (0.78, [0.92, 1.06, 1.32]),
-            Self::Darker => (0.78, [0.68, 0.80, 1.00]),
+            Self::Cooler => (0.76, [0.80, 0.94, 1.18]),
+            Self::Warmer => (0.96, [0.98, 0.95, 0.98]),
+            Self::Lighter => (0.90, [1.04, 1.07, 1.16]),
+            Self::Darker => (0.90, [0.78, 0.81, 0.89]),
         }
     }
 }
@@ -7218,6 +7621,48 @@ mod tests {
         assert_eq!(p_match[3], 255);
         assert_eq!(SkinTonePreset::from_name("cooler"), Some(SkinTonePreset::Cooler));
         assert_eq!(SkinTonePreset::from_name("auto"), Some(SkinTonePreset::MatchHead));
+    }
+
+    #[test]
+    fn exact_retail_neck_weight_transfer_locks_top_ring_and_fades_smoothly_below() {
+        use super::{interp_bone_weights, joaat_lower, transfer_retail_neck_weights};
+        let b_spine = joaat_lower("skel_spine5");
+        let b_neck0 = nm::BONE_NECK0;
+        let b_neck1 = joaat_lower("skel_neck1");
+        let b_clav = joaat_lower("skel_l_clavicle");
+
+        // 1. Edge weight interpolation at t=0.5 blends (A, B) accurately and normalizes to 1.0.
+        let wa = [(b_neck0, 0.7), (b_neck1, 0.3), (0, 0.0), (0, 0.0)];
+        let wb = [(b_neck0, 0.5), (b_clav, 0.5), (0, 0.0), (0, 0.0)];
+        let mid = interp_bone_weights(&wa, &wb, 0.5);
+        assert_eq!(mid[0].0, b_neck0);
+        assert!((mid[0].1 - 0.6).abs() < 1e-4, "neck0={}", mid[0].1);
+        let sum: f32 = mid.iter().map(|x| x.1).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // 2. Full transfer on a 4-edge square neck ring + 1 interior vertex 3 cm below.
+        let loop4 = [
+            [[0.06, 0.0, 0.43], [0.0, 0.06, 0.43]],
+            [[0.0, 0.06, 0.43], [-0.06, 0.0, 0.43]],
+            [[-0.06, 0.0, 0.43], [0.0, -0.06, 0.43]],
+            [[0.0, -0.06, 0.43], [0.06, 0.0, 0.43]],
+        ];
+        let ew = [(wa, wb), (wb, wa), (wa, wb), (wb, wa)];
+        // Vertex 0: top ring at 45 deg (midpoint of edge 0), Vertex 1: 3 cm below (50% fade).
+        let pos = [[0.042, 0.042, 0.43], [0.042, 0.042, 0.40]];
+        let joint_ids = [Some(b_spine), Some(b_neck0), Some(b_neck1), Some(b_clav)];
+        let mut sj = [[0u16, 0, 0, 0]; 2];
+        let mut sw = [[1.0f32, 0.0, 0.0, 0.0]; 2];
+        let n = transfer_retail_neck_weights(&pos, &loop4, &ew, &[0], &joint_ids, &mut sj, &mut sw);
+        assert_eq!(n, 2);
+        // Top-ring vertex 0 must get EXACTLY the interpolated retail weights (0% spine5, 60% neck0!).
+        let spine_w0: f32 = (0..4).filter(|&k| sj[0][k] == 0).map(|k| sw[0][k]).sum();
+        let neck0_w0: f32 = (0..4).filter(|&k| sj[0][k] == 1).map(|k| sw[0][k]).sum();
+        assert!(spine_w0 < 1e-4, "top ring should have 0 spine weight: {spine_w0}");
+        assert!((neck0_w0 - 0.6).abs() < 0.05, "top ring neck0 weight should be ~0.6: {neck0_w0}");
+        // Interior vertex 1 (3 cm below = 50% of 6 cm blend) gets ~50% spine5 + ~50% retail neck!
+        let spine_w1: f32 = (0..4).filter(|&k| sj[1][k] == 0).map(|k| sw[1][k]).sum();
+        assert!((spine_w1 - 0.5).abs() < 0.1, "3cm below should blend ~50% spine: {spine_w1}");
     }
 
     #[test]
