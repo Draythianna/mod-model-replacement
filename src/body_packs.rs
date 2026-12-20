@@ -5102,7 +5102,27 @@ fn install_pack_on_ped(
                     }
                 }
                 borrowed_sg_for_comp.push((cand.idx, l.sg));
-                pack_sg_overrides.push((cand.drw, hd_sg, l.sg, cloned_drw_ptr));
+                for rdp in render_data_ptrs(dh) {
+                    let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                    let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                    if plausible(ep) && cand.idx < cc {
+                        let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                        let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                        if plausible(r_drw) && plausible(r_sg) {
+                            let tup = (r_drw, r_sg, l.sg, cloned_drw_ptr);
+                            if !pack_sg_overrides.contains(&tup) {
+                                pack_sg_overrides.push(tup);
+                            }
+                        }
+                    }
+                }
+                if plausible(hd_sg) {
+                    let tup = (cand.drw, hd_sg, l.sg, cloned_drw_ptr);
+                    if !pack_sg_overrides.contains(&tup) {
+                        pack_sg_overrides.push(tup);
+                    }
+                }
                 pack_mat_targets.push((dh, cand.idx, true));
                 if !sgs_all.contains(&l.sg) {
                     sgs_all.push(l.sg);
@@ -5113,7 +5133,29 @@ fn install_pack_on_ped(
         if !borrowed {
             // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` (target_sg = 0) and clear
             // global `0x822F6C34` via `mat_hook` without mutating `CPedRenderData`!
-            pack_sg_overrides.push((cand.drw, hd_sg, 0, cloned_drw_ptr));
+            // Register BOTH `rd_render` and `rd_main` `(hd_drw, hd_sg)` pairs so double-buffered
+            // `CPedRenderData` swaps never miss `get_comp_hook`!
+            for rdp in render_data_ptrs(dh) {
+                let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                if plausible(ep) && cand.idx < cc {
+                    let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                    let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                    let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                    if plausible(r_drw) && plausible(r_sg) {
+                        let tup = (r_drw, r_sg, 0, cloned_drw_ptr);
+                        if !pack_sg_overrides.contains(&tup) {
+                            pack_sg_overrides.push(tup);
+                        }
+                    }
+                }
+            }
+            if plausible(hd_sg) {
+                let tup = (cand.drw, hd_sg, 0, cloned_drw_ptr);
+                if !pack_sg_overrides.contains(&tup) {
+                    pack_sg_overrides.push(tup);
+                }
+            }
             pack_mat_targets.push((dh, cand.idx, false));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
@@ -5621,6 +5663,52 @@ pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
     TEX_DEBUG_GEN.fetch_add(1, Relaxed);
 }
 
+/// Zero-syscall per-frame refresh of cloned-drawable host `alt_list` heads (`*(entry + 0x50)`).
+/// Runs unthrottled every frame before the 100 ms upkeep gate so double-buffered / rotating
+/// `CPedRenderData` list heads are captured atomically into `ped_tex::ALT_LIST_BANKS` without
+/// ever flickering back to the vanilla mesh for a frame.
+fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
+    if !swap.used_ped_tex_hooks || swap.cloned_drws.is_empty() || !plausible(dh) {
+        return;
+    }
+    ped_tex::begin_alt_snapshot();
+    for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+        let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
+        let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+            .min(MAX_PED_COMPS);
+        if plausible(ep) {
+            for &h in &swap.hosts {
+                if h < cc {
+                    let head = unsafe {
+                        core::ptr::read_unaligned(
+                            (ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST)
+                                as *const usize,
+                        )
+                    };
+                    if plausible(head) && ped_tex::note_alt_list(head, h) {
+                        let total = ped_tex::ALT_LIST_NEW_HEADS.load(core::sync::atomic::Ordering::Relaxed);
+                        if total <= 16 {
+                            viper::log!(
+                                "body_packs: tracked rotated alt_list head={head:#x} for host comp[{h}] (total_heads={total})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hit = ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
+    let drw_hits = ped_tex::DRW_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
+    if (!swap.clone_verified_logged && drw_hits > 0) || (hit & !swap.alt_logged != 0) {
+        swap.clone_verified_logged = swap.clone_verified_logged || drw_hits > 0;
+        swap.alt_logged |= hit;
+        let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
+        viper::log!(
+            "body_packs: cloned drawable render verified (drw_hits={drw_hits}, alt_suppressed_comps={comps:?})"
+        );
+    }
+}
+
 fn tick_swap_textures(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -5736,39 +5824,7 @@ fn tick_swap_textures(
     if !plausible(dh) {
         return;
     }
-    if swap.used_ped_tex_hooks && !swap.cloned_drws.is_empty() {
-        ped_tex::begin_alt_snapshot();
-        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
-            let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
-            let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
-                .min(MAX_PED_COMPS);
-            if plausible(ep) {
-                for &h in &swap.hosts {
-                    if h < cc {
-                        let head = unsafe {
-                            core::ptr::read_unaligned(
-                                (ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST)
-                                    as *const usize,
-                            )
-                        };
-                        if plausible(head) {
-                            ped_tex::note_alt_list(head, h);
-                        }
-                    }
-                }
-            }
-        }
-        let hit = ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
-        let drw_hits = ped_tex::DRW_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
-        if (!swap.clone_verified_logged && drw_hits > 0) || (hit & !swap.alt_logged != 0) {
-            swap.clone_verified_logged = swap.clone_verified_logged || drw_hits > 0;
-            swap.alt_logged |= hit;
-            let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
-            viper::log!(
-                "body_packs: cloned drawable render verified (drw_hits={drw_hits}, alt_suppressed_comps={comps:?})"
-            );
-        }
-    }
+    refresh_swap_alt_lists_fast(swap, dh);
     let skin_sig: Vec<(usize, [u64; 3])> = crate::live_ptrs::render_data_ptrs(dh)
         .iter()
         .map(|&r| (r, unsafe { [core::ptr::read_unaligned((r + 0xA8) as *const u64), core::ptr::read_unaligned((r + 0xB0) as *const u64), core::ptr::read_unaligned((r + 0xB8) as *const u64)] }))
@@ -6374,6 +6430,22 @@ impl BodyPackManager {
     pub fn tick(&mut self, g: &Game<'_>) {
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
+        }
+        // Unthrottled zero-syscall per-frame `alt_list` snapshot so rotating `*(entry + 0x50)`
+        // list heads on cloned body-pack hosts are caught on Frame 0 (eliminating vanilla flicker!).
+        for target in TargetSlot::ALL {
+            if let Some(slot) = self.slots[target.index()].as_mut() {
+                if let Some(ref mut sw) = slot.swap {
+                    if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
+                        if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
+                            let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
+                            if sw.is_same_render_data(cur_dh) {
+                                refresh_swap_alt_lists_fast(sw, cur_dh);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let now_ms = g.now_ms();
         if self.last_tick_ms != 0 && now_ms.saturating_sub(self.last_tick_ms) < 100 {
