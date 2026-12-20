@@ -1686,11 +1686,47 @@ fn neck_smoothstep(t: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
+/// Closes an open retail neck edge chain (e.g. Lucia's 24-edge `c2.g0` loop covering 338°) by
+/// connecting its two degree-1 endpoints with a closing chord so `loop_point_at` interpolates
+/// smoothly around all 360° instead of snapping to the nearest endpoint across the back gap.
+pub(crate) fn close_neck_loop_360(edges: &[[[f32; 3]; 2]]) -> Vec<[[f32; 3]; 2]> {
+    let mut out = edges.to_vec();
+    if edges.len() < 4 {
+        return out;
+    }
+    let mut deg: BTreeMap<(i32, i32, i32), (usize, [f32; 3])> = BTreeMap::new();
+    for e in edges {
+        for &p in e {
+            let k = neck_pos_key(p);
+            deg.entry(k)
+                .and_modify(|entry| entry.0 += 1)
+                .or_insert((1, p));
+        }
+    }
+    let endpoints: Vec<[f32; 3]> = deg
+        .values()
+        .filter(|&&(d, _)| d == 1)
+        .map(|&(_, p)| p)
+        .collect();
+    if endpoints.len() == 2 {
+        let a = endpoints[0];
+        let b = endpoints[1];
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        if dist2 > 1e-6 && dist2 < 0.12 * 0.12 {
+            out.push([a, b]);
+        }
+    }
+    out
+}
+
 /// Like [`snap_neck_ring`], with optional collar tuck (`tuck_up` in +Z, `tuck_in` radially inward)
 /// so the pack's top neck rim nests cleanly inside a retail head collar with zero hairline gap
-/// during head pitch/yaw/roll. Uses C1-smooth vertical + radial falloff and gentle Taubin
-/// smoothing on interior blended shoulder/collarbone vertices (keeping the snapped neck ring
-/// pinned) so no hard radial cliff or shoulder ridge forms.
+/// during head pitch/yaw/roll. Uses closed 360° loop interpolation, per-azimuth vertical + radial
+/// C1 smoothstep falloff (never skipping 2nd-ring trapezius vertices sitting above average `ring_z`),
+/// monotonic non-folding Z clamping, and gentle Taubin smoothing on interior blended vertices.
 /// Returns `(NeckSnap, ring_verts, blend_height, displaced_verts)`.
 pub(crate) fn snap_neck_ring_with_tuck(
     pos: &mut [[f32; 3]],
@@ -1701,12 +1737,13 @@ pub(crate) fn snap_neck_ring_with_tuck(
     tuck_up: f32,
     tuck_in: f32,
 ) -> Result<(NeckSnap, Vec<u32>, f32, Vec<u32>), String> {
-    // 1. The retail head's open neck edge loop (see `retail_neck_loops`).
+    // 1. The retail head's open neck edge loop, closed to a full 360° contour if open at the back.
     if retail_loop.len() < 6 {
         return Err(String::from("the retail head's lower neck edge loop is too small"));
     }
-    let retail_center = loop_centroid_xy(retail_loop);
-    let target = |dir: [f32; 2]| -> (f32, f32) { loop_point_at(retail_loop, retail_center, dir) };
+    let closed_loop = close_neck_loop_360(retail_loop);
+    let retail_center = loop_centroid_xy(&closed_loop);
+    let target = |dir: [f32; 2]| -> (f32, f32) { loop_point_at(&closed_loop, retail_center, dir) };
 
     // 2. The pack's open top ring: true geometric boundary-edge vertices (welded by 3D position so
     // vertical UV seams down the back of the neck are ignored) around the neck near that height.
@@ -1751,24 +1788,88 @@ pub(crate) fn snap_neck_ring_with_tuck(
                 || hdir(p, retail_center)
                     .is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR))
     };
-    let mut ring_v: Vec<u32> = Vec::new();
+    // Collect all open boundary edges in the neck zone, group them into connected boundary loops
+    // (by welded vertex ID), and pick the single highest connected loop (>= 6 verts). This cleanly
+    // captures 100% of a sloped human neck opening (even if front collarbone is 3–4 cm lower than
+    // back of neck) while never pulling in a lower open seam or bottom cylinder edge!
+    let mut b_adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (&(wa, wb), &c) in &edges {
         if c != 1 {
             continue;
         }
-        for w in [wa, wb] {
-            for &v in &wid_verts[w as usize] {
-                if let Some(&p) = pos.get(v as usize) {
-                    if in_zone(p) && !ring_v.contains(&v) {
-                        ring_v.push(v);
+        let pa = wid_verts[wa as usize].first().and_then(|&v| pos.get(v as usize)).copied();
+        let pb = wid_verts[wb as usize].first().and_then(|&v| pos.get(v as usize)).copied();
+        if let (Some(pa), Some(pb)) = (pa, pb) {
+            if in_zone(pa) && in_zone(pb) {
+                b_adj.entry(wa).or_default().push(wb);
+                b_adj.entry(wb).or_default().push(wa);
+            }
+        }
+    }
+    let mut visited: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut best_comp_verts: Vec<u32> = Vec::new();
+    let mut best_comp_mean_z = f32::MIN;
+    for &start in b_adj.keys() {
+        if visited.contains_key(&start) {
+            continue;
+        }
+        let mut stack = vec![start];
+        visited.insert(start, true);
+        let mut comp_wids: Vec<u32> = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp_wids.push(u);
+            if let Some(nbrs) = b_adj.get(&u) {
+                for &v in nbrs {
+                    if !visited.contains_key(&v) {
+                        visited.insert(v, true);
+                        stack.push(v);
                     }
                 }
             }
         }
+        if comp_wids.len() < 6 {
+            continue;
+        }
+        let mut verts: Vec<u32> = Vec::new();
+        let mut sz = 0.0f32;
+        for w in comp_wids {
+            for &v in &wid_verts[w as usize] {
+                if let Some(&p) = pos.get(v as usize) {
+                    if !verts.contains(&v) {
+                        verts.push(v);
+                        sz += p[2];
+                    }
+                }
+            }
+        }
+        let mean_z = sz / verts.len().max(1) as f32;
+        if verts.len() >= 6 && mean_z > best_comp_mean_z {
+            best_comp_mean_z = mean_z;
+            best_comp_verts = verts;
+        }
     }
-    // Only the topmost open loop is the neck opening (a lower open edge is some other seam).
-    let z_top = ring_v.iter().map(|&v| pos[v as usize][2]).fold(f32::MIN, f32::max);
-    ring_v.retain(|&v| pos[v as usize][2] >= z_top - NECK_RING_BAND);
+    let mut ring_v = best_comp_verts;
+    if ring_v.len() < 6 {
+        // Fallback: Z-band filter if boundary edges were fragmented into small open chains.
+        let mut fallback: Vec<u32> = Vec::new();
+        for (&(wa, wb), &c) in &edges {
+            if c != 1 {
+                continue;
+            }
+            for w in [wa, wb] {
+                for &v in &wid_verts[w as usize] {
+                    if let Some(&p) = pos.get(v as usize) {
+                        if in_zone(p) && !fallback.contains(&v) {
+                            fallback.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let z_top = fallback.iter().map(|&v| pos[v as usize][2]).fold(f32::MIN, f32::max);
+        fallback.retain(|&v| pos[v as usize][2] >= z_top - NECK_RING_BAND);
+        ring_v = fallback;
+    }
     if ring_v.len() < 6 {
         return Err(format!(
             "no open neck ring found on the pack within {:.0} cm below / {:.0} cm above the neck bone and {:.0} cm of the neck axis",
@@ -1791,7 +1892,9 @@ pub(crate) fn snap_neck_ring_with_tuck(
     };
 
     // 3. Targets for the ring, refusing a mismatch.
-    let mut moves: Vec<(u32, [f32; 2], [f32; 3])> = Vec::with_capacity(ring_v.len());
+    //    Store `(v, dir, delta, orig_z, target_z)` so each blended vertex below uses the local
+    //    azimuth's own ring height rather than the global average `ring_z`.
+    let mut moves: Vec<(u32, [f32; 2], [f32; 3], f32, f32)> = Vec::with_capacity(ring_v.len());
     let mut max_move = 0.0f32;
     let mut max_ring_r = NECK_RADIUS;
     for &v in &ring_v {
@@ -1808,7 +1911,7 @@ pub(crate) fn snap_neck_ring_with_tuck(
         let d = [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
         let m = crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         max_move = max_move.max(m);
-        moves.push((v, dir, d));
+        moves.push((v, dir, d, p[2], t[2]));
     }
     if max_move > NECK_MAX_MOVE {
         return Err(format!(
@@ -1818,14 +1921,16 @@ pub(crate) fn snap_neck_ring_with_tuck(
         ));
     }
     let blend = NECK_BLEND.max(max_move * 1.8).clamp(0.06, 0.11);
-    let ring_z = moves.iter().map(|&(v, _, _)| pos[v as usize][2]).sum::<f32>() / moves.len().max(1) as f32;
+    let ring_z = moves.iter().map(|&(_, _, _, oz, _)| oz).sum::<f32>() / moves.len().max(1) as f32;
 
-    // 4. C1-smooth vertical + radial falloff band below the ring (computed from unmoved positions).
-    //    Crucially, the radial weight tapers smoothly via smoothstep from `r_inner` -> `r_outer`
-    //    (before the outer deltoid/shoulder cap) so there is ZERO hard radial cliff on the
-    //    collarbones or upper trapezius!
+    // 4. Per-azimuth C1-smooth vertical + radial falloff band below the ring (computed from
+    //    unmoved positions). Crucially:
+    //    - Uses per-azimuth `local_ring_z` and allows `p[2] >= local_ring_z` (up to +4 cm) with
+    //      `dz = (local_ring_z - p[2]).max(0.0)` so 2nd-ring trapezius vertices sitting slightly
+    //      above the average neck height are NEVER skipped (eliminates V-shaped side dimple/fold!).
+    //    - Tapers radially via smoothstep from `r_inner` -> `r_outer` (before the deltoid cap).
     let mut blended = 0usize;
-    let mut band: Vec<(usize, [f32; 3])> = Vec::new();
+    let mut band: Vec<(usize, [f32; 3], f32, f32)> = Vec::new();
     let r_inner = max_ring_r * 1.05;
     let r_outer = (max_ring_r * 1.65).max(NECK_RADIUS * 1.55);
     let r_span = (r_outer - r_inner).max(0.025);
@@ -1833,18 +1938,16 @@ pub(crate) fn snap_neck_ring_with_tuck(
         if ring_v.contains(&(i as u32)) {
             continue;
         }
-        let dz = ring_z - p[2];
-        if !(0.0..blend).contains(&dz) {
-            continue;
-        }
         let Some((dir, r)) = hdir(p, pack_center).or_else(|| hdir(p, retail_center)) else { continue };
         if r >= r_outer {
             continue;
         }
-        // Smooth angularly-weighted displacement from ring moves (eliminates sector-boundary creases).
+        // Smooth angularly-weighted displacement, local ring Z, and local target Z.
         let mut sum_w = 0.0f32;
         let mut sum_d = [0.0f32; 3];
-        for &(_, mdir, md) in &moves {
+        let mut sum_oz = 0.0f32;
+        let mut sum_tz = 0.0f32;
+        for &(_, mdir, md, moz, mtz) in &moves {
             let dot = mdir[0] * dir[0] + mdir[1] * dir[1];
             if dot > 0.5 {
                 let w = (dot - 0.5) * (dot - 0.5);
@@ -1852,10 +1955,16 @@ pub(crate) fn snap_neck_ring_with_tuck(
                 sum_d[0] += md[0] * w;
                 sum_d[1] += md[1] * w;
                 sum_d[2] += md[2] * w;
+                sum_oz += moz * w;
+                sum_tz += mtz * w;
             }
         }
-        let d = if sum_w > 1e-6 {
-            [sum_d[0] / sum_w, sum_d[1] / sum_w, sum_d[2] / sum_w]
+        let (d, local_ring_z, local_target_z) = if sum_w > 1e-6 {
+            (
+                [sum_d[0] / sum_w, sum_d[1] / sum_w, sum_d[2] / sum_w],
+                sum_oz / sum_w,
+                sum_tz / sum_w,
+            )
         } else {
             let Some(m) = moves.iter().max_by(|a, b| {
                 let da = a.1[0] * dir[0] + a.1[1] * dir[1];
@@ -1864,8 +1973,12 @@ pub(crate) fn snap_neck_ring_with_tuck(
             }) else {
                 continue;
             };
-            m.2
+            (m.2, m.3, m.4)
         };
+        if p[2] > local_ring_z + 0.04 || p[2] <= local_ring_z - blend {
+            continue;
+        }
+        let dz = (local_ring_z - p[2]).max(0.0);
         let w_z = 1.0 - neck_smoothstep(dz / blend);
         let w_r = if r <= r_inner {
             1.0
@@ -1874,7 +1987,7 @@ pub(crate) fn snap_neck_ring_with_tuck(
         };
         let f = w_z * w_r;
         if f > 1e-4 {
-            band.push((i, [d[0] * f, d[1] * f, d[2] * f]));
+            band.push((i, [d[0] * f, d[1] * f, d[2] * f], r, local_target_z));
         }
     }
     let mut is_ring_wid = vec![false; wid_verts.len()];
@@ -1885,18 +1998,24 @@ pub(crate) fn snap_neck_ring_with_tuck(
     }
     let mut is_blended_wid = vec![false; wid_verts.len()];
     let mut displaced_verts: Vec<u32> = Vec::with_capacity(band.len() + ring_v.len());
-    for (i, d) in &band {
-        let p = &mut pos[*i];
-        *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+    let fold_guard_r = max_ring_r * 1.15;
+    for &(i, d, r, local_target_z) in &band {
+        let p = &mut pos[i];
+        let mut nz = p[2] + d[2];
+        // Prevent any 2nd-ring vertex near the neck from poking above or folding over the collar.
+        if r < fold_guard_r && nz > local_target_z - 0.001 {
+            nz = local_target_z - 0.001;
+        }
+        *p = [p[0] + d[0], p[1] + d[1], nz];
         blended += 1;
-        displaced_verts.push(*i as u32);
-        if let Some(&w) = v_to_wid.get(*i) {
+        displaced_verts.push(i as u32);
+        if let Some(&w) = v_to_wid.get(i) {
             if !is_ring_wid[w as usize] {
                 is_blended_wid[w as usize] = true;
             }
         }
     }
-    for &(v, _, d) in &moves {
+    for &(v, _, d, _, _) in &moves {
         let p = &mut pos[v as usize];
         *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
         displaced_verts.push(v);
@@ -1986,7 +2105,7 @@ pub(crate) fn snap_neck_ring_with_tuck(
 
     let residual = moves
         .iter()
-        .map(|&(v, _, _)| dist_to_loop(pos[v as usize], retail_loop))
+        .map(|&(v, _, _, _, _)| dist_to_loop(pos[v as usize], &closed_loop))
         .fold(0.0f32, f32::max);
     Ok((
         NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move },
@@ -2925,6 +3044,10 @@ struct SavedModelPalette {
 struct LoadedPackAssets {
     folder_name: String,
     asset: GlbAsset,
+    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
+    /// and re-upload live in-game without restarting.
+    raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
+    diffuse_gen: u32,
     tex_diffuse: Option<RuntimeTexture>,
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
@@ -5786,6 +5909,122 @@ use crate::skin_probe::SKIN_ONLY_HASHES;
 pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static AB_SKIN_MAPS_FROM_HEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Linear-space Head-to-Body Skin Tone Match presets (`Body Packs` menu & `bp_skin_tone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SkinTonePreset {
+    /// Default: neutralizes excess warm/orange saturation in VaM diffuse maps so linear RGB
+    /// matches Lucia's / Jason's retail GTA VI head neck seamlessly.
+    MatchHead = 0,
+    /// Unmodified sRGB->linear VaM diffuse.
+    Original = 1,
+    /// Cooler / more olive-neutral skin tone.
+    Cooler = 2,
+    /// Slightly warmer / sun-tanned skin tone.
+    Warmer = 3,
+    /// Slightly lighter (+12% linear).
+    Lighter = 4,
+    /// Slightly darker (-15% linear).
+    Darker = 5,
+}
+
+impl SkinTonePreset {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Original,
+            2 => Self::Cooler,
+            3 => Self::Warmer,
+            4 => Self::Lighter,
+            5 => Self::Darker,
+            _ => Self::MatchHead,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "match" | "match_head" | "head" => Some(Self::MatchHead),
+            "original" | "vam" | "off" | "none" => Some(Self::Original),
+            "cooler" | "cool" | "olive" => Some(Self::Cooler),
+            "warmer" | "warm" | "tan" => Some(Self::Warmer),
+            "lighter" | "light" | "brighter" => Some(Self::Lighter),
+            "darker" | "dark" => Some(Self::Darker),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_u8((self as u8 + 1) % 6)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MatchHead => "Auto (Match Head)",
+            Self::Original => "Original VaM",
+            Self::Cooler => "Cooler / Olive",
+            Self::Warmer => "Warmer / Tan",
+            Self::Lighter => "Lighter",
+            Self::Darker => "Darker",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::MatchHead => "auto",
+            Self::Original => "original",
+            Self::Cooler => "cooler",
+            Self::Warmer => "warmer",
+            Self::Lighter => "lighter",
+            Self::Darker => "darker",
+        }
+    }
+
+    /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
+    #[inline]
+    pub fn linear_params(self) -> (f32, [f32; 3]) {
+        match self {
+            Self::MatchHead => (0.78, [0.80, 0.94, 1.18]),
+            Self::Original => (1.00, [1.00, 1.00, 1.00]),
+            Self::Cooler => (0.70, [0.74, 0.94, 1.28]),
+            Self::Warmer => (0.92, [0.95, 0.95, 1.02]),
+            Self::Lighter => (0.78, [0.92, 1.06, 1.32]),
+            Self::Darker => (0.78, [0.68, 0.80, 1.00]),
+        }
+    }
+}
+
+pub static SKIN_TONE_PRESET: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(SkinTonePreset::MatchHead as u8);
+
+pub fn current_skin_tone() -> SkinTonePreset {
+    SkinTonePreset::from_u8(SKIN_TONE_PRESET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_skin_tone_preset(preset: SkinTonePreset) {
+    SKIN_TONE_PRESET.store(preset as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Applies the selected [`SkinTonePreset`] in-place to linear RGBA8 pixel bytes (leaving alpha
+/// untouched), preserving all freckles, pores, and microdetail while matching retail head tone.
+pub(crate) fn apply_skin_tone_to_linear_rgba(rgba: &mut [u8], preset: SkinTonePreset) {
+    if preset == SkinTonePreset::Original {
+        return;
+    }
+    let (sat, [gr, gg, gb]) = preset.linear_params();
+    for px in rgba.chunks_exact_mut(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let sr = (lum + (r - lum) * sat) * gr;
+        let sg = (lum + (g - lum) * sat) * gg;
+        let sb = (lum + (b - lum) * sat) * gb;
+        px[0] = (sr + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (sg + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (sb + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
 /// Decodes sRGB RGBA8 pixel bytes in-place to linear RGBA8 (leaving alpha untouched).
 pub(crate) fn decode_srgb_rgba_in_place(rgba: &mut [u8]) {
     for px in rgba.chunks_exact_mut(4) {
@@ -6259,6 +6498,46 @@ impl BodyPackManager {
         next
     }
 
+    /// Cycles the Head-to-Body `Skin Tone Match` preset and re-uploads cached pack diffuse
+    /// textures live so the new skin tone appears on the character immediately.
+    pub fn cycle_skin_tone(&mut self, g: &Game<'_>) -> SkinTonePreset {
+        let next = current_skin_tone().next();
+        set_skin_tone_preset(next);
+        self.rebuild_diffuse_for_skin_tone(g);
+        viper::log!("body_packs: skin_tone -> {}", next.label());
+        next
+    }
+
+    /// Re-grades and re-uploads every cached pack's diffuse texture using the active
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings and triggers an immediate live rebind.
+    pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
+        let mut rebuilt = 0usize;
+        for entry in &mut self.cache {
+            let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
+                continue;
+            };
+            let mut rgba = raw.clone();
+            if linear_diffuse {
+                decode_srgb_rgba_in_place(&mut rgba);
+            }
+            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
+            entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
+            let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
+            if let Ok(rt) = g.create_texture(&name, w, h, &rgba) {
+                if let Some(d) = rt.dict(g) {
+                    d.hold(g, true);
+                }
+                entry.tex_diffuse = Some(rt);
+                rebuilt += 1;
+            }
+        }
+        if rebuilt > 0 {
+            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
         if self.debug_overlay != DebugOverlayMode::UvGridHud {
             return None;
@@ -6366,14 +6645,19 @@ impl BodyPackManager {
         let mut pbr_count = 0u8;
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
         let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
+        let mut raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)> = None;
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
+            raw_diffuse_srgb = Some((w, h, rgba.clone()));
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
             }
+            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
             viper::log!(
-                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, linear_srgb={linear_diffuse})",
-                pack.folder_name
+                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, linear_srgb={linear_diffuse}, skin_tone={})",
+                pack.folder_name,
+                tone.label(),
             );
             let name = format!("mr_bp_{}_d", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
@@ -6382,13 +6666,16 @@ impl BodyPackManager {
             asset = atlas.asset;
             if let Some((w, h, mut rgba)) = atlas.diffuse {
                 let raised = force_opaque_rgba8_alpha(&mut rgba);
+                raw_diffuse_srgb = Some((w, h, rgba.clone()));
                 if linear_diffuse {
                     decode_srgb_rgba_in_place(&mut rgba);
                 }
+                apply_skin_tone_to_linear_rgba(&mut rgba, tone);
                 viper::log!(
-                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, linear_srgb={linear_diffuse}) for '{}'",
+                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, linear_srgb={linear_diffuse}, skin_tone={}) for '{}'",
                     atlas.material_count,
                     atlas.decoded_textures,
+                    tone.label(),
                     pack.folder_name,
                 );
                 let name = format!("mr_bp_{}_d", pack.folder_name);
@@ -6424,6 +6711,8 @@ impl BodyPackManager {
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
             asset,
+            raw_diffuse_srgb,
+            diffuse_gen: 0,
             tex_diffuse,
             tex_bump,
             tex_spec,
@@ -6909,6 +7198,108 @@ mod tests {
         // Both linear sRGB decode and neutral overlay suppression default ON for clean skin shading.
         assert!(AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed));
         assert!(DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn skin_tone_match_cools_orange_vam_skin_and_preserves_alpha() {
+        use super::{SkinTonePreset, apply_skin_tone_to_linear_rgba, current_skin_tone};
+        assert_eq!(current_skin_tone(), SkinTonePreset::MatchHead);
+        // Warm orange-leaning VaM linear skin pixel (158, 56, 18, 255).
+        let orig = [158u8, 56, 18, 255];
+        let mut p_orig = orig;
+        apply_skin_tone_to_linear_rgba(&mut p_orig, SkinTonePreset::Original);
+        assert_eq!(p_orig, orig);
+
+        let mut p_match = orig;
+        apply_skin_tone_to_linear_rgba(&mut p_match, SkinTonePreset::MatchHead);
+        // MatchHead reduces excess red and lifts blue toward cooler olive-tan, preserving alpha.
+        assert!(p_match[0] < orig[0], "red should cool: {} vs {}", p_match[0], orig[0]);
+        assert!(p_match[2] > orig[2], "blue should lift: {} vs {}", p_match[2], orig[2]);
+        assert_eq!(p_match[3], 255);
+        assert_eq!(SkinTonePreset::from_name("cooler"), Some(SkinTonePreset::Cooler));
+        assert_eq!(SkinTonePreset::from_name("auto"), Some(SkinTonePreset::MatchHead));
+    }
+
+    #[test]
+    fn close_neck_loop_360_bridges_open_338_deg_retail_neck_and_prevents_trapezius_dimple() {
+        use super::{close_neck_loop_360, snap_neck_ring_with_tuck};
+        // Open 24-edge retail neck loop spanning 338 deg (gap at back center).
+        let n_seg = 24usize;
+        let mut open_edges = alloc::vec::Vec::new();
+        let pt = |k: usize| {
+            let a = (k as f32) * (338.0 / n_seg as f32) * core::f32::consts::PI / 180.0;
+            // Taylor cos/sin via small-step rotation
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let t = a / 64.0;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..64 {
+                let (nc, ns) = (c * dc - s * ds, s * dc + c * ds);
+                c = nc;
+                s = ns;
+            }
+            [0.062 * c, 0.062 * s, 0.425]
+        };
+        for k in 0..n_seg {
+            open_edges.push([pt(k), pt(k + 1)]);
+        }
+        let closed = close_neck_loop_360(&open_edges);
+        assert_eq!(closed.len(), n_seg + 1, "closing chord must be appended");
+
+        // Build a 3-ring sloped VaM neck (ring 2 top open collar: front z=0.440, back z=0.470;
+        // ring 1 interior trapezius 8 mm below: back z=0.462 > avg ring_z 0.455; ring 0 base 6 cm
+        // below so ring 0 is outside NECK_RING_BAND). Ring 1 MUST be blended smoothly (never
+        // skipped by `dz < 0`!) and clamped below the snapped collar!
+        let pseg = 16usize;
+        let mut pos = alloc::vec::Vec::new();
+        for ring_i in 0..3usize {
+            for k in 0..pseg {
+                let a = (k as f32) * core::f32::consts::TAU / pseg as f32;
+                let mut c = 1.0f32;
+                let mut s = 0.0f32;
+                let t = a / 64.0;
+                let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+                for _ in 0..64 {
+                    let (nc, ns) = (c * dc - s * ds, s * dc + c * ds);
+                    c = nc;
+                    s = ns;
+                }
+                let (r, z) = match ring_i {
+                    0 => (0.074, 0.390 + 0.015 * (0.5 + 0.5 * s)),
+                    1 => (0.068, 0.432 + 0.030 * (0.5 + 0.5 * s)),
+                    _ => (0.064, 0.440 + 0.030 * (0.5 + 0.5 * s)),
+                };
+                pos.push([r * c, r * s, z]);
+            }
+        }
+        let mut idx = alloc::vec::Vec::new();
+        for ring_i in 0..2u32 {
+            let base = ring_i * pseg as u32;
+            for k in 0..pseg as u32 {
+                let k1 = (k + 1) % pseg as u32;
+                let (a, b, c, d) = (base + k, base + k1, base + k + pseg as u32, base + k1 + pseg as u32);
+                idx.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let (st, _, _, _) = snap_neck_ring_with_tuck(
+            &mut pos,
+            &idx,
+            &open_edges,
+            [0.0, 0.0],
+            0.419,
+            0.006,
+            0.002,
+        )
+        .expect("snap succeeds");
+        assert_eq!(st.ring, pseg, "all 16 sloped top-ring vertices must be captured in ring_v");
+        assert!(st.blended >= pseg, "ALL 2nd-ring vertices (even those above avg ring_z) must be blended!");
+        for k in pseg..2 * pseg {
+            assert!(
+                pos[k][2] <= 0.431,
+                "2nd-ring vert {k} folded/poked above collar: z={}",
+                pos[k][2]
+            );
+        }
     }
 
     #[test]

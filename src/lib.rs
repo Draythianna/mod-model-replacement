@@ -94,7 +94,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.12";
+pub const MOD_VERSION: &str = "0.4.3-beta.13";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -4973,6 +4973,15 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             body_packs::set_tex_debug(None, None);
         }
     }
+    if let Some(raw_tone) = get("bp_skin_tone") {
+        let raw_tone = raw_tone.trim().trim_matches('"');
+        if let Some(preset) = body_packs::SkinTonePreset::from_name(raw_tone) {
+            if preset != body_packs::current_skin_tone() {
+                body_packs::set_skin_tone_preset(preset);
+                s.body_packs.rebuild_diffuse_for_skin_tone(g);
+            }
+        }
+    }
     // Test only: `bp_apply = "<pack folder>"` applies that body pack to Lucia (the player or the
     // nearest Lucia ped) once per change of the value; no key, nothing happens.
     if let Some(raw) = get("bp_apply") {
@@ -6339,6 +6348,9 @@ impl ReplaceMenu {
                 body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
             )
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+            Row::action("Skin Tone Match")
+                .detail(body_packs::current_skin_tone().label())
+                .description("Head-to-body linear skin tone matching (Auto matches Lucia/Jason retail head tone). Click to cycle live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -6995,8 +7007,12 @@ impl MenuHandler for ReplaceMenu {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
                     }
-                    r if r >= 7 => {
-                        let idx = r - 7;
+                    7 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
+                        let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
+                    }
+                    r if r >= 8 => {
+                        let idx = r - 8;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
