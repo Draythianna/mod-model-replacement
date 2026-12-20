@@ -1431,10 +1431,17 @@ pub struct EnhancedAvatarSwap {
     pending_diffuse: Option<RuntimeTexture>,
     pending_bump: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
+    pending_emissive: Option<RuntimeTexture>,
     /// `[0] = flat grey [128,128,128,255]` (`0x7C0055B9` DetailTex + unknown extra samplers),
     /// `[1] = flat normal [128,128,255,255]` (`0x0CD27763` DetailBump),
     /// `[2] = zero black [0,0,0,255]` (`SHINE_2` + 6 skin/wrinkle/dirt masks).
     pending_neutral: [Option<RuntimeTexture>; 3],
+    /// Owned `ped_standard_emissive_layer` `grmShader*` (only created for avatars with glTF emission).
+    custom_emissive_shader: Option<usize>,
+    /// Original `(sg_shader_slot_addr, orig_grm_shader_ptr)` pairs saved before swapping in
+    /// `custom_emissive_shader`, restored cleanly before `shader_guard.restore()`.
+    saved_sg_shaders: Vec<(usize, usize)>,
+    last_emissive_nits: f32,
     tex_bound: bool,
     held_dicts: bool,
     used_ped_tex_hooks: bool,
@@ -1928,6 +1935,7 @@ impl EnhancedAvatarSwap {
         tex_name: &str,
         sidecar_baked: Option<(u32, u32, &[u8])>,
         blend_hints: &[bool],
+        emissive_mats: &[crate::emissive::GlbEmissiveMat],
         facing: FacingMode,
         is_vrm0: bool,
         match_joints: bool,
@@ -1941,10 +1949,10 @@ impl EnhancedAvatarSwap {
         }
 
         // 1. Build multi-material UV atlas (unless caller provided an explicit `<stem>.tex` sidecar).
-        let (atlas_asset, mut baked_diffuse, baked_normal) = if let Some((w, h, px)) = sidecar_baked {
-            (raw_asset.clone(), Some((w, h, px.to_vec())), None)
+        let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive) = if let Some((w, h, px)) = sidecar_baked {
+            (raw_asset.clone(), Some((w, h, px.to_vec())), None, None)
         } else {
-            let atlas = tex_atlas::build_material_atlas_with_blend(raw_asset, blend_hints);
+            let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
             if atlas.skipped_overlay_materials > 0 {
                 viper::log!(
                     "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
@@ -1959,22 +1967,24 @@ impl EnhancedAvatarSwap {
             if atlas.material_count > 1 {
                 if let Some((w, h, _)) = atlas.diffuse {
                     viper::log!(
-                        "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={})",
+                        "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={}, emissive_atlas={})",
                         atlas.material_count,
                         atlas.decoded_textures,
                         atlas.grid_side,
                         atlas.grid_side,
                         atlas.split_verts,
                         atlas.normal.is_some(),
+                        atlas.emissive.is_some(),
                     );
                 }
             } else if let Some((w, h, _)) = atlas.diffuse {
                 viper::log!(
-                    "model-replacement: decoded single-material texture {w}x{h} (normal={})",
+                    "model-replacement: decoded single-material texture {w}x{h} (normal={}, emissive={})",
                     atlas.normal.is_some(),
+                    atlas.emissive.is_some(),
                 );
             }
-            (atlas.asset, atlas.diffuse, atlas.normal)
+            (atlas.asset, atlas.diffuse, atlas.normal, atlas.emissive)
         };
 
         // 2. Resolve GLB joints -> GTA VI skeleton bone IDs, collapse `FACIAL_*` onto `SKEL_Head`
@@ -2769,11 +2779,14 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
-                let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+                let Some(mut vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
                     scale[ci] *= 0.75;
                     overflow = true;
                     continue;
                 };
+                if baked_emissive.is_some() {
+                    crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
+                }
                 let part_morph = morph_bank.and_then(|mb| {
                     let p_bind: Vec<[f32; 3]> = order.iter().map(|i| pos_bind[sub(i)]).collect();
                     crate::morph_targets::PartMorphData::build(
@@ -3738,6 +3751,9 @@ impl EnhancedAvatarSwap {
         };
         let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
+        let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
+            g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
+        });
         let pending_neutral = [
             solid(&format!("{tex_name}_nd"), [128, 128, 128, 255]), // 0x7C0055B9 DetailTex + unknown extra
             solid(&format!("{tex_name}_nb"), crate::body_packs::FLAT_NORMAL_RGBA), // 0x0CD27763 DetailBump
@@ -3817,7 +3833,11 @@ impl EnhancedAvatarSwap {
             pending_diffuse,
             pending_bump,
             pending_spec,
+            pending_emissive,
             pending_neutral,
+            custom_emissive_shader: None,
+            saved_sg_shaders: Vec::new(),
+            last_emissive_nits: 0.0,
             tex_bound: false,
             held_dicts: false,
             used_ped_tex_hooks,
@@ -4244,6 +4264,7 @@ impl EnhancedAvatarSwap {
             let ready = rt.is_ready(g)
                 && self.pending_bump.is_none_or(|t| t.is_ready(g))
                 && self.pending_spec.is_none_or(|t| t.is_ready(g))
+                && self.pending_emissive.is_none_or(|t| t.is_ready(g))
                 && self.pending_neutral.iter().flatten().all(|t| t.is_ready(g));
             if !ready {
                 return;
@@ -4259,6 +4280,7 @@ impl EnhancedAvatarSwap {
                     .pending_bump
                     .into_iter()
                     .chain(self.pending_spec)
+                    .chain(self.pending_emissive)
                     .chain(self.pending_neutral.into_iter().flatten())
                 {
                     if let Some(d) = t.dict(g) {
@@ -4270,19 +4292,61 @@ impl EnhancedAvatarSwap {
             let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
             let bump_ptr = aux(self.pending_bump);
             let spec_ptr = aux(self.pending_spec);
+            let emissive_ptr = aux(self.pending_emissive);
             let n_detail = aux(self.pending_neutral[0]);
             let n_bump = aux(self.pending_neutral[1]);
             let n_zero = aux(self.pending_neutral[2]);
 
             let sgs = self.host_sgs.clone();
             let mut total = 0usize;
-            for sg in sgs {
-                total += self.bind_all_on_sg(sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
+            for sg in &sgs {
+                total += self.bind_all_on_sg(*sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
             }
             self.shader_guard.snapshot_bound();
+
+            if let Some(em_ptr) = emissive_ptr {
+                let (h, m) = g.clock();
+                let nits = crate::emissive::emissive_always_on_for_clock(h, m);
+                if let Some(em_sh) = crate::emissive::build_ped_emissive_shader(
+                    diff_ptr, bump_ptr, spec_ptr, em_ptr, n_detail, n_bump, n_zero, nits,
+                ) {
+                    let mut swapped = 0usize;
+                    for &sg in &sgs {
+                        if !plausible(sg) || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2) {
+                            continue;
+                        }
+                        let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+                        let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+                        if sh_cnt == 0 || !plausible(sh_arr) || !pal_mem_writable(sh_arr, sh_cnt * 8) {
+                            continue;
+                        }
+                        for si in 0..sh_cnt {
+                            let slot_addr = sh_arr + si * 8;
+                            let orig_sh = unsafe { rd::<usize>(slot_addr) };
+                            if orig_sh != em_sh {
+                                if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                    self.saved_sg_shaders.push((slot_addr, orig_sh));
+                                }
+                                unsafe { wr::<usize>(slot_addr, em_sh) };
+                                swapped += 1;
+                            }
+                        }
+                    }
+                    self.custom_emissive_shader = Some(em_sh);
+                    self.last_emissive_nits = nits;
+                    viper::log!(
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, swapped={swapped} slot(s))"
+                    );
+                } else {
+                    viper::log!(
+                        "model-replacement: emissive_tex={em_ptr:#x} uploaded, but ped_standard_emissive_layer effect unavailable; falling back to standard PBR"
+                    );
+                }
+            }
+
             self.tex_bound = true;
             viper::log!(
-                "model-replacement: avatar_swap bound diffuse={diff_ptr:#x} bump={bump_ptr:?} spec={spec_ptr:?} neutral=({},{},{}) extra_samps={} ped_tex_hooks={} across {total} shader slots",
+                "model-replacement: avatar_swap bound diffuse={diff_ptr:#x} bump={bump_ptr:?} spec={spec_ptr:?} emissive={emissive_ptr:?} neutral=({},{},{}) extra_samps={} ped_tex_hooks={} across {total} shader slots",
                 n_detail.is_some(),
                 n_bump.is_some(),
                 n_zero.is_some(),
@@ -4312,6 +4376,15 @@ impl EnhancedAvatarSwap {
         }
         self.watch_lender_block(dh_walk);
         self.refresh_sg_map(dh_walk);
+        if let Some(em_sh) = self.custom_emissive_shader {
+            let (h, m) = g.clock();
+            let nits = crate::emissive::emissive_always_on_for_clock(h, m);
+            if (nits - self.last_emissive_nits).abs() > 2.0 {
+                if crate::emissive::shader_set_constant(em_sh, crate::emissive::EMISSIVE_LAYER_ALWAYS_ON, &[nits]) {
+                    self.last_emissive_nits = nits;
+                }
+            }
+        }
         let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
             return;
         };
@@ -4372,6 +4445,24 @@ impl EnhancedAvatarSwap {
                 continue;
             }
             let mut drifted = false;
+            if let Some(em_sh) = self.custom_emissive_shader {
+                // Keep our owned `ped_standard_emissive_layer` shader installed across all live host
+                // shader groups (and never overwrite its emissive samplers with standard `bind_all_on_sg`).
+                if pal_mem_writable(sh_arr, sh_cnt * 8) {
+                    for si in 0..sh_cnt {
+                        let slot_addr = sh_arr + si * 8;
+                        let sh = unsafe { rd::<usize>(slot_addr) };
+                        if sh != em_sh {
+                            if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                self.saved_sg_shaders.push((slot_addr, sh));
+                            }
+                            unsafe { wr::<usize>(slot_addr, em_sh) };
+                            rebinds += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             for si in 0..sh_cnt {
                 let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
                 if !plausible(sh) {
@@ -4480,10 +4571,17 @@ impl EnhancedAvatarSwap {
         // parts.
         let all_live = self.is_live();
         if same_rd && all_live {
+            for (slot_addr, orig_sh) in self.saved_sg_shaders.drain(..) {
+                if pal_mem_writable(slot_addr, 8) {
+                    unsafe { wr::<usize>(slot_addr, orig_sh) };
+                }
+            }
             self.shader_guard.restore();
         } else {
+            self.saved_sg_shaders.clear();
             self.shader_guard.discard();
         }
+        self.custom_emissive_shader = None;
 
         // 1b. Restore strand hair masks only when `CPedRenderData` is still live.
         if same_rd {
@@ -4715,6 +4813,7 @@ impl EnhancedAvatarSwap {
             &mut self.pending_diffuse,
             &mut self.pending_bump,
             &mut self.pending_spec,
+            &mut self.pending_emissive,
         ]
         .into_iter()
         .chain(self.pending_neutral.iter_mut())

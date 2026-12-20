@@ -52,6 +52,7 @@ mod camera;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
+mod emissive;
 mod hide_original;
 mod live_ptrs;
 mod fallback_d3d12;
@@ -102,7 +103,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.27";
+pub const MOD_VERSION: &str = "0.4.3-beta.28";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -1909,6 +1910,7 @@ impl FrontendState {
             }
         };
         let blend_hints = model_file::extract_blend_hints(&full, &bytes);
+        let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
         let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
         let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
         let facing = self.glb_opts.facing;
@@ -1987,6 +1989,7 @@ impl FrontendState {
                 &tex_name,
                 sidecar_baked,
                 &blend_hints,
+                &emissive_mats,
                 facing,
                 is_vrm0,
                 match_joints,
