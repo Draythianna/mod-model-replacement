@@ -1493,6 +1493,101 @@ pub(crate) fn pick_neck_loop(
     Some((l, zmin, cov))
 }
 
+/// Fallback for closed/capped retail head meshes (like GTA VI Lucia's `comp[3]` where only the
+/// eye sockets are open boundary loops and the bottom of the neck is capped/folded inward):
+/// extracts the outer contour of the retail head's lowest 2.5 cm neck band using 48 angular
+/// sectors around the band's XY midpoint (taking the outermost point per sector so interior cap
+/// vertices are ignored), returning `(edges, z_min, coverage_deg)`.
+pub(crate) fn retail_neck_cross_section_loop(
+    positions: &[[f32; 3]],
+    axis: [f32; 2],
+    neck_z: f32,
+) -> Option<(Vec<[[f32; 3]; 2]>, f32, f32)> {
+    const SECTORS: usize = 48;
+    // 1. Collect finite neck-zone vertices within the lower-neck vertical envelope.
+    let mut zone: Vec<[f32; 3]> = Vec::new();
+    let mut z_min = f32::MAX;
+    for &p in positions {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || p[0].abs() > 1e4 {
+            continue;
+        }
+        if p[2] < neck_z - 0.16 || p[2] > neck_z + 0.14 {
+            continue;
+        }
+        if hdir(p, axis).is_some_and(|(_, r)| r < NECK_RETAIL_RADIUS) {
+            z_min = z_min.min(p[2]);
+            zone.push(p);
+        }
+    }
+    if zone.len() < 16 || !z_min.is_finite() {
+        return None;
+    }
+
+    // 2. Lowest 2.5 cm band of the retail head's neck; compute XY midpoint from its AABB so
+    //    dense interior cap triangles don't pull the center off-axis.
+    let band_hi = z_min + 0.025;
+    let mut band: Vec<[f32; 3]> = Vec::new();
+    let (mut xlo, mut xhi, mut ylo, mut yhi) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &p in &zone {
+        if p[2] <= band_hi {
+            xlo = xlo.min(p[0]);
+            xhi = xhi.max(p[0]);
+            ylo = ylo.min(p[1]);
+            yhi = yhi.max(p[1]);
+            band.push(p);
+        }
+    }
+    if band.len() < 12 {
+        return None;
+    }
+    let center = [0.5 * (xlo + xhi), 0.5 * (ylo + yhi)];
+    let dx = center[0] - axis[0];
+    let dy = center[1] - axis[1];
+    if crate::fallback_raster::sqrt_f32(dx * dx + dy * dy) > NECK_LOOP_MAX_AXIS_OFFSET {
+        return None;
+    }
+
+    // 3. Pick the outermost point in each of 48 angular sectors (outer neck wall, not inner cap).
+    let mut bins: [Option<(f32, [f32; 3])>; SECTORS] = [None; SECTORS];
+    for &p in &band {
+        let Some((d, r)) = hdir(p, center) else { continue };
+        let deg = atan2_deg(d[1], d[0]);
+        let bi = ((deg / 360.0) * SECTORS as f32) as usize % SECTORS;
+        if bins[bi].is_none_or(|(br, _)| r > br) {
+            bins[bi] = Some((r, p));
+        }
+    }
+    let mut radii: Vec<f32> = bins.iter().filter_map(|b| b.map(|(r, _)| r)).collect();
+    if radii.len() < 24 {
+        return None;
+    }
+    radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let med_r = radii[radii.len() / 2];
+    if med_r < NECK_LOOP_MIN_RADIUS {
+        return None;
+    }
+
+    let pts: Vec<[f32; 3]> = bins
+        .iter()
+        .filter_map(|b| *b)
+        .filter(|&(r, _)| r >= med_r * 0.35 && r <= med_r * 1.8)
+        .map(|(_, p)| p)
+        .collect();
+    if pts.len() < 12 {
+        return None;
+    }
+    let mut edges: Vec<[[f32; 3]; 2]> = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        edges.push([pts[i], pts[(i + 1) % pts.len()]]);
+    }
+    let cov = loop_coverage_deg(&edges, center);
+    if cov < NECK_LOOP_MIN_COVERAGE_FALLBACK {
+        return None;
+    }
+    let loop_zmin = pts.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+    Some((edges, loop_zmin, cov))
+}
+
 /// Radius and height of the retail loop in direction `dir` around the neck axis: the loop edge
 /// that `dir` crosses, interpolated by angle; the nearest loop vertex where no edge is crossed.
 fn loop_point_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> (f32, f32) {
@@ -1581,6 +1676,22 @@ pub(crate) fn snap_neck_ring(
     axis: [f32; 2],
     neck_z: f32,
 ) -> Result<NeckSnap, String> {
+    snap_neck_ring_with_tuck(pos, indices, retail_loop, axis, neck_z, 0.0, 0.0).map(|(st, _, _)| st)
+}
+
+/// Like [`snap_neck_ring`], with optional collar tuck (`tuck_up` in +Z, `tuck_in` radially inward)
+/// so the pack's top neck rim nests cleanly inside a closed/capped retail head collar with zero
+/// hairline gap during head pitch/yaw/roll. Also returns `(ring_verts, blend_height)` for neck
+/// bone weight alignment.
+pub(crate) fn snap_neck_ring_with_tuck(
+    pos: &mut [[f32; 3]],
+    indices: &[u32],
+    retail_loop: &[[[f32; 3]; 2]],
+    axis: [f32; 2],
+    neck_z: f32,
+    tuck_up: f32,
+    tuck_in: f32,
+) -> Result<(NeckSnap, Vec<u32>, f32), String> {
     // 1. The retail head's open neck edge loop (see `retail_neck_loops`).
     if retail_loop.len() < 6 {
         return Err(String::from("the retail head's lower neck edge loop is too small"));
@@ -1679,7 +1790,12 @@ pub(crate) fn snap_neck_ring(
         let Some((dir, pr)) = hdir(p, pack_center).or_else(|| hdir(p, retail_center)) else { continue };
         max_ring_r = max_ring_r.max(pr);
         let (r, z) = target(dir);
-        let t = [retail_center[0] + dir[0] * r, retail_center[1] + dir[1] * r, z];
+        let r_tuck = (r - tuck_in).max(0.015);
+        let t = [
+            retail_center[0] + dir[0] * r_tuck,
+            retail_center[1] + dir[1] * r_tuck,
+            z + tuck_up,
+        ];
         let d = [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
         let m = crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         max_move = max_move.max(m);
@@ -1737,7 +1853,126 @@ pub(crate) fn snap_neck_ring(
         .iter()
         .map(|&(v, _, _)| dist_to_loop(pos[v as usize], retail_loop))
         .fold(0.0f32, f32::max);
-    Ok(NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move })
+    Ok((
+        NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move },
+        ring_v,
+        blend,
+    ))
+}
+
+/// Blends the skin weights of the snapped top neck ring (and smoothly fades over `blend` below)
+/// toward the valid GTA VI neck bone(s) (`SKEL_Neck0`/`1`/`2`/`Head`) matching each vertex's
+/// snapped height `z`, so the snapped neck collar tracks retail head pitch/yaw/roll in lockstep.
+pub(crate) fn align_neck_ring_weights(
+    pos_bind: &[[f32; 3]],
+    ring_verts: &[u32],
+    blend_height: f32,
+    axis: [f32; 2],
+    glb_joints_bind: &[[f32; 3]],
+    joint_ids: &[Option<u32>],
+    skin_joints: &mut [[u16; 4]],
+    skin_weights: &mut [[f32; 4]],
+) -> usize {
+    let want_ids = [
+        nm::BONE_NECK0,
+        joaat_lower("skel_neck1"),
+        joaat_lower("skel_neck2"),
+        nm::BONE_HEAD,
+    ];
+    let mut neck_chain: Vec<(u16, f32)> = Vec::new();
+    for bid in want_ids {
+        if let Some(ji) = joint_ids.iter().position(|&id| id == Some(bid)) {
+            if let Some(&gp) = glb_joints_bind.get(ji) {
+                if gp[2].is_finite() {
+                    neck_chain.push((ji as u16, gp[2]));
+                }
+            }
+        }
+    }
+    if neck_chain.is_empty() || ring_verts.is_empty() {
+        return 0;
+    }
+    neck_chain.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
+
+    let ring_z = ring_verts
+        .iter()
+        .filter_map(|&v| pos_bind.get(v as usize).map(|p| p[2]))
+        .sum::<f32>()
+        / ring_verts.len().max(1) as f32;
+
+    let blend_vert = |vi: usize, alpha: f32, sj: &mut [[u16; 4]], sw: &mut [[f32; 4]]| {
+        let z = pos_bind[vi][2];
+        // Pick primary (+ secondary) neck bone for height `z`.
+        let (b0, w0, b1, w1) = if z <= neck_chain[0].1 || neck_chain.len() == 1 {
+            (neck_chain[0].0, 1.0f32, neck_chain[0].0, 0.0f32)
+        } else if z >= neck_chain[neck_chain.len() - 1].1 {
+            let last = neck_chain[neck_chain.len() - 1].0;
+            (last, 1.0, last, 0.0)
+        } else {
+            let mut seg = (neck_chain[0].0, 1.0f32, neck_chain[0].0, 0.0f32);
+            for win in neck_chain.windows(2) {
+                if z >= win[0].1 && z <= win[1].1 {
+                    let span = (win[1].1 - win[0].1).max(1e-4);
+                    let t = ((z - win[0].1) / span).clamp(0.0, 1.0);
+                    seg = (win[0].0, 1.0 - t, win[1].0, t);
+                    break;
+                }
+            }
+            seg
+        };
+        let mut acc: BTreeMap<u16, f32> = BTreeMap::new();
+        for k in 0..4 {
+            if sw[vi][k] > 1e-5 {
+                *acc.entry(sj[vi][k]).or_insert(0.0) += sw[vi][k] * (1.0 - alpha);
+            }
+        }
+        *acc.entry(b0).or_insert(0.0) += w0 * alpha;
+        if w1 > 1e-5 {
+            *acc.entry(b1).or_insert(0.0) += w1 * alpha;
+        }
+        let mut pairs: Vec<(u16, f32)> = acc.into_iter().filter(|&(_, w)| w > 1e-5).collect();
+        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        pairs.truncate(4);
+        let sum: f32 = pairs.iter().map(|&(_, w)| w).sum();
+        if sum > 1e-6 {
+            let mut nj = [0u16; 4];
+            let mut nw = [0.0f32; 4];
+            for (k, (j, w)) in pairs.into_iter().enumerate() {
+                nj[k] = j;
+                nw[k] = w / sum;
+            }
+            sj[vi] = nj;
+            sw[vi] = nw;
+        }
+    };
+
+    let mut touched = 0usize;
+    let n = pos_bind.len().min(skin_joints.len()).min(skin_weights.len());
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi < n {
+            blend_vert(vi, 0.85, skin_joints, skin_weights);
+            touched += 1;
+        }
+    }
+    let bh = blend_height.max(0.03);
+    for vi in 0..n {
+        if ring_verts.contains(&(vi as u32)) {
+            continue;
+        }
+        let dz = ring_z - pos_bind[vi][2];
+        if !(0.0..bh).contains(&dz) {
+            continue;
+        }
+        if hdir(pos_bind[vi], axis).is_some_and(|(_, r)| r < NECK_RADIUS * 1.4) {
+            let alpha = 0.65 * (1.0 - dz / bh);
+            if alpha > 0.05 {
+                blend_vert(vi, alpha, skin_joints, skin_weights);
+                touched += 1;
+            }
+        }
+    }
+    touched
 }
 
 /// Hosts sharing GPU palette maps, and the one palette they all hold.
@@ -3002,9 +3237,9 @@ fn install_pack_on_ped(
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
     let mut uncovered_head_comp: Option<usize> = None;
-    // Hybrid: the retail head/neck geometry kept on the character `(vb cpu, pos offset, verts)`,
-    // read to close the neck seam onto its lower ring.
-    let mut kept_head_geoms: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+    // Hybrid: the retail head/neck geometry kept on the character `(comp_idx, geom_idx, vb cpu,
+    // pos offset, verts, meshlet_buf, skin)`, read to close the neck seam onto its lower ring.
+    let mut kept_head_geoms: Vec<(usize, usize, usize, usize, usize, usize, bool)> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -3171,7 +3406,7 @@ fn install_pack_on_ped(
                     let off0 = try_read::<u32>(gvcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
                     let n = (gvert_cap as usize).min(NECK_MAX_HEAD_VERTS);
                     if n > 0 && readable(ggd.vb_gpu_addr, off0 + n * 8) {
-                        kept_head_geoms.push((ggd.vb_gpu_addr, off0, n, ggd.meshlet_buf, skin));
+                        kept_head_geoms.push((i, gi, ggd.vb_gpu_addr, off0, n, ggd.meshlet_buf, skin));
                     }
                 }
             }
@@ -3459,23 +3694,36 @@ fn install_pack_on_ped(
         if let Some(nb) = neck_bind {
             let axis = [nb[0], nb[1]];
             let neck_z = nb[2];
-            let any_skin = kept_head_geoms.iter().any(|g| g.4);
-            // Open edge loops of the kept head's skin mesh; the neck opening is picked below.
+            let any_skin = kept_head_geoms.iter().any(|g| g.6);
+            // Open edge loops of the kept head's skin mesh; if the retail head's bottom neck is
+            // closed/capped (no open loop near neck_z), extract its lower-neck cross-section ring!
             let mut loops: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
-            for &(vb, off0, n, md_buf, skin) in &kept_head_geoms {
+            let mut all_retail_pts: Vec<[f32; 3]> = Vec::new();
+            let mut geom_diag: Vec<String> = Vec::new();
+            for &(comp_idx, geom_idx, vb, off0, n, md_buf, skin) in &kept_head_geoms {
                 if any_skin && !skin {
                     continue;
                 }
+                let mut gz_min = f32::MAX;
+                let mut gz_max = f32::MIN;
                 let retail: Vec<[f32; 3]> = (0..n)
                     .map(|i| {
                         let v = viper::native_mesh::decode_position(vb, off0, i);
                         if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                            [v[2], v[1], v[0]]
+                            let b = [v[2], v[1], v[0]];
+                            gz_min = gz_min.min(b[2]);
+                            gz_max = gz_max.max(b[2]);
+                            b
                         } else {
                             [1.0e6; 3]
                         }
                     })
                     .collect();
+                geom_diag.push(format!(
+                    "c{comp_idx}.g{geom_idx}({n}v,skin={},z={gz_min:.3}..{gz_max:.3})",
+                    skin as u8
+                ));
+                all_retail_pts.extend_from_slice(&retail);
                 let md_cpu = try_read::<usize>(md_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
                 let md_words = try_read::<u32>(md_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
                 if !plausible(md_cpu) || md_words == 0 || md_words > 4_000_000 || !readable(md_cpu, md_words * 4) {
@@ -3500,22 +3748,62 @@ fn install_pack_on_ped(
                     format!("(e={},z={:.3},r={:.3},cov={:.0},off={:.3})", l.len(), mz, mr, cov, da)
                 })
                 .collect();
-            let (best_loop, loop_zmin, loop_cov) = pick_neck_loop(loops, axis, neck_z).unwrap_or((Vec::new(), 0.0, 0.0));
+            let (best_loop, loop_zmin, loop_cov, used_cap_fallback) =
+                match pick_neck_loop(loops, axis, neck_z) {
+                    Some((l, z, c)) => (l, z, c, false),
+                    None => match retail_neck_cross_section_loop(&all_retail_pts, axis, neck_z) {
+                        Some((l, z, c)) => (l, z, c, true),
+                        None => (Vec::new(), 0.0, 0.0, false),
+                    },
+                };
             viper::log!(
-                "body_packs: neck seam: retail head {} open loop(s) from {} mesh(es); chosen: {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3}) [loops: {}]",
+                "body_packs: neck seam: retail head {} open loop(s) from {} mesh(es) [{}]; chosen({}): {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3}) [loops: {}]",
                 n_loops,
                 if any_skin { "skin" } else { "all head" },
+                geom_diag.join(" "),
+                if used_cap_fallback { "closed_cap_section" } else { "open_loop" },
                 best_loop.len(),
                 loop_zmin,
                 loop_cov,
                 neck_z,
                 diag_summary.join(" "),
             );
-            match snap_neck_ring(&mut pos_bind, &asset.indices, &best_loop, axis, neck_z) {
-                Ok(st) => viper::log!(
-                    "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's open neck edge loop ({} edges, z={:.3}), blended {} below, max move {:.1} mm, max residual {:.1} mm",
-                    st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0, st.residual * 1000.0,
-                ),
+            // Tuck +4 mm up / -1.5 mm inward inside the retail head collar so head pitch/yaw/roll
+            // can never open a hairline gap at the seam.
+            let (tuck_up, tuck_in) = if used_cap_fallback { (0.004, 0.0015) } else { (0.003, 0.001) };
+            match snap_neck_ring_with_tuck(
+                &mut pos_bind,
+                &asset.indices,
+                &best_loop,
+                axis,
+                neck_z,
+                tuck_up,
+                tuck_in,
+            ) {
+                Ok((st, ring_verts, blend_h)) => {
+                    let w_aligned = align_neck_ring_weights(
+                        &pos_bind,
+                        &ring_verts,
+                        blend_h,
+                        axis,
+                        &glb_joints_bind,
+                        &joint_ids,
+                        &mut skin_joints,
+                        &mut skin_weights,
+                    );
+                    viper::log!(
+                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, tuck=+{:.1}mm/-{:.1}mm), blended {} below, aligned {} neck-bone weight(s), max move {:.1} mm, max residual {:.1} mm",
+                        st.ring,
+                        st.retail_ring,
+                        st.ring_z,
+                        tuck_up * 1000.0,
+                        tuck_in * 1000.0,
+                        st.blended,
+                        w_aligned,
+                        st.max_move * 1000.0,
+                        st.residual * 1000.0,
+                    );
+                }
                 Err(why) => viper::log!("body_packs: neck seam left as exported: {why}"),
             }
         }
@@ -6130,6 +6418,103 @@ mod tests {
         assert_eq!(ids2[2], Some(joaat_lower("skel_neck0")));
         assert_eq!(ids2[3], Some(joaat_lower("skel_neck0")));
         assert_eq!(stats2.unresolved, 0);
+    }
+
+    #[test]
+    fn closed_capped_retail_head_extracts_neck_cross_section_and_tucks_cleanly() {
+        use super::{
+            align_neck_ring_weights, joaat_lower, retail_neck_cross_section_loop,
+            snap_neck_ring_with_tuck,
+        };
+        // Simulate Lucia's closed/capped retail head (`comp[3]`):
+        // - Bottom neck cap at z=0.400 with outer radius 0.062m centered at [0.0, -0.020], PLUS
+        //   interior cap vertices at r=0.0..0.04m (which must NOT pull the extracted ring inward!),
+        // - Neck bone SKEL_Neck0 sits posteriorly at [0.0, +0.0276, 0.4191].
+        let axis = [0.0f32, 0.0276];
+        let neck_z = 0.4191f32;
+        let seg = 48usize;
+        let cs = |k: usize, n_seg: usize| {
+            let a = (k as f32) * core::f32::consts::TAU / n_seg as f32;
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let n = 64;
+            let t = a / n as f32;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..n {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            (c, s)
+        };
+        let mut retail = alloc::vec::Vec::new();
+        // Interior cap center + inner ring (must be ignored in favour of outer rim r=0.062)
+        retail.push([0.0, -0.020, 0.400]);
+        for k in 0..16 {
+            let (c, s) = cs(k, 16);
+            retail.push([0.030 * c, -0.020 + 0.030 * s, 0.400]);
+        }
+        // Outer neck wall rings at z=0.400 and z=0.440
+        for (r, z) in [(0.062f32, 0.400f32), (0.058, 0.440)] {
+            for k in 0..seg {
+                let (c, s) = cs(k, seg);
+                retail.push([r * c, -0.020 + r * s, z]);
+            }
+        }
+        let (lp, zmin, cov) =
+            retail_neck_cross_section_loop(&retail, axis, neck_z).expect("must extract closed-cap neck loop");
+        assert!(lp.len() >= 32, "expected dense outer loop, got {}", lp.len());
+        assert!(cov > 330.0, "expected ~360 deg coverage, got {cov}");
+        assert!((zmin - 0.400).abs() < 2e-3, "zmin={zmin}");
+
+        // Pack body open top neck ring at z=0.375, r=0.066, weighted to Spine5 initially.
+        let pseg = 20usize;
+        let mut pos = alloc::vec::Vec::new();
+        for z in [0.340f32, 0.375] {
+            for k in 0..pseg {
+                let (c, s) = cs(k, pseg);
+                pos.push([0.066 * c, -0.018 + 0.066 * s, z]);
+            }
+        }
+        let mut idx = alloc::vec::Vec::new();
+        for k in 0..pseg as u32 {
+            let k1 = (k + 1) % pseg as u32;
+            let (a, b, c, d) = (k, k1, k + pseg as u32, k1 + pseg as u32);
+            idx.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+        let (st, ring_v, blend_h) =
+            snap_neck_ring_with_tuck(&mut pos, &idx, &lp, axis, neck_z, 0.004, 0.0015).expect("tucked snap");
+        assert_eq!(st.ring, pseg);
+        // Top ring must land ~4 mm ABOVE z=0.400 (~0.404) and ~1.5 mm INSIDE r=0.062 (~0.0605).
+        for k in pseg..2 * pseg {
+            let p = pos[k];
+            let r = crate::fallback_raster::sqrt_f32(p[0] * p[0] + (p[1] + 0.020) * (p[1] + 0.020));
+            assert!((p[2] - 0.404).abs() < 2e-3, "tucked z={}", p[2]);
+            assert!((r - 0.0605).abs() < 2.5e-3, "tucked r={r}");
+        }
+
+        // Verify neck-bone weight alignment shifts top-ring Spine5 weights onto SKEL_Neck0.
+        let glb_joints = [[0.0, 0.0, 0.34], [0.0, 0.0276, 0.4191], [0.0, 0.01, 0.47]];
+        let joint_ids = [
+            Some(joaat_lower("skel_spine5")),
+            Some(nm::BONE_NECK0),
+            Some(joaat_lower("skel_neck1")),
+        ];
+        let mut sj = alloc::vec![[0u16, 0, 0, 0]; pos.len()];
+        let mut sw = alloc::vec![[1.0f32, 0.0, 0.0, 0.0]; pos.len()];
+        let aligned = align_neck_ring_weights(
+            &pos,
+            &ring_v,
+            blend_h,
+            axis,
+            &glb_joints,
+            &joint_ids,
+            &mut sj,
+            &mut sw,
+        );
+        assert!(aligned >= pseg);
+        assert_eq!(sj[pseg][0], 1, "top ring primary bone must be SKEL_Neck0");
+        assert!(sw[pseg][0] >= 0.80, "top ring SKEL_Neck0 weight={}", sw[pseg][0]);
     }
 
     #[test]
