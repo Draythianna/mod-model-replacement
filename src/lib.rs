@@ -34,7 +34,7 @@ use core::cell::RefCell;
 
 use viper::appearance::{Item, Outfit};
 use viper::facial::{FacialController, FacialPose, FacialPreset};
-use viper::menu::{Event, Menu, MenuHandler, Page, Row, RowKind};
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::replace::{
     self, ForcedClothing, MeshSpec, ModelReplacer, Replacement, Rule, Target, DEFAULT_BASE_SLOT,
 };
@@ -47,6 +47,8 @@ mod activity;
 mod avatar_swap;
 mod body_packs;
 mod body_shape;
+#[allow(dead_code)]
+mod camera;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
@@ -63,12 +65,17 @@ mod ped_tex;
 mod protagonist_swap;
 mod rest_pose;
 mod saved;
+#[allow(dead_code)]
 mod screen;
 mod sga_flush;
 mod shader_dump;
 mod shader_restore;
 mod skin_probe;
 mod soldiers;
+#[allow(dead_code)]
+mod studio_mouse;
+#[allow(dead_code)]
+mod studio_ui;
 mod tex_atlas;
 mod tex_decode;
 
@@ -95,7 +102,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.23";
+pub const MOD_VERSION: &str = "0.4.3-beta.24";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2767,6 +2774,7 @@ pub fn register(m: &mut Mod) {
 
     let st = shared.clone();
     m.on_unload(move |g| {
+        studio_mouse::shutdown();
         draw_spy::uninstall();
         let mut s = st.borrow_mut();
         s.restore_entity_swaps(g);
@@ -5658,8 +5666,20 @@ struct ReplaceMenu {
     staged_to: Option<StagedTo>,
     /// Index of the selected pack on [`PAGE_BODY_PACK_DETAIL`].
     selected_body_pack: usize,
-    /// Appearance Menu 2.0 Scaleform overlay (`screen.gfx`) used to render every page + live sliders.
+    /// Appearance Menu 2.0 Studio Scaleform overlay (`screen.gfx`) with graphical slider bars + mouse cursor.
     screen: screen::Shared,
+    /// Appearance Menu 2.0 60-240 Hz damped Studio Orbit/Zoom/Height camera for `Body Packs` inspection.
+    camera: camera::Shared,
+    /// Active mouse slider-drag session state.
+    studio_drag: studio_ui::SliderDrag,
+    /// Progressive Left/Right hold acceleration on graphical sliders.
+    studio_side: studio_ui::SideRepeat,
+    /// Top visible row index of the current `screen.gfx` scroll window (for mouse hit-testing).
+    studio_top: usize,
+    /// Timestamp (`ms`) of the last live GPU skin-tone upload during a continuous mouse drag.
+    last_skin_gpu_ms: u64,
+    /// Pending GPU skin-tone upload deferred during a fast 60 FPS mouse drag (flushed at ~16 Hz or on release).
+    pending_skin_upload: Option<body_packs::SkinTuneField>,
 }
 
 fn claim_screen_page(p: &mut Page) {
@@ -5667,33 +5687,15 @@ fn claim_screen_page(p: &mut Page) {
     *p = page.drawn_by_mod();
 }
 
-/// Formats a crisp 10-segment ASCII visual slider bar with exact `0.00` readout (safe for Scaleform).
-pub(crate) fn format_skin_slider_bar(val: f32, min: f32, max: f32) -> String {
-    let t = if max > min { ((val - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
-    let pos = (t * 10.0 + 0.5) as usize;
-    let pos = pos.min(10);
-    let mut bar = String::with_capacity(20);
-    bar.push('[');
-    for i in 0..10 {
-        if i == pos.min(9) && pos < 10 {
-            bar.push('|');
-        } else if i < pos {
-            bar.push('=');
-        } else {
-            bar.push('-');
-        }
-    }
-    bar.push_str(&format!("] {:.2}", val));
-    bar
-}
-
-fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32)> {
+/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACKS`:
+/// `(label, field, min, max, default_vanilla)`.
+fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32, f32)> {
     match row {
-        8 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50)),
-        9 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40)),
-        10 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40)),
-        11 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40)),
-        12 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00)),
+        8 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
+        9 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
+        10 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
+        11 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
+        12 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
         _ => None,
     }
 }
@@ -5708,60 +5710,55 @@ fn skin_tune_value(t: body_packs::SkinTune, field: body_packs::SkinTuneField) ->
     }
 }
 
-/// Converts any `Model Replacement` [`Page`] into the Appearance Menu 2.0 Scaleform [`screen::View`].
-pub(crate) fn page_to_screen_view(p: &Page) -> screen::View {
-    let n = p.rows.len();
-    let at = p.selected();
-    let top = at.saturating_sub(screen::ROWS / 2).min(n.saturating_sub(screen::ROWS));
-    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let rows = p
-        .rows
-        .iter()
-        .skip(top)
-        .take(screen::ROWS)
-        .map(|r| {
-            let detail = if !r.detail.is_empty() {
-                clean(&r.detail)
-            } else if let RowKind::Toggle(on) = r.kind {
-                if on { String::from("ON") } else { String::from("OFF") }
-            } else {
-                String::new()
-            };
-            format!("{}\t{detail}\t0", clean(&r.label))
+/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 8..=12 on `PAGE_BODY_PACKS`).
+pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> {
+    if p.id != PAGE_BODY_PACKS {
+        return Vec::new();
+    }
+    let t = body_packs::current_skin_tune();
+    (0..p.rows.len())
+        .map(|row| {
+            skin_slider_meta(row).map(|(lbl, field, min, max, vanilla)| {
+                let cur = skin_tune_value(t, field);
+                studio_ui::SliderSpec {
+                    label: String::from(lbl),
+                    value_text: format!("{cur:.2}"),
+                    cur,
+                    min,
+                    max,
+                    vanilla,
+                    step: 0.01,
+                }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    let (sub, style, hints) = if p.id == PAGE_BODY_PACKS {
-        let preset_lbl = String::from(body_packs::current_skin_tone().label());
-        if let Some((lbl, field, min, max)) = skin_slider_meta(at) {
-            let v = skin_tune_value(body_packs::current_skin_tune(), field);
+/// Converts any `Model Replacement` [`Page`] into the Appearance Menu 2.0 Studio [`screen::View`],
+/// returning `(scroll_top, view)`.
+pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
+    let sliders = page_slider_specs(p);
+    let at = p.selected();
+    let (sub, hints) = if p.id == PAGE_BODY_PACKS {
+        let preset_lbl = format!("Body Packs > {}", body_packs::current_skin_tone().label());
+        if skin_slider_meta(at).is_some() {
             (
                 preset_lbl,
-                format!("{lbl}\t{v:.2} ({min:.2}..{max:.2})"),
-                "Left/Right +/-0.01  Enter +0.05  B back",
+                "Drag slider (Shift=fine)  RMB=reset  Left/Right +/-0.01  RMB outside=orbit  Wheel=zoom",
             )
-        } else if at == 7 {
-            (preset_lbl, String::new(), "Left/Right or Enter cycle preset  B back")
         } else {
-            (preset_lbl, String::new(), "Enter/A select  B back")
+            (
+                preset_lbl,
+                "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
+            )
         }
     } else if p.search.is_some() {
-        (String::new(), String::new(), "Type to search  Enter/A select  B back")
+        (String::new(), "Type to search  Click/Enter select  B/Esc back")
     } else {
-        (String::new(), String::new(), "Enter/A select  B back")
+        (String::new(), "Click/Enter select  B/Esc back")
     };
-
-    screen::View {
-        title: p.title.to_uppercase(),
-        sub,
-        search: p.search.clone().unwrap_or_default(),
-        counter: format!("{}/{n}", if n == 0 { 0 } else { at + 1 }),
-        rows: rows.join("\n"),
-        highlighted: if n == 0 { -1 } else { (at - top) as i32 },
-        style,
-        about: p.rows.get(at).map_or_else(String::new, |r| r.description.clone()),
-        hints: String::from(hints),
-    }
+    let search = p.search.as_deref().unwrap_or("");
+    studio_ui::build_view(&p.title, &sub, search, &p.rows, &sliders, at, hints)
 }
 
 /// A replacement picked in the menu, applied only by Apply (picking one side never swaps anyone).
@@ -6093,6 +6090,12 @@ impl ReplaceMenu {
             staged_to: None,
             selected_body_pack: 0,
             screen: screen::Shared::default(),
+            camera: camera::Shared::default(),
+            studio_drag: studio_ui::SliderDrag::default(),
+            studio_side: studio_ui::SideRepeat::default(),
+            studio_top: 0,
+            last_skin_gpu_ms: 0,
+            pending_skin_upload: None,
         }
     }
 
@@ -6456,22 +6459,22 @@ impl ReplaceMenu {
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
             Row::action("Skin Tone Match")
                 .detail(body_packs::current_skin_tone().label())
-                .description("Head-to-body linear skin tone preset (syncs sliders below). Left/Right or Enter cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
             Row::action("Skin Brightness")
-                .detail(format_skin_slider_bar(body_packs::current_skin_tune().luma, 0.40, 1.50))
-                .description("Live linear skin brightness (0.40..1.50, default 0.82). Left/Right steps +/-0.01 live on GPU; Enter steps +0.05."),
+                .detail(format!("{:.2}", body_packs::current_skin_tune().luma))
+                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
             Row::action("Skin Red (R)")
-                .detail(format_skin_slider_bar(body_packs::current_skin_tune().r, 0.30, 1.40))
-                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Left/Right steps +/-0.01 live on GPU; Enter steps +0.05."),
+                .detail(format!("{:.2}", body_packs::current_skin_tune().r))
+                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
             Row::action("Skin Green (G)")
-                .detail(format_skin_slider_bar(body_packs::current_skin_tune().g, 0.30, 1.40))
-                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Left/Right steps +/-0.01 live on GPU; Enter steps +0.05."),
+                .detail(format!("{:.2}", body_packs::current_skin_tune().g))
+                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
             Row::action("Skin Blue (B)")
-                .detail(format_skin_slider_bar(body_packs::current_skin_tune().b, 0.30, 1.40))
-                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Left/Right steps +/-0.01 live on GPU; Enter steps +0.05."),
+                .detail(format!("{:.2}", body_packs::current_skin_tune().b))
+                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
             Row::action("Skin Matte / Roughness")
-                .detail(format_skin_slider_bar(body_packs::current_skin_tune().rough, 0.50, 1.00))
-                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Left/Right steps +/-0.01 live on GPU; Enter steps +0.05."),
+                .detail(format!("{:.2}", body_packs::current_skin_tune().rough))
+                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
             Row::action("Log Current Skin Tone")
                 .detail("Save to log")
                 .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
@@ -6955,15 +6958,70 @@ impl ReplaceMenu {
         };
         let _ = g.notify(&msg);
     }
-    fn sync_screen(&self, g: &Game<'_>, menu: &mut Menu) {
+    fn sync_screen(&mut self, g: &Game<'_>, menu: &mut Menu) {
         if let Some(p) = menu.page_mut() {
-            self.screen.show(g, page_to_screen_view(p));
+            let pid = p.id;
+            let on_slider = pid == PAGE_BODY_PACKS && skin_slider_meta(p.selected()).is_some();
+            camera::set_trigger_zoom_suppressed(on_slider);
+            let (top, view) = page_to_screen_view_with_top(p);
+            self.studio_top = top;
+            self.screen.show(g, view);
             if !self.screen.failed() {
                 claim_screen_page(p);
+                studio_mouse::set_active(true);
+            }
+            if pid == PAGE_BODY_PACKS || pid == PAGE_BODY_PACK_DETAIL {
+                // Studio Orbit/Zoom camera framed on upper torso/neck/head for live skin-tone inspection.
+                self.camera.look(g, camera::Focus(0.50, 1.35, false));
+            } else {
+                self.camera.off(g);
             }
         } else {
-            self.screen.hide(g);
+            self.close_studio_overlays(g);
         }
+    }
+
+    fn close_studio_overlays(&mut self, g: &Game<'_>) {
+        self.studio_drag.clear();
+        self.studio_side.reset();
+        if let Some(field) = self.pending_skin_upload.take() {
+            self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+        }
+        camera::set_trigger_zoom_suppressed(false);
+        studio_mouse::menu_closed();
+        self.screen.hide(g);
+        self.camera.off(g);
+    }
+
+    fn apply_skin_slider_value(
+        &mut self,
+        g: &Game<'_>,
+        menu: &mut Menu,
+        row: usize,
+        val: f32,
+        throttled: bool,
+    ) {
+        let Some((_, field, _, _, _)) = skin_slider_meta(row) else { return };
+        let rounded = ((val * 100.0) + if val >= 0.0 { 0.5 } else { -0.5 }) as i32 as f32 / 100.0;
+        let t = self.shared.borrow_mut().body_packs.store_skin_tune_field(field, rounded);
+        let now = g.now_ms();
+        if !throttled || now.saturating_sub(self.last_skin_gpu_ms) >= 60 {
+            self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+            self.last_skin_gpu_ms = now;
+            self.pending_skin_upload = None;
+        } else {
+            self.pending_skin_upload = Some(field);
+        }
+        let v = skin_tune_value(t, field);
+        if let Some(p) = menu.page_mut() {
+            if let Some(r7) = p.rows.get_mut(7) {
+                r7.detail = String::from(body_packs::current_skin_tone().label());
+            }
+            if let Some(rs) = p.rows.get_mut(row) {
+                rs.detail = format!("{v:.2}");
+            }
+        }
+        self.sync_screen(g, menu);
     }
 }
 
@@ -6971,15 +7029,18 @@ impl MenuHandler for ReplaceMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         self.shared.borrow_mut().find_preset_used(g);
         let mut p = Page::new(PAGE_MAIN, TR.t("main.title"), self.main_rows());
-        self.screen.show(g, page_to_screen_view(&p));
+        let (top, view) = page_to_screen_view_with_top(&p);
+        self.studio_top = top;
+        self.screen.show(g, view);
         if !self.screen.failed() {
             p = p.drawn_by_mod();
+            studio_mouse::set_active(true);
         }
         Ok(p)
     }
 
     fn closed(&mut self, g: &Game<'_>) {
-        self.screen.hide(g);
+        self.close_studio_overlays(g);
         self.clear_highlight(g);
     }
 
@@ -6987,6 +7048,15 @@ impl MenuHandler for ReplaceMenu {
         let row = menu.page().filter(|p| p.id == PAGE_NEARBY).map(|p| p.selected());
         if row.is_some() || self.highlight.is_some() {
             self.update_highlight(g, row);
+        }
+        // Flush any throttled GPU skin-tone upload once the 60 ms window elapses.
+        if let Some(field) = self.pending_skin_upload {
+            let now = g.now_ms();
+            if now.saturating_sub(self.last_skin_gpu_ms) >= 60 {
+                self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                self.last_skin_gpu_ms = now;
+                self.pending_skin_upload = None;
+            }
         }
         // Smooth horizontal marquee scrolling for long highlighted custom model names on `PAGE_TO_GLB`.
         if let Some(sel) = menu.page().filter(|p| p.id == PAGE_TO_GLB).map(|p| p.selected()) {
@@ -7016,13 +7086,146 @@ impl MenuHandler for ReplaceMenu {
                 self.sync_screen(g, menu);
             }
         }
+        // 60 FPS Appearance Menu 2.0 mouse cursor + hover + graphical slider drag + wheel + RMB reset.
+        if !self.screen.is_shown() {
+            return;
+        }
+        let mf = studio_mouse::poll_frame();
+        self.screen
+            .set_cursor(g, f64::from(mf.sx), f64::from(mf.sy), mf.draw_overlay_cursor);
+        if !mf.active {
+            if !mf.l_down {
+                self.studio_drag.clear();
+                if let Some(field) = self.pending_skin_upload.take() {
+                    self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                    self.last_skin_gpu_ms = g.now_ms();
+                }
+            }
+            return;
+        }
+        let Some((page_id, total_rows)) = menu.page().map(|p| (p.id, p.rows.len())) else {
+            return;
+        };
+        let visible_rows = total_rows.saturating_sub(self.studio_top).min(screen::ROWS);
+
+        // Continue active mouse slider drag smoothly even if cursor drifts vertically.
+        if let Some(drag_row) = self.studio_drag.row {
+            if mf.l_down && page_id == PAGE_BODY_PACKS {
+                if let Some((_, field, min, max, _)) = skin_slider_meta(drag_row) {
+                    let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                    let cur_norm = studio_ui::slider_norm(cur, min, max);
+                    let norm = self.studio_drag.update(mf.sx, cur_norm, mf.shift);
+                    let val = studio_ui::slider_from_norm(norm, min, max);
+                    if (val - cur).abs() >= 0.005 {
+                        self.apply_skin_slider_value(g, menu, drag_row, val, true);
+                    }
+                }
+                return;
+            } else {
+                self.studio_drag.clear();
+                if let Some(field) = self.pending_skin_upload.take() {
+                    self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                    self.last_skin_gpu_ms = g.now_ms();
+                }
+            }
+        }
+
+        let hit_vis = studio_mouse::PanelLayout::hit_row(mf.sx, mf.sy, visible_rows);
+        let hit_global = hit_vis.map(|v| self.studio_top + v);
+
+        // Hover highlights row cleanly on mouse motion.
+        if mf.moved {
+            if let Some(row_idx) = hit_global {
+                let cur_sel = menu.page().map_or(usize::MAX, |p| p.selected());
+                if cur_sel != row_idx {
+                    if let Some(p) = menu.page_mut() {
+                        p.select(row_idx);
+                    }
+                    self.sync_screen(g, menu);
+                }
+            }
+        }
+
+        // Left-click: start continuous drag on graphical slider track, or activate non-slider row.
+        if mf.l_clicked {
+            if let Some(row_idx) = hit_global {
+                if let Some(p) = menu.page_mut() {
+                    p.select(row_idx);
+                }
+                if page_id == PAGE_BODY_PACKS {
+                    if let Some((_, field, min, max, _)) = skin_slider_meta(row_idx) {
+                        let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                        let cur_norm = studio_ui::slider_norm(cur, min, max);
+                        if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
+                            let norm = self.studio_drag.begin(row_idx, mf.sx, cur_norm, mf.shift);
+                            let val = studio_ui::slider_from_norm(norm, min, max);
+                            self.apply_skin_slider_value(g, menu, row_idx, val, false);
+                        } else {
+                            let _ = self.studio_drag.begin(row_idx, mf.sx, cur_norm, true);
+                            self.sync_screen(g, menu);
+                        }
+                        return;
+                    }
+                }
+                let toggle_next = menu.page().and_then(|p| {
+                    p.rows.get(row_idx).and_then(|r| match r.kind {
+                        viper::menu::RowKind::Toggle(on) => Some(!on),
+                        _ => None,
+                    })
+                });
+                let ev = if let Some(next_on) = toggle_next {
+                    Event::Toggled { page: page_id, row: row_idx, on: next_on }
+                } else {
+                    Event::Selected { page: page_id, row: row_idx }
+                };
+                let _ = self.event(g, menu, ev);
+                return;
+            }
+        }
+
+        // Right-click on a graphical slider resets it to its MatchHead / matte default!
+        if mf.r_clicked && page_id == PAGE_BODY_PACKS {
+            if let Some(row_idx) = hit_global {
+                if let Some((_, _, _, _, vanilla)) = skin_slider_meta(row_idx) {
+                    self.apply_skin_slider_value(g, menu, row_idx, vanilla, false);
+                    return;
+                }
+            }
+        }
+
+        // Mouse wheel: nudge hovered slider by +/-0.01, or scroll list selection.
+        if mf.wheel_steps != 0 {
+            if page_id == PAGE_BODY_PACKS {
+                if let Some(row_idx) = hit_global {
+                    if let Some((_, field, _, _, _)) = skin_slider_meta(row_idx) {
+                        if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
+                            let delta = (mf.wheel_steps as f32) * 0.01;
+                            let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                            self.apply_skin_slider_value(g, menu, row_idx, cur + delta, false);
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = menu.page_mut() {
+                let n = p.rows.len();
+                if n > 0 {
+                    let cur = p.selected() as isize;
+                    let next = (cur - mf.wheel_steps as isize).clamp(0, (n - 1) as isize) as usize;
+                    if next != p.selected() {
+                        p.select(next);
+                        self.sync_screen(g, menu);
+                    }
+                }
+            }
+        }
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         let closed = matches!(event, Event::Closed);
         let res = self.handle_menu_event(g, menu, event);
         if closed {
-            self.screen.hide(g);
+            self.close_studio_overlays(g);
         } else {
             self.sync_screen(g, menu);
         }
@@ -7173,7 +7376,7 @@ impl ReplaceMenu {
                         let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     }
                     8..=12 => {
-                        if let Some((_, field, min, max)) = skin_slider_meta(row) {
+                        if let Some((_, field, _, _, _)) = skin_slider_meta(row) {
                             let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.05, true);
                             let val = skin_tune_value(t, field);
                             if let Some(p) = menu.page_mut() {
@@ -7181,7 +7384,7 @@ impl ReplaceMenu {
                                     r7.detail = String::from(body_packs::current_skin_tone().label());
                                 }
                                 if let Some(rs) = p.rows.get_mut(row) {
-                                    rs.detail = format_skin_slider_bar(val, min, max);
+                                    rs.detail = format!("{val:.2}");
                                 }
                             }
                         }
@@ -7231,6 +7434,7 @@ impl ReplaceMenu {
                 }
             }
             Event::Side { page: PAGE_BODY_PACKS, right } => {
+                studio_mouse::hide_cursor();
                 let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
                 if sel == 7 {
                     let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
@@ -7239,18 +7443,11 @@ impl ReplaceMenu {
                         *p = self.body_packs_page();
                         p.select(7);
                     }
-                } else if let Some((_, field, min, max)) = skin_slider_meta(sel) {
-                    let delta = if right { 0.01f32 } else { -0.01f32 };
-                    let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, delta, false);
-                    let val = skin_tune_value(t, field);
-                    if let Some(p) = menu.page_mut() {
-                        if let Some(r7) = p.rows.get_mut(7) {
-                            r7.detail = String::from(body_packs::current_skin_tone().label());
-                        }
-                        if let Some(rs) = p.rows.get_mut(sel) {
-                            rs.detail = format_skin_slider_bar(val, min, max);
-                        }
-                    }
+                } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
+                    let steps = self.studio_side.step(right, g.now_ms(), 1.0);
+                    let delta = (steps * 0.01).clamp(-0.04, 0.04);
+                    let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                    self.apply_skin_slider_value(g, menu, sel, cur + delta, false);
                 }
             }
             Event::Selected { page: PAGE_BODY_PACK_DETAIL, row } => {
@@ -7799,24 +7996,27 @@ mod tests {
     }
 
     #[test]
-    fn appearance_menu_screen_view_and_skin_slider_bars() {
-        let b_mid = format_skin_slider_bar(0.82, 0.40, 1.50);
-        assert!(b_mid.starts_with('[') && b_mid.ends_with("] 0.82"), "bar={b_mid}");
-        assert!(b_mid.contains('|'), "thumb marker missing: {b_mid}");
+    fn appearance_menu_studio_slider_view_encodes_graphical_slider_rows() {
         let mut rows = Vec::new();
         for i in 0..14 {
             rows.push(Row::action(format!("Row {i}")).detail(format!("d{i}")));
         }
         rows[8] = Row::action("Skin Brightness")
-            .detail(format_skin_slider_bar(0.82, 0.40, 1.50))
+            .detail("0.82")
             .description("Live brightness");
         let mut p = Page::new(PAGE_BODY_PACKS, "Body Packs", rows);
         p.select(8);
-        let v = page_to_screen_view(&p);
+        let (top, v) = page_to_screen_view_with_top(&p);
         assert_eq!(v.title, "BODY PACKS");
-        assert!(v.style.starts_with("Skin Brightness\t"), "style={}", v.style);
-        assert!(v.hints.contains("+/-0.01"), "hints={}", v.hints);
+        assert!(v.hints.contains("Drag slider"), "hints={}", v.hints);
         assert_eq!(v.counter, "9/14");
+        // Row 8 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
+        let vis_idx = 8 - top;
+        let line = v.rows.lines().nth(vis_idx).expect("visible slider line");
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 5, "slider line={line}");
+        assert_eq!(cols[0], "Skin Brightness");
+        assert_eq!(cols[2], "s");
     }
 
     #[test]

@@ -7780,6 +7780,41 @@ impl BodyPackManager {
         self.set_skin_tune_field(g, field, next)
     }
 
+    /// Updates the atomic Skin Tone Tuner value immediately (60 FPS visual slider feedback while
+    /// mouse-dragging) without forcing a GPU texture upload on every frame; caller flushes via
+    /// [`Self::flush_skin_tune_upload`] at ~16 Hz and on drag release.
+    pub fn store_skin_tune_field(&mut self, field: SkinTuneField, val: f32) -> SkinTune {
+        use core::sync::atomic::Ordering::Relaxed;
+        let clamped = clamp_skin_tune_field(field, val);
+        match field {
+            SkinTuneField::Luma => SKIN_TUNE_LUMA.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::R => SKIN_TUNE_R.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::G => SKIN_TUNE_G.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::B => SKIN_TUNE_B.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::Rough => SKIN_TUNE_ROUGH.store(clamped.to_bits(), Relaxed),
+        }
+        SKIN_TONE_PRESET.store(SkinTonePreset::Custom as u8, Relaxed);
+        current_skin_tune()
+    }
+
+    /// Flushes a live GPU diffuse or spec texture upload for `field` and logs the 5-tuple.
+    pub fn flush_skin_tune_upload(&mut self, g: &Game<'_>, field: SkinTuneField) {
+        if field == SkinTuneField::Rough {
+            self.rebuild_spec_for_skin_tune(g);
+        } else {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tune: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
+    }
+
     /// Updates one of the 5 live Skin Tone Tuner sliders, switches preset to `Custom`, re-uploads
     /// diffuse (or spec for `Rough`) immediately on the GPU, and logs the exact 5-tuple.
     pub fn set_skin_tune_field(&mut self, g: &Game<'_>, field: SkinTuneField, val: f32) -> SkinTune {
