@@ -1340,6 +1340,192 @@ fn collapse_facial_joints_to_head(
     collapsed
 }
 
+/// Verified GTA VI RAGE9 30-bone finger table (`[finger 0..5][phalanx 0..3]`):
+/// `0` = Thumb (`00..02`), `1` = Index (`10..12`), `2` = Middle (`20..22`),
+/// `3` = Ring (`30..32`), `4` = Little/Pinky (`40..42`).
+const GTA6_L_FINGERS: [[u32; 3]; 5] = [
+    [0xDCDE_B1D9, 0xCB05_8E27, 0x369B_6551], // SKEL_L_Finger00..02 (Thumb)
+    [0x089A_8C20, 0x19E2_2EAB, 0x0528_0537], // SKEL_L_Finger10..12 (Index)
+    [0x9869_AA6C, 0x8EA4_96E2, 0x9643_261B], // SKEL_L_Finger20..22 (Middle)
+    [0x9807_2D43, 0x8663_89FC, 0x4A58_11E6], // SKEL_L_Finger30..32 (Ring)
+    [0x3AB7_7135, 0x297A_4EBB, 0xD69A_28FC], // SKEL_L_Finger40..42 (Little/Pinky)
+];
+
+const GTA6_R_FINGERS: [[u32; 3]; 5] = [
+    [0xD70D_3104, 0xF3D5_6A94, 0xE197_4618], // SKEL_R_Finger00..02 (Thumb)
+    [0x74A5_E8AF, 0x664F_4C02, 0x4850_9005], // SKEL_R_Finger10..12 (Index)
+    [0x2010_3C31, 0xF60D_682C, 0xC863_8CD9], // SKEL_R_Finger20..22 (Middle)
+    [0xB5A0_6CFF, 0xBFA6_810B, 0xD21B_25F4], // SKEL_R_Finger30..32 (Ring)
+    [0xD2B3_2788, 0xBD22_FC68, 0x8B55_18CD], // SKEL_R_Finger40..42 (Little/Pinky)
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandSide {
+    Left,
+    Right,
+}
+
+/// Classifies a joint inside the `SKEL_L_Hand` or `SKEL_R_Hand` subtree into one of GTA VI's
+/// 30 native `SKEL_{L,R}_Finger{0..4}{0..2}` bone IDs.
+///
+/// Supports VRM 0.x/1.0 humanoid tags (`leftIndexProximal`, `rightThumbMetacarpal`, ...),
+/// VRChat/Nardoragon (`MiddleFinger1_L`, `IndexFinger2_R`, `LittleFinger3_L`, `Thumb1_L`),
+/// Mixamo (`mixamorig:LeftHandIndex1`), Blender/Rigify (`f_index.01.L`, `thumb.02.R`),
+/// and native GTA V/VI names (`SKEL_L_Finger10`, `Finger22_R`).
+fn classify_finger_bone(name: &str, side: HandSide) -> Option<u32> {
+    let table = match side {
+        HandSide::Left => &GTA6_L_FINGERS,
+        HandSide::Right => &GTA6_R_FINGERS,
+    };
+    let low = name.to_ascii_lowercase();
+    // Native RAGE / GTA V/VI pattern: `finger00`..`finger42`.
+    if let Some(pos) = low.find("finger") {
+        let rest = &low[pos + 6..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && (b'0'..=b'4').contains(&bytes[0]) && (b'0'..=b'2').contains(&bytes[1]) {
+            let is_two_digit = bytes.get(2).is_none_or(|b| !b.is_ascii_digit());
+            if is_two_digit {
+                return Some(table[(bytes[0] - b'0') as usize][(bytes[1] - b'0') as usize]);
+            }
+        }
+    }
+    let finger = if low.contains("thumb") {
+        0usize
+    } else if low.contains("index") || low.contains("pointer") {
+        1usize
+    } else if low.contains("middle") || low.contains("mid") {
+        2usize
+    } else if low.contains("ring") {
+        3usize
+    } else if low.contains("little") || low.contains("pinky") || low.contains("pinkie") {
+        4usize
+    } else {
+        return None;
+    };
+    let phalanx = if low.contains("metacarpal") || low.contains("proximal") {
+        0usize
+    } else if low.contains("intermediate") || low.contains("medial") {
+        1usize
+    } else if low.contains("distal") || low.contains("tip") || low.contains("end") {
+        2usize
+    } else {
+        // Find the last numeric run in the bone name (e.g. `IndexFinger1_L`, `f_index.02.L`,
+        // `LeftHandThumb3`, `Thumb4_L`).
+        let mut last_num: Option<u32> = None;
+        let mut cur: Option<u32> = None;
+        for b in low.bytes() {
+            if b.is_ascii_digit() {
+                let d = (b - b'0') as u32;
+                cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            } else if let Some(n) = cur.take() {
+                last_num = Some(n);
+            }
+        }
+        if let Some(n) = cur {
+            last_num = Some(n);
+        }
+        match last_num {
+            Some(0) | Some(1) | None => 0,
+            Some(2) => 1,
+            Some(3..=u32::MAX) => 2,
+        }
+    };
+    Some(table[finger][phalanx])
+}
+
+/// Maps finger joints inside the `SKEL_L_Hand` / `SKEL_R_Hand` subtrees onto GTA VI's native
+/// 30-bone finger rig (`SKEL_{L,R}_Finger00..42`), validating each bone against the live ped
+/// skeleton (`has_bone`) and keeping `recognised[j] = false` so 30 fingertips never bias
+/// coarse whole-body `GlbToBind::fit` alignment! Any unmapped child of a mapped finger joint
+/// (such as claw tips) inherits its parent finger bone instead of `SKEL_{L,R}_Hand`.
+fn resolve_finger_joints<F>(
+    joint_names: &[String],
+    joint_parents: &[Option<u16>],
+    joint_ids: &mut [Option<u32>],
+    recognised: &[bool],
+    has_bone: F,
+) -> (usize, usize)
+where
+    F: Fn(u32) -> bool,
+{
+    let n = joint_ids.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    // Determine which unrecognised joints are strict descendants of a recognised `SKEL_L_Hand`
+    // or `SKEL_R_Hand` (remember `native_joint_ids` already inherits `BONE_L_HAND`/`BONE_R_HAND`
+    // onto unrecognised children, so we distinguish the wrist itself via `recognised[j]`!).
+    let mut hand_side = vec![None::<HandSide>; n];
+    for j in 0..n {
+        if recognised.get(j).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut cur = j;
+        for _ in 0..n.min(64) {
+            let Some(p) = joint_parents.get(cur).copied().flatten() else { break };
+            let pu = p as usize;
+            if pu >= n || pu == cur {
+                break;
+            }
+            if recognised.get(pu).copied().unwrap_or(false) {
+                match joint_ids[pu] {
+                    Some(nm::BONE_L_HAND) => {
+                        hand_side[j] = Some(HandSide::Left);
+                        break;
+                    }
+                    Some(nm::BONE_R_HAND) => {
+                        hand_side[j] = Some(HandSide::Right);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            cur = pu;
+        }
+    }
+
+    let mut mapped_finger = vec![None::<u32>; n];
+    let mut l_cnt = 0usize;
+    let mut r_cnt = 0usize;
+    for j in 0..n {
+        let Some(side) = hand_side[j] else { continue };
+        let name = joint_names.get(j).map(String::as_str).unwrap_or("");
+        if let Some(bid) = classify_finger_bone(name, side) {
+            if has_bone(bid) {
+                joint_ids[j] = Some(bid);
+                mapped_finger[j] = Some(bid);
+                match side {
+                    HandSide::Left => l_cnt += 1,
+                    HandSide::Right => r_cnt += 1,
+                }
+            }
+        }
+    }
+
+    // Propagate mapped finger bones to any unmapped child joints (e.g. claw/fingertip helpers).
+    if l_cnt + r_cnt > 0 {
+        for j in 0..n {
+            if hand_side[j].is_none() || mapped_finger[j].is_some() {
+                continue;
+            }
+            let mut cur = j;
+            for _ in 0..n.min(16) {
+                let Some(p) = joint_parents.get(cur).copied().flatten() else { break };
+                let pu = p as usize;
+                if pu >= n || pu == cur {
+                    break;
+                }
+                if let Some(pbid) = mapped_finger[pu] {
+                    joint_ids[j] = Some(pbid);
+                    break;
+                }
+                cur = pu;
+            }
+        }
+    }
+    (l_cnt, r_cnt)
+}
+
 /// Active multi-part custom `.glb`/`.vrm` avatar swap with natural-origin A-pose retargeting,
 /// full exact-length `own_palette` skinning, frustum bounds expansion, multi-material UV atlas,
 /// render-thread `ped_tex` protection, shader-group lending, and `smhGroom` hair hide.
@@ -2003,6 +2189,19 @@ impl EnhancedAvatarSwap {
         if facial_collapsed > 0 {
             viper::log!(
                 "model-replacement: collapsed {facial_collapsed} facial/accessory joint(s) onto body parent (SKEL_Head)"
+            );
+        }
+        let (l_fingers, r_fingers) = resolve_finger_joints(
+            &atlas_asset.joint_names,
+            &atlas_asset.joint_parents,
+            &mut joint_ids,
+            &recognised,
+            |bid| skeleton_bone_index(skel, bid).is_some(),
+        );
+        if l_fingers + r_fingers > 0 {
+            viper::log!(
+                "model-replacement: mapped {} finger joint(s) to native GTA VI hand bones (L={l_fingers}, R={r_fingers})",
+                l_fingers + r_fingers,
             );
         }
         let targets: Vec<Option<usize>> = joint_ids
@@ -4900,6 +5099,74 @@ mod tests {
         assert_eq!(joint_ids[7], Some(nm::BONE_L_UPPER_ARM));
         assert!(!recognised[2] && !recognised[3] && !recognised[5] && !recognised[6]);
         assert!(recognised[1] && recognised[7]);
+    }
+
+    #[test]
+    fn resolve_finger_joints_maps_vrchat_vrm_mixamo_blender_and_ignores_non_hand_bones() {
+        use super::{resolve_finger_joints, GTA6_L_FINGERS, GTA6_R_FINGERS};
+        let names: Vec<String> = vec![
+            "Pelvis",
+            "LeftWrist",
+            "IndexFinger1_L",
+            "IndexFinger2_L",
+            "IndexFinger3_L",
+            "IndexTip_L",
+            "LittleFinger1_L",
+            "leftThumbProximal",
+            "RightWrist",
+            "mixamorig:RightHandMiddle2",
+            "f_ring.03.R",
+            "SKEL_R_Finger40",
+            "EarringRing1_L", // NOT under Hand -> must NOT match Ring finger!
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parents = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(8),
+            Some(8),
+            Some(8),
+            Some(0),
+        ];
+        let mut joint_ids = vec![
+            Some(nm::BONE_PELVIS),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_L_HAND),
+            Some(nm::BONE_R_HAND),
+            Some(nm::BONE_R_HAND),
+            Some(nm::BONE_R_HAND),
+            Some(nm::BONE_R_HAND),
+            Some(nm::BONE_HEAD),
+        ];
+        let recognised = [
+            true, true, false, false, false, false, false, false, true, false, false, false, false,
+        ];
+        let (l, r) = resolve_finger_joints(&names, &parents, &mut joint_ids, &recognised, |_| true);
+        assert_eq!((l, r), (6, 3));
+        assert_eq!(joint_ids[2], Some(GTA6_L_FINGERS[1][0])); // IndexFinger1_L -> SKEL_L_Finger10
+        assert_eq!(joint_ids[3], Some(GTA6_L_FINGERS[1][1])); // IndexFinger2_L -> SKEL_L_Finger11
+        assert_eq!(joint_ids[4], Some(GTA6_L_FINGERS[1][2])); // IndexFinger3_L -> SKEL_L_Finger12
+        assert_eq!(joint_ids[5], Some(GTA6_L_FINGERS[1][2])); // IndexTip_L -> SKEL_L_Finger12
+        assert_eq!(joint_ids[6], Some(GTA6_L_FINGERS[4][0])); // LittleFinger1_L -> SKEL_L_Finger40
+        assert_eq!(joint_ids[7], Some(GTA6_L_FINGERS[0][0])); // leftThumbProximal -> SKEL_L_Finger00
+        assert_eq!(joint_ids[9], Some(GTA6_R_FINGERS[2][1])); // mixamorig:RightHandMiddle2 -> SKEL_R_Finger21
+        assert_eq!(joint_ids[10], Some(GTA6_R_FINGERS[3][2])); // f_ring.03.R -> SKEL_R_Finger32
+        assert_eq!(joint_ids[11], Some(GTA6_R_FINGERS[4][0])); // SKEL_R_Finger40 -> SKEL_R_Finger40
+        assert_eq!(joint_ids[12], Some(nm::BONE_HEAD)); // EarringRing1_L stays on Head!
     }
 
     #[test]
