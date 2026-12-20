@@ -2280,10 +2280,11 @@ pub(crate) fn transfer_vanilla_body_neck_normals(
         return updated;
     }
 
-    // Smoothly blend Rockstar neck normals into VaM normals over 3 cm below the collar.
-    let normal_blend = 0.03f32;
-    let r_inner = max_ring_r * 1.05;
-    let r_outer = (max_ring_r * 1.45).max(NECK_RADIUS * 1.35);
+    // Smoothly blend Rockstar neck normals into VaM normals over 5 cm below the collar so the
+    // specular & diffuse shading transition across the neck/body seam is completely gradual.
+    let normal_blend = 0.05f32;
+    let r_inner = max_ring_r * 1.08;
+    let r_outer = (max_ring_r * 1.55).max(NECK_RADIUS * 1.45);
     let r_span = (r_outer - r_inner).max(0.02);
     for (i, &p) in pos_bind.iter().enumerate() {
         if is_ring[i] {
@@ -7164,17 +7165,17 @@ impl SkinTonePreset {
     }
 
     /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
-    /// `MatchHead` bakes `bobinson`'s exact in-game tuned `[SKIN_TONE_MATCH]` for Lucia
-    /// (`luma=1.01, r=0.60, g=0.78, b=0.73, rough=1.00` -> `scale = 1.01/0.82`, gains `[0.739, 0.961, 0.899]`).
+    /// `MatchHead` bakes `bobinson`'s exact `beta.32` (`borrow=true`) `[SKIN_TONE_MATCH]` for Lucia
+    /// (`luma=0.93, r=0.65, g=0.78, b=0.73, rough=0.60` -> `scale = 0.93/0.82`, gains `[0.737, 0.885, 0.828]`).
     #[inline]
     pub fn linear_params(self) -> (f32, [f32; 3]) {
         match self {
-            Self::MatchHead => (0.82, [0.739, 0.961, 0.899]),
+            Self::MatchHead => (0.82, [0.737, 0.885, 0.828]),
             Self::Original => (1.00, [1.00, 1.00, 1.00]),
-            Self::Cooler => (0.78, [0.68, 0.94, 0.96]),
-            Self::Warmer => (0.88, [0.82, 0.94, 0.80]),
-            Self::Lighter => (0.82, [0.83, 1.08, 1.01]),
-            Self::Darker => (0.82, [0.63, 0.82, 0.76]),
+            Self::Cooler => (0.78, [0.68, 0.87, 0.89]),
+            Self::Warmer => (0.88, [0.82, 0.87, 0.74]),
+            Self::Lighter => (0.82, [0.83, 0.99, 0.93]),
+            Self::Darker => (0.82, [0.63, 0.75, 0.70]),
             Self::Custom => {
                 let t = current_skin_tune();
                 let scale = t.luma / 0.82;
@@ -7203,11 +7204,11 @@ pub enum SkinTuneField {
     Rough,
 }
 
-pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 1.01;
-pub const SKIN_TUNE_DEFAULT_R: f32 = 0.60;
+pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 0.93;
+pub const SKIN_TUNE_DEFAULT_R: f32 = 0.65;
 pub const SKIN_TUNE_DEFAULT_G: f32 = 0.78;
 pub const SKIN_TUNE_DEFAULT_B: f32 = 0.73;
-pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 1.00;
+pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 0.60;
 
 static SKIN_TUNE_LUMA: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_LUMA.to_bits());
@@ -7276,6 +7277,313 @@ pub fn current_skin_tone() -> SkinTonePreset {
 pub fn set_skin_tone_preset(preset: SkinTonePreset) {
     SKIN_TONE_PRESET.store(preset as u8, core::sync::atomic::Ordering::Relaxed);
     sync_skin_tune_from_preset(preset);
+}
+
+/// GTA V / FiveM-style UV-space neck-collar feathering & rim-gutter bleed for custom body packs:
+/// 1. Identifies the open upper-neck rim of `asset` and computes a smoothstep collar proximity
+///    weight `t in [0, 1]` over the top ~3.8 cm below the neck rim.
+/// 2. Smoothly feathers diffuse texels inside collar-band triangles toward the smooth collar-ring
+///    average RGB (`alpha = 0.65 * t`), erasing baked AO/freckle discontinuities right at the seam.
+/// 3. Dilates rim texels 4 pixels outward ONLY into untouched outside-UV-island gutter texels so
+///    GPU bilinear filtering and mipmaps NEVER pull dark background/adjacent-island pixels onto
+///    the neck seam!
+///
+/// Runs on `raw_diffuse_srgb` before sRGB decode & skin-tone tint so every preset and live slider
+/// adjustment inherits the feathered neck transition automatically.
+pub(crate) fn feather_neck_collar_diffuse_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16
+        || h < 16
+        || rgba.len() != w * h * 4
+        || asset.positions.len() < 12
+        || asset.positions.len() != asset.uvs.len()
+        || asset.indices.len() < 9
+    {
+        return (0, 0);
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in &asset.positions {
+        for a in 0..3 {
+            if p[a].is_finite() {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    let span_y = hi[1] - lo[1];
+    let span_z = hi[2] - lo[2];
+    let (up_ax, h0, h1) = if span_y >= span_z { (1usize, 0usize, 2usize) } else { (2usize, 0usize, 1usize) };
+    let body_h = hi[up_ax] - lo[up_ax];
+    if !body_h.is_finite() || body_h < 0.3 {
+        return (0, 0);
+    }
+
+    // Find open boundary edges in the top 10% of the body mesh (using 1 mm quantized coords so
+    // UV-seam duplicates weld cleanly!).
+    let top_cut = hi[up_ax] - 0.10 * body_h;
+    let qpos = |p: [f32; 3]| -> [i32; 3] {
+        [
+            (p[0] * 1000.0) as i32,
+            (p[1] * 1000.0) as i32,
+            (p[2] * 1000.0) as i32,
+        ]
+    };
+    let mut edge_counts: BTreeMap<([i32; 3], [i32; 3]), u16> = BTreeMap::new();
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.positions.len() || i1 >= asset.positions.len() || i2 >= asset.positions.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (asset.positions[i0], asset.positions[i1], asset.positions[i2]);
+        if p0[up_ax] < top_cut && p1[up_ax] < top_cut && p2[up_ax] < top_cut {
+            continue;
+        }
+        let qs = [qpos(p0), qpos(p1), qpos(p2)];
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+            if qs[a] == qs[b] {
+                continue;
+            }
+            let key = if qs[a] < qs[b] { (qs[a], qs[b]) } else { (qs[b], qs[a]) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut rim_q: BTreeMap<[i32; 3], ()> = BTreeMap::new();
+    for ((qa, qb), cnt) in edge_counts {
+        if cnt == 1 {
+            rim_q.insert(qa, ());
+            rim_q.insert(qb, ());
+        }
+    }
+    if rim_q.is_empty() {
+        return (0, 0);
+    }
+
+    // Compute neck rim centroid and mean height from open boundary verts in the top 8%.
+    let rim_cut = hi[up_ax] - 0.08 * body_h;
+    let mut sum_h0 = 0.0f32;
+    let mut sum_h1 = 0.0f32;
+    let mut sum_up = 0.0f32;
+    let mut rim_cnt = 0usize;
+    for p in &asset.positions {
+        if p[up_ax] >= rim_cut && rim_q.contains_key(&qpos(*p)) {
+            sum_h0 += p[h0];
+            sum_h1 += p[h1];
+            sum_up += p[up_ax];
+            rim_cnt += 1;
+        }
+    }
+    if rim_cnt < 4 {
+        return (0, 0);
+    }
+    let cx = sum_h0 / rim_cnt as f32;
+    let cy = sum_h1 / rim_cnt as f32;
+    let neck_top = sum_up / rim_cnt as f32;
+    let scale = (body_h / 1.45).clamp(0.7, 1.3);
+    let band_h = 0.038 * scale;
+    let max_rad = 0.14 * scale;
+    let max_rad2 = max_rad * max_rad;
+
+    let mut vert_t = vec![0.0f32; asset.positions.len()];
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut sample_n = 0usize;
+    for (vi, &p) in asset.positions.iter().enumerate() {
+        let z = p[up_ax];
+        if z < neck_top - band_h {
+            continue;
+        }
+        let dx = p[h0] - cx;
+        let dy = p[h1] - cy;
+        if dx * dx + dy * dy > max_rad2 {
+            continue;
+        }
+        let u_raw = ((z - (neck_top - band_h)) / band_h).clamp(0.0, 1.0);
+        let t = u_raw * u_raw * (3.0 - 2.0 * u_raw);
+        vert_t[vi] = t;
+        if t >= 0.80 {
+            let uv = asset.uvs[vi];
+            let tx = ((tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32) + 0.5) as usize;
+            let ty = ((tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32) + 0.5) as usize;
+            let off = (ty.min(h - 1) * w + tx.min(w - 1)) * 4;
+            r_sum += rgba[off] as f64;
+            g_sum += rgba[off + 1] as f64;
+            b_sum += rgba[off + 2] as f64;
+            sample_n += 1;
+        }
+    }
+    if sample_n < 4 {
+        return (0, 0);
+    }
+    let mean_rgb = [
+        (r_sum / sample_n as f64) as f32,
+        (g_sum / sample_n as f64) as f32,
+        (b_sum / sample_n as f64) as f32,
+    ];
+
+    // Collect collar triangles and compute their tight UV bounding box (with 6 px margin).
+    let mut collar_tris: Vec<([f32; 2], [f32; 2], [f32; 2], [f32; 3])> = Vec::new();
+    let mut bx0 = w;
+    let mut by0 = h;
+    let mut bx1 = 0usize;
+    let mut by1 = 0usize;
+    let uv_to_px = |uv: [f32; 2]| -> [f32; 2] {
+        [
+            tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32,
+            tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32,
+        ]
+    };
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_t.len() || i1 >= vert_t.len() || i2 >= vert_t.len() {
+            continue;
+        }
+        let ts = [vert_t[i0], vert_t[i1], vert_t[i2]];
+        if ts[0] <= 0.01 && ts[1] <= 0.01 && ts[2] <= 0.01 {
+            continue;
+        }
+        let p0 = uv_to_px(asset.uvs[i0]);
+        let p1 = uv_to_px(asset.uvs[i1]);
+        let p2 = uv_to_px(asset.uvs[i2]);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        // Skip UV-wrap-spanning degenerate triangles.
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        bx0 = bx0.min((min_x as usize).saturating_sub(6));
+        by0 = by0.min((min_y as usize).saturating_sub(6));
+        bx1 = bx1.max(((max_x as usize) + 7).min(w));
+        by1 = by1.max(((max_y as usize) + 7).min(h));
+        collar_tris.push((p0, p1, p2, ts));
+    }
+    if collar_tris.is_empty() || bx1 <= bx0 || by1 <= by0 {
+        return (0, 0);
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    // Track texels inside ANY mesh triangle overlapping the collar UV bbox so 4 px rim dilation
+    // ONLY writes into untouched outside-island gutter pixels (never overwrites body skin!).
+    let mut occupied = vec![0u8; bw * bh];
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.uvs.len() || i1 >= asset.uvs.len() || i2 >= asset.uvs.len() {
+            continue;
+        }
+        let p0 = uv_to_px(asset.uvs[i0]);
+        let p1 = uv_to_px(asset.uvs[i1]);
+        let p2 = uv_to_px(asset.uvs[i2]);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        if (max_x as usize) < bx0 || (min_x as usize) >= bx1 || (max_y as usize) < by0 || (min_y as usize) >= by1 {
+            continue;
+        }
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (min_x.max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((max_x as usize) + 1).min(bx1);
+        let y0 = (min_y.max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((max_y as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    occupied[(py - by0) * bw + (px - bx0)] = 1;
+                }
+            }
+        }
+    }
+
+    // Feather collar texels smoothly toward `mean_rgb` and mark rim texels (`t >= 0.80`) for bleed.
+    let mut feathered = 0usize;
+    let mut rim_texels: Vec<(usize, usize, [u8; 3])> = Vec::new();
+    let mut visited = vec![0u8; bw * bh];
+    for (p0, p1, p2, ts) in collar_tris {
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((p0[0].max(p1[0]).max(p2[0]) as usize) + 1).min(bx1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((p0[1].max(p1[1]).max(p2[1]) as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if visited[bidx] != 0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    visited[bidx] = 1;
+                    let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
+                    let alpha = 0.65 * t;
+                    let off = (py * w + px) * 4;
+                    if alpha > 0.005 {
+                        for c in 0..3 {
+                            let cur = rgba[off + c] as f32;
+                            let blended = cur * (1.0 - alpha) + mean_rgb[c] * alpha;
+                            rgba[off + c] = (blended + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        feathered += 1;
+                    }
+                    if t >= 0.80 {
+                        rim_texels.push((px, py, [rgba[off], rgba[off + 1], rgba[off + 2]]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Dilate rim texels 4 pixels outward into untouched outside-island gutter pixels!
+    let mut bled = 0usize;
+    for (rx, ry, rgb) in rim_texels {
+        let y_lo = ry.saturating_sub(4).max(by0);
+        let y_hi = (ry + 5).min(by1);
+        let x_lo = rx.saturating_sub(4).max(bx0);
+        let x_hi = (rx + 5).min(bx1);
+        for py in y_lo..y_hi {
+            for px in x_lo..x_hi {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if occupied[bidx] == 0 {
+                    occupied[bidx] = 2;
+                    let off = (py * w + px) * 4;
+                    rgba[off] = rgb[0];
+                    rgba[off + 1] = rgb[1];
+                    rgba[off + 2] = rgb[2];
+                    rgba[off + 3] = 255;
+                    bled += 1;
+                }
+            }
+        }
+    }
+    (feathered, bled)
 }
 
 /// Applies the selected [`SkinTonePreset`] in-place to linear RGBA8 pixel bytes (leaving alpha
@@ -8343,13 +8651,14 @@ impl BodyPackManager {
         let mut raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)> = None;
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
+            let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
             raw_diffuse_srgb = Some((w, h, rgba.clone()));
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
             }
             apply_skin_tone_to_linear_rgba(&mut rgba, tone);
             viper::log!(
-                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, linear_srgb={linear_diffuse}, skin_tone={})",
+                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={})",
                 pack.folder_name,
                 tone.label(),
             );
@@ -8360,13 +8669,14 @@ impl BodyPackManager {
             asset = atlas.asset;
             if let Some((w, h, mut rgba)) = atlas.diffuse {
                 let raised = force_opaque_rgba8_alpha(&mut rgba);
+                let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
                 raw_diffuse_srgb = Some((w, h, rgba.clone()));
                 if linear_diffuse {
                     decode_srgb_rgba_in_place(&mut rgba);
                 }
                 apply_skin_tone_to_linear_rgba(&mut rgba, tone);
                 viper::log!(
-                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, linear_srgb={linear_diffuse}, skin_tone={}) for '{}'",
+                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={}) for '{}'",
                     atlas.material_count,
                     atlas.decoded_textures,
                     tone.label(),
@@ -8934,7 +9244,7 @@ mod tests {
         let mut spx = [200u8, 100, 120, 255];
         super::calibrate_ped_skin_spec_rgba(&mut spx);
         assert!(
-            spx[0] <= 64 && spx[1] >= 195 && spx[1] <= 252 && spx[2] >= 200 && spx[3] == 255,
+            spx[0] <= 64 && spx[1] >= 120 && spx[1] <= 252 && spx[2] >= 200 && spx[3] == 255,
             "matte spec={spx:?}"
         );
         // Neck-collar bone allowlist accepts real neck/clavicle bones and rejects helper/bogus IDs.
@@ -8979,7 +9289,11 @@ mod tests {
         assert!(tc.b > tc.r, "cooler sync should have b > r: {tc:?}");
         super::sync_skin_tune_from_preset(SkinTonePreset::MatchHead);
         let tm = super::current_skin_tune();
-        assert!((tm.luma - 1.01).abs() < 1e-4 && (tm.r - 0.60).abs() < 1e-4, "match sync={tm:?}");
+        assert!(
+            (tm.luma - super::SKIN_TUNE_DEFAULT_LUMA).abs() < 1e-4
+                && (tm.r - super::SKIN_TUNE_DEFAULT_R).abs() < 1e-4,
+            "match sync={tm:?}"
+        );
         let mut s_gloss = [120u8, 128, 120, 255];
         let mut s_matte = [120u8, 128, 120, 255];
         super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_gloss, 0.50);
@@ -9156,7 +9470,7 @@ mod tests {
         let updated = transfer_vanilla_body_neck_normals(&pos, &van_nrm, &[0, 1, 2, 3], [0.0, 0.0], &mut nrm);
         assert_eq!(updated, 5);
         assert!(nrm[0][0] > 0.98, "ring vert 0 gets Rockstar +X normal: {:?}", nrm[0]);
-        assert!(nrm[4][0] > 0.5 && nrm[4][2] > 0.5, "1.5cm below blends smoothly: {:?}", nrm[4]);
+        assert!(nrm[4][0] > 0.7 && nrm[4][2] > 0.15 && nrm[4][2] < 0.7, "1.5cm below blends smoothly (5cm band): {:?}", nrm[4]);
 
         // 3. 1-ring deep-inward bevel insets >= 8 mm radially inside the 60 mm collar & rises +3 mm.
         let mut uvs = vec![[0.5, 0.5]; 5];
@@ -10132,5 +10446,70 @@ mod tests {
         recompute_smooth_normals_welded(&pos, &idx, &mut nrm);
         assert!(nrm[0][0].abs() < 1e-4 && nrm[0][2] > 0.99);
         assert!(nrm[3][0].abs() < 1e-4 && nrm[3][2] > 0.99);
+    }
+
+    #[test]
+    fn feather_neck_collar_smooths_rim_and_bleeds_dark_gutter() {
+        // Minimal 1.45 m tall Y-up open neck cylinder (6-sided, 3 rings: feet y=0.0, lower neck
+        // y=1.41, top open neck rim y=1.45) mapped into UV region u=[0.25..0.50], v=[0.25..0.50]
+        // on a 64x64 texture surrounded by a black [0,0,0,255] outside-island gutter.
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        let rings = [0.0f32, 1.41, 1.45];
+        let v_coords = [0.50f32, 0.35, 0.25];
+        let segs = 6usize;
+        for (ri, (&y, &vc)) in rings.iter().zip(v_coords.iter()).enumerate() {
+            for s in 0..=segs {
+                let a = (s as f32 / segs as f32) * core::f32::consts::TAU;
+                let r = if ri == 0 { 0.12 } else { 0.055 };
+                positions.push([r * a.cos(), y, r * a.sin()]);
+                uvs.push([0.25 + 0.25 * (s as f32 / segs as f32), vc]);
+            }
+        }
+        let stride = segs + 1;
+        for ri in 0..2 {
+            for s in 0..segs {
+                let a = (ri * stride + s) as u32;
+                let b = a + 1;
+                let c = ((ri + 1) * stride + s) as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let asset = GlbAsset {
+            positions,
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs,
+            colors: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices,
+            triangle_materials: Vec::new(),
+            joint_names: Vec::new(),
+            joint_parents: Vec::new(),
+            vrm_humanoid_bones: Vec::new(),
+            inverse_bind_matrices: Vec::new(),
+            materials: Vec::new(),
+            coord_system: viper::glb::CoordSystem::GltfYUp,
+        };
+        let (w, h) = (64usize, 64usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for py in 0..h {
+            for px in 0..w {
+                let off = (py * w + px) * 4;
+                if (16..=32).contains(&px) && (16..=32).contains(&py) {
+                    rgba[off..off + 4].copy_from_slice(&[200, 150, 120, 255]);
+                } else {
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w as u32, h as u32, &mut rgba);
+        assert!(feathered > 0 && bled > 0, "feathered={feathered} bled={bled}");
+        // 1 px above the top rim UV edge (py=15, px=24) must be bled with skin color instead of black!
+        let gutter_off = (15 * w + 24) * 4;
+        assert!(rgba[gutter_off] > 150, "gutter R={}", rgba[gutter_off]);
     }
 }
