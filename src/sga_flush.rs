@@ -1522,6 +1522,99 @@ mod win64 {
         Some(arg.out_view)
     }
 
+    #[repr(C)]
+    struct CallInitShaderArg {
+        alloc_f: usize,
+        init_f: usize,
+        eff: usize,
+        shader_size: u64,
+        out_shader: usize,
+    }
+
+    extern "win64" fn thunk_init_shader(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallInitShaderArg);
+            let alloc: unsafe extern "C" fn(u64) -> usize = core::mem::transmute(a.alloc_f);
+            let dst = alloc(a.shader_size);
+            if !plausible(dst) {
+                return 0;
+            }
+            core::ptr::write_bytes(dst as *mut u8, 0, a.shader_size as usize);
+            let init: unsafe extern "C" fn(usize, usize, u8) = core::mem::transmute(a.init_f);
+            init(dst, a.eff, 0);
+            a.out_shader = dst;
+            1
+        }
+    }
+
+    pub unsafe fn safe_init_shader_from_effect(
+        alloc_f: usize,
+        init_f: usize,
+        eff: usize,
+        shader_size: usize,
+    ) -> Option<usize> {
+        if !plausible(alloc_f) || !plausible(init_f) || !plausible(eff) || shader_size == 0 {
+            return None;
+        }
+        let mut arg = CallInitShaderArg {
+            alloc_f,
+            init_f,
+            eff,
+            shader_size: shader_size as u64,
+            out_shader: 0,
+        };
+        if call_guarded(thunk_init_shader, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            return None;
+        }
+        plausible(arg.out_shader).then_some(arg.out_shader)
+    }
+
+    #[repr(C)]
+    struct CallSetTexSlotArg {
+        fn_addr: usize,
+        shader: usize,
+        view: usize,
+        sref: usize,
+        slot: u16,
+        var_type: u8,
+        _pad: [u8; 5],
+    }
+
+    extern "win64" fn thunk_set_tex_slot(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallSetTexSlotArg);
+            let f: unsafe extern "C" fn(usize, u16, u8, usize, usize) = core::mem::transmute(a.fn_addr);
+            f(a.shader, a.slot, a.var_type, a.view, a.sref);
+            1
+        }
+    }
+
+    pub unsafe fn safe_shader_set_texture_by_slot(
+        shader: usize,
+        slot: u16,
+        var_type: u8,
+        view: usize,
+        sref: usize,
+    ) -> bool {
+        if !plausible(shader) {
+            return false;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return false;
+        }
+        let mut arg = CallSetTexSlotArg {
+            fn_addr: base + viper_rt::layout::game::GRM_SHADER_SET_TEXTURE_BY_SLOT.rva as usize,
+            shader,
+            view,
+            sref,
+            slot,
+            var_type,
+            _pad: [0; 5],
+        };
+        call_guarded(thunk_set_tex_slot, &mut arg as *mut _ as *mut c_void) == Some(1)
+    }
+
     pub unsafe fn deferred_delete_sga_buffer(sga_buf: usize) -> bool {
         if !plausible(sga_buf) {
             return false;
@@ -1746,6 +1839,50 @@ pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
         return None;
     }
     Some(0)
+}
+
+/// VEH-guarded `Game_AllocAligned16` + `grmShader::InitFromEffect(dst, eff, 0)`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn safe_init_shader_from_effect(
+    alloc_f: usize,
+    init_f: usize,
+    eff: usize,
+    shader_size: usize,
+) -> Option<usize> {
+    win64::safe_init_shader_from_effect(alloc_f, init_f, eff, shader_size)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn safe_init_shader_from_effect(
+    _alloc_f: usize,
+    _init_f: usize,
+    _eff: usize,
+    _shader_size: usize,
+) -> Option<usize> {
+    None
+}
+
+/// VEH-guarded `grmShader::SetTextureBySlot(shader, slot, var_type, view, sref)`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn safe_shader_set_texture_by_slot(
+    shader: usize,
+    slot: u16,
+    var_type: u8,
+    view: usize,
+    sref: usize,
+) -> bool {
+    win64::safe_shader_set_texture_by_slot(shader, slot, var_type, view, sref)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn safe_shader_set_texture_by_slot(
+    _shader: usize,
+    _slot: u16,
+    _var_type: u8,
+    _view: usize,
+    _sref: usize,
+) -> bool {
+    false
 }
 
 /// Queues a replaced `sgaBuffer*` into RAGE9's frame-safe deferred-delete ring (`0x1400F9E50`,

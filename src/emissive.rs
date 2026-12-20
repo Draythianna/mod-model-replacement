@@ -227,6 +227,8 @@ mod r9 {
     const SHADER_GPU_CONSTANTS: usize = 0x30;
     const SHADER_BUCKET_MASK: usize = 60;
     const EFFECT_PARAM_TABLE: usize = 0xC88;
+    const EFFECT_NAME: usize = 0xD08;
+    const EFFECT_NAME_HASH: usize = 0xD10;
     const VARS_BUFFER_SIZES: usize = 0x18;
     const EFFECT_LOCAL_COUNT: usize = 0x04;
     const EFFECT_LOCALS: usize = 0x50;
@@ -319,8 +321,27 @@ mod r9 {
             }
             if h == want_hash {
                 let eff = eff_base.wrapping_add(off);
-                if plausible(eff) && ptr(eff).is_some() {
-                    return Some(eff);
+                if !plausible(eff) || ptr(eff).is_none() {
+                    continue;
+                }
+                // Verify effect name & name_hash at +0xD08/+0xD10 (matching native_vehicle::effect_info).
+                let Some(eff_hash) = rd::<u32>(eff + EFFECT_NAME_HASH) else {
+                    continue;
+                };
+                if eff_hash != h {
+                    continue;
+                }
+                let Some(name_ptr) = ptr(eff + EFFECT_NAME) else {
+                    continue;
+                };
+                let Some(raw) = rd::<[u8; 64]>(name_ptr) else {
+                    continue;
+                };
+                let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if let Ok(eff_name) = core::str::from_utf8(&raw[..len]) {
+                    if eff_name.eq_ignore_ascii_case(name) {
+                        return Some(eff);
+                    }
                 }
             }
         }
@@ -330,26 +351,28 @@ mod r9 {
     pub fn create_shader_from_effect(effect_name: &str) -> Option<usize> {
         let base = viper_rt::hooks::game_base();
         if base < 0x1_0000 {
+            viper::log!("model-replacement: emissive: game_base invalid ({base:#x})");
             return None;
         }
-        let eff = find_registered_effect_addr(effect_name)?;
+        let Some(eff) = find_registered_effect_addr(effect_name) else {
+            viper::log!("model-replacement: emissive: effect '{effect_name}' not found in grcEffect registry");
+            return None;
+        };
         let init_f = base + GRM_SHADER_INIT_FROM_EFFECT_RVA;
         let alloc_f = base + GAME_ALLOC_ALIGNED16_RVA;
         if rd::<[u8; 16]>(init_f)? != GRM_SHADER_INIT_SIG || rd::<[u8; 10]>(alloc_f)? != GAME_ALLOC_SIG
         {
+            viper::log!("model-replacement: emissive: InitFromEffect/GameAlloc signature mismatch");
             return None;
         }
-        unsafe {
-            let alloc: unsafe extern "C" fn(u64) -> usize = core::mem::transmute(alloc_f);
-            let dst = alloc(SHADER_SIZE as u64);
-            if !plausible(dst) {
-                return None;
-            }
-            core::ptr::write_bytes(dst as *mut u8, 0, SHADER_SIZE);
-            let init: unsafe extern "C" fn(usize, usize, u8) = core::mem::transmute(init_f);
-            init(dst, eff, 0);
-            Some(dst)
+        viper::log!("model-replacement: emissive: calling VEH-guarded InitFromEffect('{effect_name}', eff={eff:#x})");
+        let sh = unsafe {
+            crate::sga_flush::safe_init_shader_from_effect(alloc_f, init_f, eff, SHADER_SIZE)
+        };
+        if sh.is_none() {
+            viper::log!("model-replacement: emissive: VEH-guarded InitFromEffect FAILED (fault caught safely)");
         }
+        sh
     }
 
     fn shader_local(shader: usize, hash: u32, var_type: u8) -> Option<(u16, u16)> {
@@ -371,7 +394,9 @@ mod r9 {
         let Some((slot, _)) = shader_local(shader, hash, 0) else {
             return false;
         };
-        viper::native_mesh::shader_set_texture_by_slot(shader, slot, 0, view, 0);
+        if !unsafe { crate::sga_flush::safe_shader_set_texture_by_slot(shader, slot, 0, view, 0) } {
+            return false;
+        }
         if plausible(view) {
             viper::native_mesh::OUR_VIEWS.add(view);
         }
@@ -410,9 +435,12 @@ mod r9 {
                 continue;
             };
             if crate::sga_flush::safe_instance_get_texture_view(data, slot) == Some(0) {
-                viper::native_mesh::shader_set_texture_by_slot(shader, slot, 0, fallback_view, 0);
-                viper::native_mesh::OUR_VIEWS.add(fallback_view);
-                filled += 1;
+                if unsafe {
+                    crate::sga_flush::safe_shader_set_texture_by_slot(shader, slot, 0, fallback_view, 0)
+                } {
+                    viper::native_mesh::OUR_VIEWS.add(fallback_view);
+                    filled += 1;
+                }
             }
         }
         filled
@@ -529,17 +557,31 @@ pub fn build_ped_emissive_shader(
     let v_spec = texture_view_of(spec_tex);
     let v_zero = texture_view_of(n_zero_tex);
     let v_detail = v_zero.or_else(|| texture_view_of(n_detail_tex));
+    viper::log!(
+        "model-replacement: emissive: views resolved diff={v_diff:#x} emi={v_emi:#x} bump={v_bump:?} spec={v_spec:?} zero={v_zero:?}"
+    );
 
     let sh = create_shader_from_effect("ped_standard_emissive_layer")?;
-    let _ = shader_set_texture(sh, HASH_DIFFUSE, v_diff);
+    let mut bound_ok = 0usize;
+    if shader_set_texture(sh, HASH_DIFFUSE, v_diff) {
+        bound_ok += 1;
+    }
     if let Some(v) = v_bump {
-        let _ = shader_set_texture(sh, HASH_BUMP, v);
+        if shader_set_texture(sh, HASH_BUMP, v) {
+            bound_ok += 1;
+        }
     }
     if let Some(v) = v_spec {
-        let _ = shader_set_texture(sh, HASH_SPEC, v);
+        if shader_set_texture(sh, HASH_SPEC, v) {
+            bound_ok += 1;
+        }
     }
-    let _ = shader_set_texture(sh, EMISSIVE_TEX_PRIMARY, v_emi);
-    let _ = shader_set_texture(sh, EMISSIVE_TEX_ALT, v_emi);
+    if shader_set_texture(sh, EMISSIVE_TEX_PRIMARY, v_emi) {
+        bound_ok += 1;
+    }
+    if shader_set_texture(sh, EMISSIVE_TEX_ALT, v_emi) {
+        bound_ok += 1;
+    }
     if let Some(v) = v_zero {
         let _ = shader_set_texture(sh, viper::native_mesh::HASH_ALT_DIFFUSE, v);
         let _ = shader_set_texture(sh, HASH_INDEX_PICTURE, v);
@@ -555,11 +597,14 @@ pub fn build_ped_emissive_shader(
     for &h in &CLOTH_RIB_SCALARS {
         let _ = shader_set_constant(sh, h, &[0.0]);
     }
-    let _ = shader_set_constant(sh, EMISSIVE_MULTIPLIER, &[55.0]);
-    let _ = shader_set_constant(sh, EMISSIVE_LAYER_ALWAYS_ON, &[nits]);
-    let _ = shader_set_constant(sh, EMISSIVE_LAYER_TINT, &[1.0, 1.0, 1.0]);
+    let c_mult = shader_set_constant(sh, EMISSIVE_MULTIPLIER, &[55.0]);
+    let c_on = shader_set_constant(sh, EMISSIVE_LAYER_ALWAYS_ON, &[nits]);
+    let c_tint = shader_set_constant(sh, EMISSIVE_LAYER_TINT, &[1.0, 1.0, 1.0]);
     // Safety pass: guarantee zero NULL texture views on the newly created shader.
-    let _ = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
+    let filled = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
+    viper::log!(
+        "model-replacement: emissive: configured sh={sh:#x} bound={bound_ok} null_filled={filled} consts=(mult={c_mult},on={c_on},tint={c_tint})"
+    );
     Some(sh)
 }
 

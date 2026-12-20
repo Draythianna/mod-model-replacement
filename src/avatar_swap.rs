@@ -4307,9 +4307,21 @@ impl EnhancedAvatarSwap {
             if let Some(em_ptr) = emissive_ptr {
                 let (h, m) = g.clock();
                 let nits = crate::emissive::emissive_always_on_for_clock(h, m);
+                viper::log!(
+                    "model-replacement: emissive: building ped_standard_emissive_layer (em_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1})"
+                );
                 if let Some(em_sh) = crate::emissive::build_ped_emissive_shader(
                     diff_ptr, bump_ptr, spec_ptr, em_ptr, n_detail, n_bump, n_zero, nits,
                 ) {
+                    // Remove host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh` so the
+                    // render-thread `setter_hook` does not concurrently call `SetTextureByHash`
+                    // on our owned `ped_standard_emissive_layer` shader or clobber its zeroed
+                    // DetailTex/DetailBump slots!
+                    if self.used_ped_tex_hooks {
+                        for &sg in &sgs {
+                            crate::ped_tex::clear_pack_sg(sg);
+                        }
+                    }
                     let mut swapped = 0usize;
                     for &sg in &sgs {
                         if !plausible(sg) || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2) {
