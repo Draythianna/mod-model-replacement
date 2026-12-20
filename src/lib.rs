@@ -93,7 +93,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.3";
+pub const MOD_VERSION: &str = "0.4.3-beta.4";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -1809,7 +1809,14 @@ impl FrontendState {
             return false;
         }
         if g.cutscene_active() {
-            return self.avatar_swap.is_some() || self.native_swap.is_some();
+            if self.avatar_swap.is_some() || self.native_swap.is_some() {
+                viper::log!(
+                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
+                );
+                self.restore_native_swap(g);
+                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+            }
+            return false;
         }
 
         let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
@@ -2688,9 +2695,22 @@ pub fn register(m: &mut Mod) {
                 }
                 Err(_) => (false, false),
             };
+            let cutscene = g.cutscene_active();
+            if cutscene && (s.avatar_swap.is_some() || s.native_swap.is_some()) {
+                // Cutscenes spawn separate cutscene actors that share streamed grmDrawables with
+                // gameplay peds (both the protagonist's cutscene outfit and other NPCs like Brian).
+                // Restore original drawables on cutscene start so no cutscene actor inherits
+                // mutated host meshes or unhidden clothes; `tick_native_mesh` re-applies cleanly
+                // once the cutscene finishes and the post-cutscene outfit settles.
+                viper::log!(
+                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
+                );
+                s.restore_native_swap(g);
+                s.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+            }
             let world_settled = s.launch_gate.tick(
                 probed_native,
-                g.cutscene_active(),
+                cutscene,
                 has_live_ped,
                 has_components,
             );
