@@ -1526,6 +1526,223 @@ where
     (l_cnt, r_cnt)
 }
 
+/// Exact 10-bit angle `(sin, cos)` matching GTA VI's DXIL ped shader octahedral tangent frame.
+#[inline]
+fn frame_sin_cos(k: u32) -> (f32, f32) {
+    let x = (k % 1024) as f32 / 1024.0 * core::f32::consts::TAU;
+    let x = if x > core::f32::consts::PI { x - core::f32::consts::TAU } else { x };
+    let x2 = x * x;
+    let (mut s, mut c, mut ts, mut tc) = (x, 1.0f32, x, 1.0f32);
+    for i in 1..9 {
+        let f = (2 * i) as f32;
+        tc *= -x2 / (f * (f - 1.0));
+        ts *= -x2 / (f * (f + 1.0));
+        c += tc;
+        s += ts;
+    }
+    (s, c)
+}
+
+/// Packs a unit vertex-space normal `n` and UV-aligned tangent `t` + handedness `sign` into
+/// GTA VI's 32-bit octahedral tangent frame (`decl format 41`, channels `4`, `9`, `10`):
+/// bit 31 = 1, bit 30 = right-handed bitangent flag (`sign >= 0`), bits 20..29 = tangent angle,
+/// bits 10..19 / 0..9 = octahedral normal `(v, u)`.
+fn pack_normal_frame(n: [f32; 3], t: Option<[f32; 3]>, sign: f32) -> u32 {
+    let one = |v: f32| if v < 0.0 { -1.0f32 } else { 1.0f32 };
+    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
+    let (mut u, mut v) = if l1 > 1e-12 { (n[0] / l1, n[1] / l1) } else { (0.0, 0.0) };
+    if l1 > 1e-12 && n[2] < 0.0 {
+        let (ou, ov) = (u, v);
+        u = (1.0 - ov.abs()) * one(ou);
+        v = (1.0 - ou.abs()) * one(ov);
+    }
+    let unorm = |x: f32| -> u32 { ((x + 1.0) * 511.5 + 0.5).clamp(0.0, 1023.0) as u32 };
+    let (qu, qv) = (unorm(u), unorm(v));
+    let uu = qu as f32 / 511.5 - 1.0;
+    let vv = qv as f32 / 511.5 - 1.0;
+    let zz = 1.0 - uu.abs() - vv.abs();
+    let (xx, yy) = if zz < 0.0 {
+        ((1.0 - vv.abs()) * one(uu), (1.0 - uu.abs()) * one(vv))
+    } else {
+        (uu, vv)
+    };
+    let ln = glb::sqrt_f32(xx * xx + yy * yy + zz * zz).max(1e-12);
+    let nq = [xx / ln, yy / ln, zz / ln];
+    let sgn = one(nq[2]);
+    let a = -1.0 / (sgn + nq[2]);
+    let b = nq[0] * nq[1] * a;
+    let b1 = [1.0 + sgn * nq[0] * nq[0] * a, sgn * b, -sgn * nq[0]];
+    let b2 = [b, sgn + nq[1] * nq[1] * a, -nq[1]];
+    let qa = match t {
+        Some(t) => {
+            let du = t[0] * b1[0] + t[1] * b1[1] + t[2] * b1[2];
+            let dv = t[0] * b2[0] + t[1] * b2[1] + t[2] * b2[2];
+            let fit = |k: u32| -> f32 {
+                let (sn, cs) = frame_sin_cos(k);
+                cs * du - sn * dv
+            };
+            let mut best = 0u32;
+            let mut best_fit = fit(0);
+            for c in 1..32u32 {
+                let k = c * 32;
+                let f = fit(k);
+                if f > best_fit {
+                    best = k;
+                    best_fit = f;
+                }
+            }
+            for step in [16u32, 8, 4, 2, 1] {
+                for k in [(best + 1024 - step) % 1024, (best + step) % 1024] {
+                    let f = fit(k);
+                    if f > best_fit {
+                        best = k;
+                        best_fit = f;
+                    }
+                }
+            }
+            best
+        }
+        None => 0,
+    };
+    (1 << 31) | (if sign >= 0.0 { 1 << 30 } else { 0 }) | (qa << 20) | (qv << 10) | qu
+}
+
+#[inline]
+fn pack_norm_10_10_10_2(v: [f32; 3]) -> u32 {
+    let q = |x: f32| -> u32 { ((x.clamp(-1.0, 1.0) * 511.0) as i32 & 0x3FF) as u32 };
+    q(v[0]) | (q(v[1]) << 10) | (q(v[2]) << 20)
+}
+
+/// Computes per-vertex RAGE9 UV-aligned tangents `[tx, ty, tz, sign]` directly from vertex-space
+/// positions, normals, UVs, and triangle indices (`T = dP/dU`, `B = dP/dV`, `sign = +1` when
+/// `dot(cross(N, T), B) >= 0`), Gram-Schmidt orthogonalized against `N`.
+fn compute_uv_tangents(
+    pos: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let n = pos.len();
+    let mut t_acc = vec![[0.0f32; 3]; n];
+    let mut b_acc = vec![[0.0f32; 3]; n];
+    if uvs.len() >= n {
+        for tri in indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let (p0, p1, p2) = (pos[i0], pos[i1], pos[i2]);
+            let (w0, w1, w2) = (uvs[i0], uvs[i1], uvs[i2]);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let d1 = [w1[0] - w0[0], w1[1] - w0[1]];
+            let d2 = [w2[0] - w0[0], w2[1] - w0[1]];
+            let det = d1[0] * d2[1] - d2[0] * d1[1];
+            if det.abs() < 1e-12 || !det.is_finite() {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let tt = [
+                (e1[0] * d2[1] - e2[0] * d1[1]) * inv,
+                (e1[1] * d2[1] - e2[1] * d1[1]) * inv,
+                (e1[2] * d2[1] - e2[2] * d1[1]) * inv,
+            ];
+            let bb = [
+                (e2[0] * d1[0] - e1[0] * d2[0]) * inv,
+                (e2[1] * d1[0] - e1[1] * d2[0]) * inv,
+                (e2[2] * d1[0] - e1[2] * d2[0]) * inv,
+            ];
+            for idx in [i0, i1, i2] {
+                for a in 0..3 {
+                    t_acc[idx][a] += tt[a];
+                    b_acc[idx][a] += bb[a];
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let nn = normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let ta = t_acc[i];
+        let dot_nt = nn[0] * ta[0] + nn[1] * ta[1] + nn[2] * ta[2];
+        let mut flat = [ta[0] - nn[0] * dot_nt, ta[1] - nn[1] * dot_nt, ta[2] - nn[2] * dot_nt];
+        let mut len2 = flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2];
+        if len2 < 1e-10 || !len2.is_finite() {
+            // Deterministic orthogonal fallback when UV area is degenerate.
+            let ref_v = if nn[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            flat = [
+                ref_v[1] * nn[2] - ref_v[2] * nn[1],
+                ref_v[2] * nn[0] - ref_v[0] * nn[2],
+                ref_v[0] * nn[1] - ref_v[1] * nn[0],
+            ];
+            len2 = flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2];
+        }
+        let inv_l = 1.0 / glb::sqrt_f32(len2).max(1e-12);
+        let t = [flat[0] * inv_l, flat[1] * inv_l, flat[2] * inv_l];
+        let cross = [
+            nn[1] * t[2] - nn[2] * t[1],
+            nn[2] * t[0] - nn[0] * t[2],
+            nn[0] * t[1] - nn[1] * t[0],
+        ];
+        let ba = b_acc[i];
+        let sgn = if cross[0] * ba[0] + cross[1] * ba[1] + cross[2] * ba[2] < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        out.push([t[0], t[1], t[2], sgn]);
+    }
+    out
+}
+
+/// Overwrites `ch4` (`fmt=41`) and `ch9`/`ch10` (`fmt=41` or `fmt=24`) in a built SoA vertex
+/// buffer with true UV-aligned RAGE9 octahedral tangents + bitangent handedness so custom `.glb`/
+/// `.vrm` normal maps (`BumpTex`) shade cleanly with zero inverted/striped tangent-frame seams!
+fn patch_vb_uv_tangents(
+    vb: &mut BuiltSoaVb,
+    tpl: &SoaTemplate,
+    pos_vs: &[[f32; 3]],
+    normals_vs: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) {
+    let n = pos_vs.len();
+    if n == 0 {
+        return;
+    }
+    let has_any = [4usize, 9, 10]
+        .iter()
+        .any(|&ch| tpl.strides[ch] == 4 && matches!(tpl.formats[ch], 41 | 24));
+    if !has_any {
+        return;
+    }
+    let tangents = compute_uv_tangents(pos_vs, normals_vs, uvs, indices);
+    for ch in [4usize, 9, 10] {
+        if tpl.strides[ch] != 4 {
+            continue;
+        }
+        let fmt = tpl.formats[ch];
+        if fmt != 41 && !(matches!(ch, 9 | 10) && fmt == 24) {
+            continue;
+        }
+        let off = vb.channel_offsets[ch] as usize;
+        if off.saturating_add(n * 4) > vb.bytes.len() {
+            continue;
+        }
+        for i in 0..n {
+            let t = tangents[i];
+            let word = if fmt == 41 {
+                let nn = normals_vs.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+                pack_normal_frame(nn, Some([t[0], t[1], t[2]]), t[3])
+            } else {
+                pack_norm_10_10_10_2([t[0], t[1], t[2]])
+            };
+            let dst = off + i * 4;
+            vb.bytes[dst..dst + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
 /// Active multi-part custom `.glb`/`.vrm` avatar swap with natural-origin A-pose retargeting,
 /// full exact-length `own_palette` skinning, frustum bounds expansion, multi-material UV atlas,
 /// render-thread `ped_tex` protection, shader-group lending, and `smhGroom` hair hide.
@@ -2983,6 +3200,9 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
+                if baked_normal.is_some() {
+                    patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
+                }
                 if baked_emissive.is_some() {
                     crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
                 }
@@ -3919,10 +4139,9 @@ impl EnhancedAvatarSwap {
         let mut shader_guard = ShaderSlotGuard::default();
         shader_guard.capture_groups(&sgs_all, &all_hashes);
 
-        // 11. Queue diffuse atlas, clean flat normal (avoids tangent-mismatch streaks since
-        //     `build_native_vb` at `a7e1e1e9` writes orthonormal non-UV tangents), neutral spec,
-        //     and 3 overlay-neutralizing maps!
-        let _ = baked_normal;
+        // 11. Queue diffuse atlas, UV-tangent-aligned normal atlas (when the model supplies normal
+        //     maps, linear R8G8B8A8_UNORM via `g.create_texture`!) or clean flat normal fallback,
+        //     neutral spec, optional emissive atlas, and 3 overlay-neutralizing maps!
         let solid = |name: &str, px: [u8; 4]| -> Option<RuntimeTexture> {
             let mut v = Vec::with_capacity(64);
             for _ in 0..16 {
@@ -3948,7 +4167,16 @@ impl EnhancedAvatarSwap {
         } else {
             solid(tex_name, [255, 255, 255, 255])
         };
-        let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
+        let pending_bump = if let Some((w, h, px)) = baked_normal {
+            viper::log!(
+                "model-replacement: uploading custom normal map {w}x{h} with UV-aligned RAGE9 octahedral tangents"
+            );
+            g.create_texture(&format!("{tex_name}_n"), w, h, &px)
+                .ok()
+                .or_else(|| solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA))
+        } else {
+            solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA)
+        };
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
             g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
@@ -5167,6 +5395,27 @@ mod tests {
         assert_eq!(joint_ids[10], Some(GTA6_R_FINGERS[3][2])); // f_ring.03.R -> SKEL_R_Finger32
         assert_eq!(joint_ids[11], Some(GTA6_R_FINGERS[4][0])); // SKEL_R_Finger40 -> SKEL_R_Finger40
         assert_eq!(joint_ids[12], Some(nm::BONE_HEAD)); // EarringRing1_L stays on Head!
+    }
+
+    #[test]
+    fn uv_tangents_and_octahedral_frame_encode_orthogonal_tbn_and_handedness() {
+        use super::{compute_uv_tangents, pack_normal_frame};
+        // Unit quad in XY plane facing +Z with +U along +X and +V along +Y (right-handed).
+        let pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let nrm = [[0.0, 0.0, 1.0]; 3];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let idx = [0u32, 1, 2];
+        let ts = compute_uv_tangents(&pos, &nrm, &uvs, &idx);
+        assert_eq!(ts.len(), 3);
+        for t in &ts {
+            assert!((t[0] - 1.0).abs() < 1e-4 && t[1].abs() < 1e-4 && t[2].abs() < 1e-4);
+            assert!(t[3] > 0.0, "expected right-handed tangent sign=+1, got {}", t[3]);
+        }
+        let rh = pack_normal_frame([0.0, 0.0, 1.0], Some([1.0, 0.0, 0.0]), 1.0);
+        let lh = pack_normal_frame([0.0, 0.0, 1.0], Some([1.0, 0.0, 0.0]), -1.0);
+        assert_ne!(rh & (1 << 31), 0, "bit 31 must be set");
+        assert_ne!(rh & (1 << 30), 0, "bit 30 must be set for right-handed");
+        assert_eq!(lh & (1 << 30), 0, "bit 30 must be clear for left-handed");
     }
 
     #[test]

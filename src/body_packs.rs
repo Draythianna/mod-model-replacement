@@ -7386,8 +7386,8 @@ pub(crate) fn feather_neck_collar_diffuse_uv(
     let cy = sum_h1 / rim_cnt as f32;
     let neck_top = sum_up / rim_cnt as f32;
     let scale = (body_h / 1.45).clamp(0.7, 1.3);
-    let band_h = 0.038 * scale;
-    let max_rad = 0.14 * scale;
+    let band_h = 0.065 * scale;
+    let max_rad = 0.16 * scale;
     let max_rad2 = max_rad * max_rad;
 
     let mut vert_t = vec![0.0f32; asset.positions.len()];
@@ -7543,12 +7543,17 @@ pub(crate) fn feather_neck_collar_diffuse_uv(
                 if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
                     visited[bidx] = 1;
                     let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
-                    let alpha = 0.65 * t;
+                    let alpha = 0.85 * t;
+                    // Subtle +5..7% warm-neutral collar-rim luminance lift tapering smoothly to
+                    // 1.0 over the 6.5 cm band so the VaM collar bridges cleanly into Lucia's
+                    // slightly brighter smooth retail neck!
+                    let lift = [1.0 + 0.05 * t, 1.0 + 0.06 * t, 1.0 + 0.07 * t];
                     let off = (py * w + px) * 4;
                     if alpha > 0.005 {
                         for c in 0..3 {
                             let cur = rgba[off + c] as f32;
-                            let blended = cur * (1.0 - alpha) + mean_rgb[c] * alpha;
+                            let target = (mean_rgb[c] * lift[c]).min(255.0);
+                            let blended = cur * (1.0 - alpha) + target * alpha;
                             rgba[off + c] = (blended + 0.5).clamp(0.0, 255.0) as u8;
                         }
                         feathered += 1;

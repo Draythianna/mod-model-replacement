@@ -619,7 +619,7 @@ pub fn build_material_atlas_with_blend_and_emissive(
             Some((4, 4, rgba))
         };
         let normal = mat.normal_image.as_ref().and_then(|img| {
-            let dec = tex_decode::decode_image_rgba8_max(&img.bytes, 2048)?;
+            let dec = tex_decode::decode_image_rgba8_max(&img.bytes, 1024)?;
             let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
             for px in dec.pixels {
                 rgba.extend_from_slice(&px);
@@ -684,8 +684,15 @@ pub fn build_material_atlas_with_blend_and_emissive(
     let any_normal = active_mats
         .iter()
         .any(|&(m, _)| asset.materials[m as usize].normal_image.is_some());
+    // Keep normal & emissive atlases at half resolution (`1024x1024`, 4 MiB DDS each instead of
+    // 16 MiB) so queuing diffuse (16 MiB) + normal (4 MiB) + emissive (4 MiB) simultaneously
+    // stays safely under RAGE9 TexMgr's streaming ring while preserving exact UV cell ratios!
+    let aux_dim = atlas_dim / 2;
+    let aux_cell_size = cell_size / 2;
+    let aux_pad = (pad / 2).max(1);
+    let aux_inner_size = aux_cell_size - aux_pad * 2;
     let mut normal_atlas = any_normal.then(|| {
-        let mut buf = vec![0u8; (atlas_dim as usize) * (atlas_dim as usize) * 4];
+        let mut buf = vec![0u8; (aux_dim as usize) * (aux_dim as usize) * 4];
         for px in buf.chunks_exact_mut(4) {
             px.copy_from_slice(&[128, 128, 255, 255]);
         }
@@ -694,13 +701,10 @@ pub fn build_material_atlas_with_blend_and_emissive(
     let any_emissive = active_mats
         .iter()
         .any(|&(m, _)| emissive_mats.get(m as usize).is_some_and(|e| e.is_emissive()));
-    // Keep the emissive atlas at half resolution (`1024x1024`, 4 MiB DDS instead of 16 MiB) so
-    // queuing diffuse (16 MiB) + emissive (4 MiB) simultaneously stays well under TexMgr's
-    // streaming ring while preserving exact matching UV cell ratios!
-    let em_dim = atlas_dim / 2;
-    let em_cell_size = cell_size / 2;
-    let em_pad = (pad / 2).max(1);
-    let em_inner_size = em_cell_size - em_pad * 2;
+    let em_dim = aux_dim;
+    let em_cell_size = aux_cell_size;
+    let em_pad = aux_pad;
+    let em_inner_size = aux_inner_size;
     let mut emissive_atlas = any_emissive.then(|| {
         let mut buf = vec![0u8; (em_dim as usize) * (em_dim as usize) * 4];
         for px in buf.chunks_exact_mut(4) {
@@ -741,25 +745,27 @@ pub fn build_material_atlas_with_blend_and_emissive(
         );
 
         if let Some(ref mut natlas) = normal_atlas {
+            let n_cell_x = col * aux_cell_size;
+            let n_cell_y = row * aux_cell_size;
             let n_px = if let Some(ref nimg) = mat.normal_image {
-                if let Some(dec) = tex_decode::decode_image_rgba8_max(&nimg.bytes, inner_size) {
-                    resample_tile(&dec, inner_size, inner_size, None, true)
+                if let Some(dec) = tex_decode::decode_image_rgba8_max(&nimg.bytes, aux_inner_size) {
+                    resample_tile(&dec, aux_inner_size, aux_inner_size, None, true)
                 } else {
-                    vec![[128u8, 128, 255, 255]; (inner_size * inner_size) as usize]
+                    vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
                 }
             } else {
-                vec![[128u8, 128, 255, 255]; (inner_size * inner_size) as usize]
+                vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
             };
             blit_tile_with_bleed(
                 natlas,
-                atlas_dim,
-                cell_x,
-                cell_y,
-                cell_size,
-                pad,
+                aux_dim,
+                n_cell_x,
+                n_cell_y,
+                aux_cell_size,
+                aux_pad,
                 &n_px,
-                inner_size,
-                inner_size,
+                aux_inner_size,
+                aux_inner_size,
             );
         }
 
@@ -810,7 +816,7 @@ pub fn build_material_atlas_with_blend_and_emissive(
     MaterialAtlasResult {
         asset: remapped_asset,
         diffuse: Some((atlas_dim, atlas_dim, diffuse_atlas)),
-        normal: normal_atlas.map(|n| (atlas_dim, atlas_dim, n)),
+        normal: normal_atlas.map(|n| (aux_dim, aux_dim, n)),
         emissive: emissive_atlas.map(|e| (em_dim, em_dim, e)),
         material_count: active_mats.len(),
         decoded_textures,
