@@ -102,7 +102,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.25";
+pub const MOD_VERSION: &str = "0.4.3-beta.26";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -5691,11 +5691,11 @@ fn claim_screen_page(p: &mut Page) {
 /// `(label, field, min, max, default_vanilla)`.
 fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32, f32)> {
     match row {
-        8 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
-        9 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
-        10 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
-        11 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
-        12 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
+        9 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
+        10 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
+        11 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
+        12 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
+        13 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
         _ => None,
     }
 }
@@ -6457,6 +6457,11 @@ impl ReplaceMenu {
                 body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
             )
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+            Row::toggle(
+                "Skin Micro-Pores",
+                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
             Row::action("Skin Tone Match")
                 .detail(body_packs::current_skin_tone().label())
                 .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
@@ -7014,8 +7019,8 @@ impl ReplaceMenu {
         }
         let v = skin_tune_value(t, field);
         if let Some(p) = menu.page_mut() {
-            if let Some(r7) = p.rows.get_mut(7) {
-                r7.detail = String::from(body_packs::current_skin_tone().label());
+            if let Some(r8) = p.rows.get_mut(8) {
+                r8.detail = String::from(body_packs::current_skin_tone().label());
             }
             if let Some(rs) = p.rows.get_mut(row) {
                 rs.detail = format!("{v:.2}");
@@ -7353,6 +7358,15 @@ impl ReplaceMenu {
                     p.select(sel);
                 }
             }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 7, on } => {
+                body_packs::set_skin_micro_pores(on);
+                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
             Event::Selected { page: PAGE_BODY_PACKS, row } => {
                 match row {
                     0 => {
@@ -7371,17 +7385,17 @@ impl ReplaceMenu {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
                     }
-                    7 => {
+                    8 => {
                         let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                         let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     }
-                    8..=12 => {
+                    9..=13 => {
                         if let Some((_, field, _, _, _)) = skin_slider_meta(row) {
                             let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.05, true);
                             let val = skin_tune_value(t, field);
                             if let Some(p) = menu.page_mut() {
-                                if let Some(r7) = p.rows.get_mut(7) {
-                                    r7.detail = String::from(body_packs::current_skin_tone().label());
+                                if let Some(r8) = p.rows.get_mut(8) {
+                                    r8.detail = String::from(body_packs::current_skin_tone().label());
                                 }
                                 if let Some(rs) = p.rows.get_mut(row) {
                                     rs.detail = format!("{val:.2}");
@@ -7390,7 +7404,7 @@ impl ReplaceMenu {
                         }
                         return Ok(());
                     }
-                    13 => {
+                    14 => {
                         let t = body_packs::current_skin_tune();
                         let pack_id = {
                             let s = self.shared.borrow();
@@ -7416,8 +7430,8 @@ impl ReplaceMenu {
                         ));
                         return Ok(());
                     }
-                    r if r >= 14 => {
-                        let idx = r - 14;
+                    r if r >= 15 => {
+                        let idx = r - 15;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -7436,12 +7450,12 @@ impl ReplaceMenu {
             Event::Side { page: PAGE_BODY_PACKS, right } => {
                 studio_mouse::hide_cursor();
                 let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
-                if sel == 7 {
+                if sel == 8 {
                     let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                     let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     if let Some(p) = menu.page_mut() {
                         *p = self.body_packs_page();
-                        p.select(7);
+                        p.select(8);
                     }
                 } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
                     let steps = self.studio_side.step(right, g.now_ms(), 1.0);
@@ -7998,20 +8012,20 @@ mod tests {
     #[test]
     fn appearance_menu_studio_slider_view_encodes_graphical_slider_rows() {
         let mut rows = Vec::new();
-        for i in 0..14 {
+        for i in 0..15 {
             rows.push(Row::action(format!("Row {i}")).detail(format!("d{i}")));
         }
-        rows[8] = Row::action("Skin Brightness")
+        rows[9] = Row::action("Skin Brightness")
             .detail("0.82")
             .description("Live brightness");
         let mut p = Page::new(PAGE_BODY_PACKS, "Body Packs", rows);
-        p.select(8);
+        p.select(9);
         let (top, v) = page_to_screen_view_with_top(&p);
         assert_eq!(v.title, "BODY PACKS");
         assert!(v.hints.contains("Drag slider"), "hints={}", v.hints);
-        assert_eq!(v.counter, "9/14");
-        // Row 8 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
-        let vis_idx = 8 - top;
+        assert_eq!(v.counter, "10/15");
+        // Row 9 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
+        let vis_idx = 9 - top;
         let line = v.rows.lines().nth(vis_idx).expect("visible slider line");
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(cols.len(), 5, "slider line={line}");

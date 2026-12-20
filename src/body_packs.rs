@@ -3952,6 +3952,8 @@ struct LoadedPackAssets {
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
+    /// Procedural seamless 256x256 tileable organic skin micro-pore normal map (`HASH_DETAIL_BUMP`).
+    tex_detail_pores: Option<RuntimeTexture>,
     retired_textures: TextureRetireQueue<RuntimeTexture>,
     /// `[0]=flat grey [128,128,128,255]`, `[1]=flat normal [128,128,255,255]`, `[2]=zero [0,0,0,255]`
     tex_neutral: [Option<RuntimeTexture>; 3],
@@ -6730,9 +6732,10 @@ fn install_pack_on_ped(
     }
 
     let mat_lender_comp = if let Some(head_ci) = uncovered_head_comp {
-        // Redirect `sub_144E2F530` (cbuffer `0xF6C3FF80` only — NEVER touching Head's `hd_sg`!)
-        // for every swapped `st20 == 4, skin == true` body host so Lucia's/Jason's tank-top &
-        // shorts body-cull bits never punch cutouts into the custom body mesh!
+        // Keep `borrow = false` on `st20 == 4, skin == true` body hosts (`comp[6]`, `comp[4]`,
+        // `comp[5]`) so each body component preserves its OWN per-component mud/dirt/sweat
+        // material cbuffer (`*(dh + 0x5C0) + comp * 0x80`, e.g. foot mud on `comp[4]`!), while
+        // `ped_tex::mat_setup_hook` still clears RAGE9's global `0x822F6C34` clothing-cutout mask!
         for b in &built_parts {
             let cand = &cands[b.ci];
             if cand.idx != head_ci && cand.st20 == 4 && cand.has_skin {
@@ -6740,19 +6743,15 @@ fn install_pack_on_ped(
                     .iter_mut()
                     .find(|t| t.0 == dh && t.1 == cand.idx)
                 {
-                    slot.2 = true;
+                    slot.2 = false;
                 } else {
-                    pack_mat_targets.push((dh, cand.idx, true));
+                    pack_mat_targets.push((dh, cand.idx, false));
                 }
             }
         }
-        let target_idxs: Vec<usize> = pack_mat_targets
-            .iter()
-            .filter(|t| t.2)
-            .map(|t| t.1)
-            .collect();
+        let target_idxs: Vec<usize> = pack_mat_targets.iter().map(|t| t.1).collect();
         viper::log!(
-            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?}"
+            "body_packs:   own per-comp mat-cbuffer preserved (0x822F6C34 mask cleared, native mud/sweat unlocked) targets={target_idxs:?} (head comp[{head_ci}])"
         );
         Some(head_ci)
     } else {
@@ -7357,10 +7356,133 @@ fn powf_approx(x: f32, p: f32) -> f32 {
 /// instead of `[0,0,0,0]` (eliminating dark blotchy patches while keeping `HASH_DETAIL_BUMP` flat).
 pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static DEBUG_NO_PACK_SPEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Layer 1: binds a seamless 256x256 organic skin micro-pore normal map to `HASH_DETAIL_BUMP`
+/// (`0x0CD27763`) instead of flat normal (ON by default, live GPU rebind).
+pub static SKIN_MICRO_PORES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static TEX_DEBUG_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
 const HASH_BUMP_TEX: u32 = 0xD7C3_8241;
 const HASH_SPEC_TEX: u32 = 0xC1C0_1CC4;
+
+pub fn set_skin_micro_pores(on: bool) {
+    use core::sync::atomic::Ordering::Relaxed;
+    SKIN_MICRO_PORES.store(on, Relaxed);
+    TEX_DEBUG_GEN.fetch_add(1, Relaxed);
+}
+
+/// Deterministic 2D integer hash -> `[0.0, 1.0)` for seamless periodic noise (no_std).
+#[inline]
+fn pore_hash01(ix: u32, iy: u32, salt: u32) -> f32 {
+    let mut h = ix
+        .wrapping_mul(0x27D4_EB2D)
+        .wrapping_add(iy.wrapping_mul(0x1656_67B1))
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+/// Seamless periodic 2D bilinear value noise with integer period `period` (in cells).
+#[inline]
+fn periodic_value_noise(u: f32, v: f32, period: u32, salt: u32) -> f32 {
+    let fx = u * period as f32;
+    let fy = v * period as f32;
+    let x0 = (fx as u32) % period;
+    let y0 = (fy as u32) % period;
+    let x1 = (x0 + 1) % period;
+    let y1 = (y0 + 1) % period;
+    let tx = fx - (fx as u32) as f32;
+    let ty = fy - (fy as u32) as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let c00 = pore_hash01(x0, y0, salt);
+    let c10 = pore_hash01(x1, y0, salt);
+    let c01 = pore_hash01(x0, y1, salt);
+    let c11 = pore_hash01(x1, y1, salt);
+    let a = c00 + (c10 - c00) * sx;
+    let b = c01 + (c11 - c01) * sx;
+    a + (b - a) * sy
+}
+
+/// Seamless periodic Voronoi F1 distance squared for organic skin micro-pores (`period` cells).
+#[inline]
+fn periodic_voronoi_pore(u: f32, v: f32, period: u32, salt: u32) -> f32 {
+    let fx = u * period as f32;
+    let fy = v * period as f32;
+    let ix = (fx as i32).rem_euclid(period as i32);
+    let iy = (fy as i32).rem_euclid(period as i32);
+    let lx = fx - (fx as i32) as f32;
+    let ly = fy - (fy as i32) as f32;
+    let mut min_d2 = 4.0f32;
+    for oy in -1i32..=1 {
+        for ox in -1i32..=1 {
+            let cx = (ix + ox).rem_euclid(period as i32) as u32;
+            let cy = (iy + oy).rem_euclid(period as i32) as u32;
+            let jx = 0.16 + 0.68 * pore_hash01(cx, cy, salt);
+            let jy = 0.16 + 0.68 * pore_hash01(cx, cy, salt ^ 0x5A5A);
+            let dx = (ox as f32 + jx) - lx;
+            let dy = (oy as f32 + jy) - ly;
+            let d2 = dx * dx + dy * dy;
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+    }
+    // Smooth circular pore dimple near feature center (r < 0.36 cell), flat outside.
+    let t = (min_d2 / (0.36 * 0.36)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    -(1.0 - smooth)
+}
+
+/// Generates a deterministic, 100% seamlessly tileable `size x size` organic skin micro-pore
+/// tangent-space normal map (`RGBA8`, subtle realistic relief around `(128, 128, 255, 128)`)
+/// for RAGE9's `HASH_DETAIL_BUMP` (`0x0CD27763`).
+pub(crate) fn build_skin_micro_pores_normal_rgba8(size: u32) -> Vec<u8> {
+    let n = size.max(16) as usize;
+    let mut h = vec![0.0f32; n * n];
+    let inv = 1.0 / n as f32;
+    for y in 0..n {
+        let v = y as f32 * inv;
+        for x in 0..n {
+            let u = x as f32 * inv;
+            // Multi-scale organic skin micro-relief:
+            // - Primary pores (~32 cells across tile)
+            // - Secondary fine pores (~48 cells across tile)
+            // - Fine epidermis micro-grain (~64 & ~96 cells)
+            let p1 = periodic_voronoi_pore(u, v, 32, 11) * 0.55;
+            let p2 = periodic_voronoi_pore(u, v, 48, 29) * 0.25;
+            let g1 = (periodic_value_noise(u, v, 64, 53) - 0.5) * 0.30;
+            let g2 = (periodic_value_noise(u, v, 96, 89) - 0.5) * 0.16;
+            h[y * n + x] = p1 + p2 + g1 + g2;
+        }
+    }
+    let mut out = vec![0u8; n * n * 4];
+    // Subtle realistic skin pore slope (matches Lucia's retail neck finish, never orange-peel).
+    const STRENGTH: f32 = 0.26;
+    for y in 0..n {
+        let ym = (y + n - 1) % n;
+        let yp = (y + 1) % n;
+        for x in 0..n {
+            let xm = (x + n - 1) % n;
+            let xp = (x + 1) % n;
+            let dhdx = (h[y * n + xp] - h[y * n + xm]) * 0.5 * STRENGTH;
+            let dhdy = (h[yp * n + x] - h[ym * n + x]) * 0.5 * STRENGTH;
+            let nx = -dhdx;
+            let ny = -dhdy;
+            let nz = 1.0f32;
+            let inv_l = 1.0 / crate::fallback_raster::sqrt_f32(nx * nx + ny * ny + nz * nz);
+            let o = (y * n + x) * 4;
+            out[o] = ((nx * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 1] = ((ny * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 2] = ((nz * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 3] = 128;
+        }
+    }
+    out
+}
 
 /// Sets one of the texture A/B toggles and makes active packs rebind.
 pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
@@ -7435,6 +7557,7 @@ fn tick_swap_textures(
         if !active_diff_rt.is_ready(g)
             || loaded.tex_bump.is_some_and(|t| !t.is_ready(g))
             || loaded.tex_spec.is_some_and(|t| !t.is_ready(g))
+            || loaded.tex_detail_pores.is_some_and(|t| !t.is_ready(g))
             || loaded.tex_neutral.iter().flatten().any(|t| !t.is_ready(g))
         {
             return;
@@ -7450,6 +7573,7 @@ fn tick_swap_textures(
                 .tex_bump
                 .into_iter()
                 .chain(loaded.tex_spec)
+                .chain(loaded.tex_detail_pores)
                 .chain(loaded.tex_neutral.into_iter().flatten())
             {
                 if let Some(d) = t.dict(g) {
@@ -7462,6 +7586,11 @@ fn tick_swap_textures(
         let n_detail = aux(loaded.tex_neutral[0]);
         let n_bump = aux(loaded.tex_neutral[1]);
         let n_zero = aux(loaded.tex_neutral[2]);
+        let detail_bump = if !want_debug_uv && SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) {
+            aux(loaded.tex_detail_pores).or(n_bump)
+        } else {
+            n_bump
+        };
         let bump_ptr = if want_debug_uv { n_bump } else { aux(loaded.tex_bump) };
         let no_spec = DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed);
         let no_overlays = DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed);
@@ -7471,7 +7600,7 @@ fn tick_swap_textures(
         let mut total = 0usize;
         for sg in sgs {
             total += bind_all_pack_textures_on_sg(
-                swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
+                swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, detail_bump, n_zero,
             );
             if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
                 if let Some(hsg) = retail_head_sg(swap) {
@@ -7516,7 +7645,28 @@ fn tick_swap_textures(
                 loaded.folder_name,
                 swap.used_ped_tex_hooks,
             );
-            log_shading_comparison(swap);
+            if let Some(sg) = swap.host_sgs.first().copied() {
+            let params = crate::shader_dump::shader_scalar_params(sg);
+            let fmt_p = |h: u32| -> String {
+                params
+                    .iter()
+                    .find(|(ph, _)| *ph == h)
+                    .map(|(_, v)| crate::shader_dump::format_floats(v))
+                    .unwrap_or_else(|| String::from("n/a"))
+            };
+            let dirt_uv = fmt_p(0xDC50_E20B); // dirtuvscale
+            let max_wet = fmt_p(joaat_lower("maxwetness"));
+            let lyr0 = fmt_p(joaat_lower("lyr0detailsettings"));
+            viper::log!(
+                "body_packs: layer1: detail_bump={} (pores={}) dirtuvscale=[{}] maxwetness=[{}] lyr0detail=[{}] own_mat_cbuffer=true",
+                if SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) { "micro_pores_256" } else { "flat" },
+                SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+                dirt_uv,
+                max_wet,
+                lyr0,
+            );
+        }
+        log_shading_comparison(swap);
         }
         return;
     }
@@ -7703,11 +7853,16 @@ fn tick_swap_textures(
             let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                 let nb = aux(loaded.tex_neutral[1]);
                 let nz = aux(loaded.tex_neutral[2]);
+                let db = if !want_debug_uv && SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) {
+                    aux(loaded.tex_detail_pores).or(nb)
+                } else {
+                    nb
+                };
                 (
                     if want_debug_uv { nb } else { aux(loaded.tex_bump) },
                     if want_debug_uv { nz } else { aux(loaded.tex_spec) },
                     aux(loaded.tex_neutral[0]),
-                    nb,
+                    db,
                     nz,
                 )
             });
@@ -8205,6 +8360,10 @@ impl BodyPackManager {
         } else {
             solid(&format!("mr_bp_{}_s", pack.folder_name), [42, fallback_g, 220, 255])
         };
+        let pores_rgba = build_skin_micro_pores_normal_rgba8(256);
+        let tex_detail_pores = g
+            .create_texture(&format!("mr_bp_{}_dp", pack.folder_name), 256, 256, &pores_rgba)
+            .ok();
         let tex_neutral = [
             solid(&format!("mr_bp_{}_nd", pack.folder_name), [128, 128, 128, 255]),
             solid(&format!("mr_bp_{}_nb", pack.folder_name), FLAT_NORMAL_RGBA),
@@ -8223,6 +8382,7 @@ impl BodyPackManager {
             tex_bump,
             tex_spec,
             pending_spec: None,
+            tex_detail_pores,
             retired_textures: TextureRetireQueue::default(),
             tex_neutral,
             pbr_count,
@@ -8799,6 +8959,42 @@ mod tests {
         freed += q.drain_ready(10_000 * 120 + 500).len();
         assert_eq!(q.len(), 0);
         assert_eq!(freed, 10_000, "every retired texture must be released");
+    }
+
+    #[test]
+    fn procedural_skin_micro_pores_normal_map_is_seamless_and_unit_normalized() {
+        use super::build_skin_micro_pores_normal_rgba8;
+        let sz = 256usize;
+        let rgba = build_skin_micro_pores_normal_rgba8(sz as u32);
+        assert_eq!(rgba.len(), sz * sz * 4);
+        let mut min_x = 255u8;
+        let mut max_x = 0u8;
+        for px in rgba.chunks_exact(4) {
+            min_x = min_x.min(px[0]);
+            max_x = max_x.max(px[0]);
+            assert_eq!(px[3], 128);
+            let nx = px[0] as f32 / 127.5 - 1.0;
+            let ny = px[1] as f32 / 127.5 - 1.0;
+            let nz = px[2] as f32 / 127.5 - 1.0;
+            let len = crate::fallback_raster::sqrt_f32(nx * nx + ny * ny + nz * nz);
+            assert!((len - 1.0).abs() < 0.03, "normal not unit length: len={len} px={px:?}");
+            assert!(nz > 0.85, "skin pores should be subtle (+Z dominant): nz={nz}");
+        }
+        // Non-trivial organic micro-relief (not flat 128).
+        assert!(max_x.saturating_sub(min_x) >= 12, "pores too flat: {min_x}..{max_x}");
+        // Seamless periodicity: row 0 vs row sz-1 and col 0 vs col sz-1 have smooth wrap diffs.
+        let mut max_wrap_diff = 0i32;
+        for i in 0..sz {
+            let top = (i) * 4;
+            let bot = ((sz - 1) * sz + i) * 4;
+            let left = (i * sz) * 4;
+            let right = (i * sz + (sz - 1)) * 4;
+            for c in 0..3 {
+                max_wrap_diff = max_wrap_diff.max((rgba[top + c] as i32 - rgba[bot + c] as i32).abs());
+                max_wrap_diff = max_wrap_diff.max((rgba[left + c] as i32 - rgba[right + c] as i32).abs());
+            }
+        }
+        assert!(max_wrap_diff <= 28, "wrap seam discontinuity too large: {max_wrap_diff}");
     }
 
     #[test]
