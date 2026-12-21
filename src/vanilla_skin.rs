@@ -606,11 +606,21 @@ pub fn partition_detail_triangles(
 /// AND optional unpacked meshlet triangles for exact closest-point barycentric surface projection.
 pub struct VanillaSurfaceGrid {
     samples: Vec<VanillaUvSample>,
+    rejected: Vec<bool>,
     cells: BTreeMap<[i32; 3], Vec<u32>>,
     tris: Vec<[u32; 3]>,
     tri_nrms: Vec<[f32; 3]>,
     tri_cells: BTreeMap<[i32; 3], Vec<u32>>,
 }
+
+/// RAGE9 `ch26.g` body-zone ID tagging Rockstar's hidden waist-overlap / culled skirt vertices
+/// on BOTH upper-body (`comp[6]`/`comp[10]`) and lower-body (`comp[5]`/`comp[2]`) ped components.
+/// Verified on live GTA VI RAGE9 vertex buffers:
+/// - `comp[2]` (`lowr`): `g=0` is real legs skin (`3947v`), `g=10` is hidden waist skirt (`160v`)
+/// - `comp[10]` (`uppr`): `g=1` torso (`3321v`), `g=59` arms (`6428v`), `g=10` hidden waist skirt (`165v`)
+/// Excluding `ch26.g == 10` prevents VaM waist triangles from projecting onto culled non-skin UVs
+/// even when the skirt's UV coordinates fall inside `[0..1]` (e.g. Lucia `comp[5]`).
+pub const RAGE9_HIDDEN_WAIST_SKIRT_ZONE: u8 = 10;
 
 const GRID_CELL: f32 = 0.04;
 /// Maximum UV delta (`|du|` or `|dv|`) allowed within a single chart for per-triangle projection.
@@ -1799,9 +1809,26 @@ impl VanillaSurfaceGrid {
         raw_tris: Vec<[u32; 3]>,
         waist_filter: WaistWrapFilter,
     ) -> Self {
+        Self::build_with_tris_filtered_zones(samples, &[], raw_tris, waist_filter)
+    }
+
+    /// Builds a 3D spatial grid with `WaistWrapFilter` AND live RAGE9 `ch26.g` body-zone IDs
+    /// (`zone_ids`, 1:1 with `samples`), dropping Rockstar's hidden waist-overlap skirt
+    /// (`zone_id == RAGE9_HIDDEN_WAIST_SKIRT_ZONE == 10`) from `cells`, `tris`, and fallback scans!
+    pub fn build_with_tris_filtered_zones(
+        samples: Vec<VanillaUvSample>,
+        zone_ids: &[u8],
+        raw_tris: Vec<[u32; 3]>,
+        waist_filter: WaistWrapFilter,
+    ) -> Self {
+        let filter_skirt = waist_filter != WaistWrapFilter::None;
+        let mut rejected = vec![false; samples.len()];
         let mut cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
-            if waist_filter.rejects(s.pos, s.uv) {
+            let is_skirt = filter_skirt
+                && zone_ids.get(i).copied() == Some(RAGE9_HIDDEN_WAIST_SKIRT_ZONE);
+            if is_skirt || waist_filter.rejects(s.pos, s.uv) {
+                rejected[i] = true;
                 continue;
             }
             let key = Self::cell_of(s.pos);
@@ -1809,6 +1836,7 @@ impl VanillaSurfaceGrid {
         }
         // Fallback if filtering removed everything (should never happen on real hosts).
         if cells.is_empty() {
+            rejected.fill(false);
             for (i, s) in samples.iter().enumerate() {
                 let key = Self::cell_of(s.pos);
                 cells.entry(key).or_default().push(i as u32);
@@ -1823,13 +1851,10 @@ impl VanillaSurfaceGrid {
             if i0 >= vn || i1 >= vn || i2 >= vn {
                 continue;
             }
-            let (s0, s1, s2) = (samples[i0], samples[i1], samples[i2]);
-            if waist_filter.rejects(s0.pos, s0.uv)
-                || waist_filter.rejects(s1.pos, s1.uv)
-                || waist_filter.rejects(s2.pos, s2.uv)
-            {
+            if rejected[i0] || rejected[i1] || rejected[i2] {
                 continue;
             }
+            let (s0, s1, s2) = (samples[i0], samples[i1], samples[i2]);
             // Skip degenerate or seam-straddling vanilla triangles (`|du| > 0.35`).
             let u_span = s0.uv[0].max(s1.uv[0]).max(s2.uv[0]) - s0.uv[0].min(s1.uv[0]).min(s2.uv[0]);
             let v_span = s0.uv[1].max(s1.uv[1]).max(s2.uv[1]) - s0.uv[1].min(s1.uv[1]).min(s2.uv[1]);
@@ -1877,7 +1902,7 @@ impl VanillaSurfaceGrid {
                 }
             }
         }
-        Self { samples, cells, tris, tri_nrms, tri_cells }
+        Self { samples, rejected, cells, tris, tri_nrms, tri_cells }
     }
 
     #[inline]
@@ -2012,7 +2037,10 @@ impl VanillaSurfaceGrid {
                     return Some((best_d2, best_uv));
                 }
             }
-            for s in &self.samples {
+            for (si, s) in self.samples.iter().enumerate() {
+                if self.rejected.get(si).copied().unwrap_or(false) {
+                    continue;
+                }
                 if !Self::normal_ok(query_n, s.nrm, min_dot) {
                     continue;
                 }
@@ -3191,5 +3219,34 @@ mod tests {
             &pos, &nrm, &[0, 1, 2], &[false], Some(2), 0, 1, -0.03, &ugrid, &lgrid,
         );
         assert_eq!(assigned, vec![1], "lower-back tri below upper hem must route to lower host (1) with zero stretching");
+    }
+
+    #[test]
+    fn hidden_waist_skirt_zone_10_excluded_even_with_in_range_uv() {
+        // Real lower-legs skin triangle (zone=0, clean waist UV v=0.04) + overlapping hidden
+        // RAGE9 waist skirt triangle (zone=10, IN-RANGE UV v=0.48 — would bypass v>0.75 filter!).
+        let samples = vec![
+            VanillaUvSample { pos: [0.00, -0.10, -0.02], nrm: [0.0, -1.0, 0.0], uv: [0.40, 0.04], uv1: [0.40, 0.04], uv2: [0.40, 0.04] },
+            VanillaUvSample { pos: [0.04, -0.10, -0.02], nrm: [0.0, -1.0, 0.0], uv: [0.44, 0.04], uv1: [0.44, 0.04], uv2: [0.44, 0.04] },
+            VanillaUvSample { pos: [0.00, -0.10,  0.02], nrm: [0.0, -1.0, 0.0], uv: [0.40, 0.02], uv1: [0.40, 0.02], uv2: [0.40, 0.02] },
+            // Hidden skirt sitting 1mm CLOSER to query point with in-range non-skin UV (0.85, 0.48):
+            VanillaUvSample { pos: [0.00, -0.101, -0.01], nrm: [0.0, -1.0, 0.0], uv: [0.85, 0.48], uv1: [0.85, 0.48], uv2: [0.85, 0.48] },
+            VanillaUvSample { pos: [0.04, -0.101, -0.01], nrm: [0.0, -1.0, 0.0], uv: [0.89, 0.48], uv1: [0.89, 0.48], uv2: [0.89, 0.48] },
+            VanillaUvSample { pos: [0.00, -0.101,  0.03], nrm: [0.0, -1.0, 0.0], uv: [0.85, 0.49], uv1: [0.85, 0.49], uv2: [0.85, 0.49] },
+        ];
+        let zones = [0u8, 0, 0, RAGE9_HIDDEN_WAIST_SKIRT_ZONE, RAGE9_HIDDEN_WAIST_SKIRT_ZONE, RAGE9_HIDDEN_WAIST_SKIRT_ZONE];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let grid = VanillaSurfaceGrid::build_with_tris_filtered_zones(
+            samples,
+            &zones,
+            tris,
+            WaistWrapFilter::LowerLegs,
+        );
+        assert_eq!(grid.tri_count(), 1, "zone=10 hidden waist skirt triangle must be dropped");
+        let (_, uv) = grid.nearest_with_normal([0.01, -0.101, 0.00], [0.0, -1.0, 0.0]).unwrap();
+        assert!(
+            uv[0] < 0.50 && uv[1] < 0.10,
+            "query on waist must hit clean skin (u~0.41, v~0.03), NOT zone=10 skirt UV {uv:?}"
+        );
     }
 }

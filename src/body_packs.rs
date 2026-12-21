@@ -5743,11 +5743,13 @@ fn install_pack_on_ped(
             }
             let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
             let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+            let off26 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 26 * 4).unwrap_or(0) as usize;
             let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
             let off29 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 29 * 4).unwrap_or(0) as usize;
             let off30 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 30 * 4).unwrap_or(0) as usize;
             let st4 = tpl.strides[4];
             let fmt4 = tpl.formats[4];
+            let st26 = tpl.strides[26];
             let st29 = tpl.strides[29];
             let fmt29 = tpl.formats[29];
             let st30 = tpl.strides[30];
@@ -5763,6 +5765,9 @@ fn install_pack_on_ped(
             let can_read_nrm = st4 == 4
                 && (fmt4 == 41 || fmt4 == 24)
                 && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+            let can_read_zone = st26 == 4
+                && off26 >= 128
+                && readable(cand.gd.vb_gpu_addr, off26 + vn * 4);
             let can_read_uv1 = (st29 == 4 || st29 == 8)
                 && off29 >= 128
                 && readable(cand.gd.vb_gpu_addr, off29 + vn * (st29 as usize));
@@ -5792,6 +5797,8 @@ fn install_pack_on_ped(
                 }
             };
             let mut samples = Vec::with_capacity(vn);
+            let mut zone_ids = Vec::with_capacity(vn);
+            let mut skirt_cnt = 0usize;
             let mut x_lo = f32::MAX;
             let mut x_hi = f32::MIN;
             let mut y_lo = f32::MAX;
@@ -5848,6 +5855,17 @@ fn install_pack_on_ped(
                     v_lo = v_lo.min(uv[1]);
                     v_hi = v_hi.max(uv[1]);
                     samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv, uv1, uv2 });
+                    let z_id = if can_read_zone {
+                        try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4)
+                            .map(|b| b[1])
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if z_id == crate::vanilla_skin::RAGE9_HIDDEN_WAIST_SKIRT_ZONE {
+                        skirt_cnt += 1;
+                    }
+                    zone_ids.push(z_id);
                 }
             }
             if samples.len() >= 16 {
@@ -5876,15 +5894,16 @@ fn install_pack_on_ped(
                 } else {
                     crate::vanilla_skin::WaistWrapFilter::None
                 };
-                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered(
+                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered_zones(
                     samples,
+                    &zone_ids,
                     vanilla_tris,
                     waist_filter,
                 );
                 host_diag.push(format!(
-                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
+                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={},skirt={})",
                     cand.idx, vn, grid.tri_count(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
-                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok
+                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok, skirt_cnt
                 ));
                 total_samples += vn;
                 vanilla_host_z_max[ci] = z_hi;
