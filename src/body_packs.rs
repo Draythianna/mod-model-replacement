@@ -5569,7 +5569,7 @@ fn install_pack_on_ped(
 
     let mut vs_lo = [f32::MAX; 3];
     let mut vs_hi = [f32::MIN; 3];
-    let vs: Vec<[f32; 3]> = pos_bind
+    let mut vs: Vec<[f32; 3]> = pos_bind
         .iter()
         .map(|&b| {
             let v = bind_to_vertex_space(b);
@@ -6069,6 +6069,7 @@ fn install_pack_on_ped(
             vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
             vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
         ) {
+            let old_n = pos_bind.len();
             let (hosts, added_v, clipped_t) = crate::vanilla_skin::clip_waist_curve_and_assign(
                 &mut pos_bind,
                 &mut nvs,
@@ -6084,6 +6085,24 @@ fn install_pack_on_ped(
                 ugrid,
                 lgrid,
             );
+            // Keep vertex-space `vs` 1:1 in lockstep with newly appended waist-clip split vertices!
+            for &b in &pos_bind[old_n..] {
+                let v = bind_to_vertex_space(b);
+                vs.push(if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                    v
+                } else {
+                    [0.0; 3]
+                });
+            }
+            debug_assert_eq!(vs.len(), pos_bind.len());
+            debug_assert_eq!(nvs.len(), pos_bind.len());
+            debug_assert_eq!(wsorted.len(), pos_bind.len());
+            if !macro_nvs.is_empty() {
+                debug_assert_eq!(macro_nvs.len(), pos_bind.len());
+            }
+            if !uvs.is_empty() {
+                debug_assert_eq!(uvs.len(), pos_bind.len());
+            }
             viper::log!(
                 "body_packs: Vanilla Skin waist curve clip: +{added_v}v / {clipped_t} straddling tri(s) split smoothly along 360° contour (total {}v/{}t)",
                 pos_bind.len(),

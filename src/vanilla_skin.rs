@@ -3159,6 +3159,18 @@ mod tests {
                 }
             }
         }
+        // Verify all parallel vertex arrays stay 1:1 in lockstep (regression for beta.52 vs OOB panic):
+        assert_eq!(nvs.len(), pos.len());
+        assert_eq!(macro_nvs.len(), pos.len());
+        assert_eq!(uvs.len(), pos.len());
+        assert_eq!(wsorted.len(), pos.len());
+        assert_eq!(detail.len(), hosts.len());
+        let mut vs: Vec<[f32; 3]> = pos[..4].iter().map(|&b| [b[2], b[1], b[0]]).collect();
+        vs.extend(pos[4..].iter().map(|&b| [b[2], b[1], b[0]]));
+        assert_eq!(vs.len(), pos.len());
+        for &vi in &idx {
+            assert!((vi as usize) < vs.len(), "clipped index {vi} out of bounds of vs");
+        }
     }
 
     #[test]
