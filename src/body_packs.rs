@@ -5743,11 +5743,17 @@ fn install_pack_on_ped(
             }
             let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
             let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+            let off24 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 24 * 4).unwrap_or(0) as usize;
+            let off25 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 25 * 4).unwrap_or(0) as usize;
+            let off26 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 26 * 4).unwrap_or(0) as usize;
             let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
             let off29 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 29 * 4).unwrap_or(0) as usize;
             let off30 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 30 * 4).unwrap_or(0) as usize;
             let st4 = tpl.strides[4];
             let fmt4 = tpl.formats[4];
+            let st24 = tpl.strides[24];
+            let st25 = tpl.strides[25];
+            let st26 = tpl.strides[26];
             let st29 = tpl.strides[29];
             let fmt29 = tpl.formats[29];
             let st30 = tpl.strides[30];
@@ -5763,6 +5769,9 @@ fn install_pack_on_ped(
             let can_read_nrm = st4 == 4
                 && (fmt4 == 41 || fmt4 == 24)
                 && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+            let can_read_c24 = st24 == 4 && off24 >= 128 && readable(cand.gd.vb_gpu_addr, off24 + vn * 4);
+            let can_read_c25 = st25 == 4 && off25 >= 128 && readable(cand.gd.vb_gpu_addr, off25 + vn * 4);
+            let can_read_c26 = st26 == 4 && off26 >= 128 && readable(cand.gd.vb_gpu_addr, off26 + vn * 4);
             let can_read_uv1 = (st29 == 4 || st29 == 8)
                 && off29 >= 128
                 && readable(cand.gd.vb_gpu_addr, off29 + vn * (st29 as usize));
@@ -5792,6 +5801,11 @@ fn install_pack_on_ped(
                 }
             };
             let mut samples = Vec::with_capacity(vn);
+            let mut sample_colors: Vec<[[u8; 4]; 3]> = if can_read_c24 || can_read_c25 || can_read_c26 {
+                Vec::with_capacity(vn)
+            } else {
+                Vec::new()
+            };
             let mut x_lo = f32::MAX;
             let mut x_hi = f32::MIN;
             let mut y_lo = f32::MAX;
@@ -5848,6 +5862,27 @@ fn install_pack_on_ped(
                     v_lo = v_lo.min(uv[1]);
                     v_hi = v_hi.max(uv[1]);
                     samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv, uv1, uv2 });
+                    if can_read_c24 || can_read_c25 || can_read_c26 {
+                        let c24 = if can_read_c24 {
+                            try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off24 + vi * 4)
+                                .unwrap_or([91, 91, 16, 255])
+                        } else {
+                            [91, 91, 16, 255]
+                        };
+                        let c25 = if can_read_c25 {
+                            try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off25 + vi * 4)
+                                .unwrap_or([255, 255, 255, 137])
+                        } else {
+                            [255, 255, 255, 137]
+                        };
+                        let c26 = if can_read_c26 {
+                            try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4)
+                                .unwrap_or([32, 6, 0, 0])
+                        } else {
+                            [32, 6, 0, 0]
+                        };
+                        sample_colors.push([c24, c25, c26]);
+                    }
                 }
             }
             if samples.len() >= 16 {
@@ -5880,11 +5915,12 @@ fn install_pack_on_ped(
                     samples,
                     vanilla_tris,
                     waist_filter,
-                );
+                )
+                .with_colors(sample_colors);
                 host_diag.push(format!(
-                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
+                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},col={}/{}/{},nrm={})",
                     cand.idx, vn, grid.tri_count(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
-                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok
+                    can_read_uv1 as u8, can_read_uv2 as u8, can_read_c24 as u8, can_read_c25 as u8, can_read_c26 as u8, nrm_ok
                 ));
                 total_samples += vn;
                 vanilla_host_z_max[ci] = z_hi;
@@ -6216,7 +6252,7 @@ fn install_pack_on_ped(
                 None
             };
             let is_vanilla_part = donor_ci.is_some();
-            let (order, projected_uvs, projected_uv1s, projected_uv2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
+            let (order, projected_uvs, projected_uv1s, projected_uv2s, projected_col0s, projected_col1s, projected_col2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
                 let grid = vanilla_grids[dci].as_ref().unwrap();
                 let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
                 let warp_opt = upper_landmark_warp
@@ -6225,7 +6261,10 @@ fn install_pack_on_ped(
                 let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_warped(
                     &tris, flip, &pos_bind, proj_nrms, grid, vanilla_seam_tol, warp_opt,
                 );
-                (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), proj.local_indices, proj.seam_splits)
+                let c0 = (!proj.col0s.is_empty()).then_some(proj.col0s);
+                let c1 = (!proj.col1s.is_empty()).then_some(proj.col1s);
+                let c2 = (!proj.col2s.is_empty()).then_some(proj.col2s);
+                (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), c0, c1, c2, proj.local_indices, proj.seam_splits)
             } else {
                 let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
                 let mut order: Vec<u32> = Vec::new();
@@ -6240,7 +6279,7 @@ fn install_pack_on_ped(
                         local_idx.push(id);
                     }
                 }
-                (order, None, None, None, local_idx, 0usize)
+                (order, None, None, None, None, None, None, local_idx, 0usize)
             };
             if order.len() > 65535 {
                 scale[ci] *= (60000.0 / order.len() as f32).clamp(0.4, 0.85);
@@ -6359,10 +6398,14 @@ fn install_pack_on_ped(
                     .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
                     .collect()
             };
-            let p_col: Vec<[u8; 4]> = order
-                .iter()
-                .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
-                .collect();
+            let p_col: Vec<[u8; 4]> = if let Some(ref c0) = projected_col0s {
+                c0.clone()
+            } else {
+                order
+                    .iter()
+                    .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
+                    .collect()
+            };
             let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
             let p_idx: Vec<[u16; 4]> = order
                 .iter()
@@ -6390,6 +6433,23 @@ fn install_pack_on_ped(
                     uv1s,
                     uv2s,
                 );
+                if let (Some(c0), Some(c1), Some(c2)) = (
+                    projected_col0s.as_deref(),
+                    projected_col1s.as_deref(),
+                    projected_col2s.as_deref(),
+                ) {
+                    let _ = crate::vanilla_skin::patch_vb_vanilla_color_and_uv3_channels(
+                        &mut vb.bytes,
+                        &vb.channel_offsets,
+                        &tpl.strides,
+                        &tpl.formats,
+                        uv_scale,
+                        c0,
+                        c1,
+                        c2,
+                        &p_uv,
+                    );
+                }
             }
             let mut packed = asset.clone();
             packed.positions = p_vs;
