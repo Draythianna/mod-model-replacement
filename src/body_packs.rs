@@ -5694,6 +5694,7 @@ fn install_pack_on_ped(
     let skin_mode = crate::vanilla_skin::current_skin_mode();
     let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
         (0..cands.len()).map(|_| None).collect();
+    let mut vanilla_host_z_max: Vec<f32> = vec![f32::NEG_INFINITY; cands.len()];
     let mut detail_tri_flags: Vec<bool> = Vec::new();
     let mut detail_ci: Option<usize> = None;
     let mut vanilla_hybrid_active = false;
@@ -5776,6 +5777,7 @@ fn install_pack_on_ped(
                     cand.idx, samples.len(), z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi, nrm_ok
                 ));
                 total_samples += samples.len();
+                vanilla_host_z_max[ci] = z_hi;
                 vanilla_grids[ci] = Some(crate::vanilla_skin::VanillaSurfaceGrid::build(samples));
                 grid_count += 1;
             }
@@ -5815,123 +5817,15 @@ fn install_pack_on_ped(
         .unwrap_or([0.0, 0.0, 0.0]);
 
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
-        let mut left = budget.to_vec();
-        let mut tri_host = vec![usize::MAX; tri_count];
-        // Pass 1: Strictly assign all detail triangles to `detail_ci` FIRST so main-body
-        // triangles never collide with or displace genitals/nipples!
-        let mut body_tris: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(tri_count);
-        for (ti, tri) in work_indices.chunks_exact(3).enumerate() {
-            if detail_tri_flags.get(ti).copied().unwrap_or(false) {
-                if let Some(dci) = detail_ci {
-                    if left[dci] > 0 {
-                        tri_host[ti] = dci;
-                        left[dci] -= 1;
-                        continue;
-                    }
-                }
-            }
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (p0, p1, p2) = (pos_bind[i0], pos_bind[i1], pos_bind[i2]);
-            let c = [
-                (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
-                (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
-                (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
-            ];
-            let (n0, n1, n2) = (
-                nvs.get(i0).copied().unwrap_or([0.0; 3]),
-                nvs.get(i1).copied().unwrap_or([0.0; 3]),
-                nvs.get(i2).copied().unwrap_or([0.0; 3]),
-            );
-            let fn_raw = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
-            let fn_l = viper::glb::sqrt_f32(fn_raw[0] * fn_raw[0] + fn_raw[1] * fn_raw[1] + fn_raw[2] * fn_raw[2]);
-            let fnrm = if fn_l > 1e-4 { [fn_raw[0] / fn_l, fn_raw[1] / fn_l, fn_raw[2] / fn_l] } else { [0.0; 3] };
-            let mut best_ci = 0usize;
-            let mut best_d2 = f32::MAX;
-            for (ci, gopt) in vanilla_grids.iter().enumerate() {
-                if Some(ci) == detail_ci {
-                    continue;
-                }
-                if let Some(grid) = gopt {
-                    if let Some((d2, _)) = grid.nearest_with_normal(c, fnrm) {
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_ci = ci;
-                        }
-                    }
-                }
-            }
-            let pdx = c[0] - pelvis_anchor[0];
-            let pdy = c[1] - pelvis_anchor[1];
-            let pdz = c[2] - pelvis_anchor[2];
-            let pelvis_d2 = pdx * pdx + pdy * pdy + pdz * pdz;
-            body_tris.push((ti, best_ci, best_d2, pelvis_d2));
-        }
-
-        // If total vanilla host capacity is slightly smaller than `body_tris.len()`, absorb ONLY
-        // the excess triangles closest to `pelvis_anchor` into `detail_ci` (keeping any tiny
-        // border spillover strictly around the pelvic/genital seam — NEVER on the chest or back!).
-        let vanilla_cap: usize = left
-            .iter()
-            .enumerate()
-            .filter(|&(ci, _)| Some(ci) != detail_ci)
-            .map(|(_, &cap)| cap)
-            .sum();
-        if body_tris.len() > vanilla_cap {
-            if let Some(dci) = detail_ci {
-                let excess = (body_tris.len() - vanilla_cap).min(left[dci]);
-                if excess > 0 {
-                    body_tris.sort_by(|a, b| a.3.total_cmp(&b.3));
-                    for &(ti, _, _, _) in &body_tris[..excess] {
-                        tri_host[ti] = dci;
-                        left[dci] -= 1;
-                    }
-                    body_tris.drain(..excess);
-                }
-            }
-        }
-
-        // Pass 2: Distance-sorted spatial host assignment (tightest vanilla surface match first!).
-        body_tris.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let mut overflow_tris: Vec<usize> = Vec::new();
-        for &(ti, best_ci, _, _) in &body_tris {
-            if left[best_ci] > 0 {
-                tri_host[ti] = best_ci;
-                left[best_ci] -= 1;
-            } else {
-                overflow_tris.push(ti);
-            }
-        }
-        // Pass 3: Assign remaining overflow triangles to their next-closest available vanilla host
-        // (never spilling onto `detail_ci` unless no vanilla host has room left).
-        for ti in overflow_tris {
-            let tri = &work_indices[ti * 3..ti * 3 + 3];
-            let (p0, p1, p2) = (pos_bind[tri[0] as usize], pos_bind[tri[1] as usize], pos_bind[tri[2] as usize]);
-            let c = [
-                (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
-                (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
-                (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
-            ];
-            let mut next_ci: Option<(usize, f32)> = None;
-            for (ci, gopt) in vanilla_grids.iter().enumerate() {
-                if left[ci] == 0 || Some(ci) == detail_ci {
-                    continue;
-                }
-                if let Some(grid) = gopt {
-                    if let Some((d2, _)) = grid.nearest(c) {
-                        if next_ci.is_none_or(|(_, bd)| d2 < bd) {
-                            next_ci = Some((ci, d2));
-                        }
-                    }
-                }
-            }
-            let chosen = next_ci
-                .map(|(ci, _)| ci)
-                .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0 && Some(ci) != detail_ci))
-                .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0))?;
-            tri_host[ti] = chosen;
-            left[chosen] -= 1;
-        }
-        Some(tri_host)
+        crate::vanilla_skin::assign_vanilla_hybrid_contiguous(
+            &pos_bind,
+            &work_indices,
+            &detail_tri_flags,
+            detail_ci,
+            pelvis_anchor,
+            &vanilla_host_z_max,
+            budget,
+        )
     };
 
     let mpt = md_per_tri(asset);

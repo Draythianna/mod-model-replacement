@@ -227,6 +227,114 @@ const CHART_UV_TOL: f32 = 0.10;
 /// UV seam (can be relaxed adaptively if a host's VB is tight).
 pub const SEAM_SPLIT_UV_TOL: f32 = 0.12;
 
+/// Contiguous top-to-bottom (`Z`-sorted) host assignment for `Vanilla Skin (Hybrid)`.
+///
+/// Why contiguous Z-slices instead of per-triangle `nearest` across overlapping hosts:
+/// On Lucia, `comp[6]` (`z = -0.10..+0.46`) and `comp[4]` (`z = -0.08..+0.26`) overlap in the
+/// torso Z-range; per-triangle `nearest` creates a salt-and-pepper checkerboard of disconnected
+/// triangles between `comp[6]` and `comp[4]`, doubling vertex & meshlet counts and triggering
+/// `tri budget sum < tri_count` buffer overflow!
+///
+/// Sorting main-body triangles top-to-bottom (`centroid.z` descending) and assigning contiguous
+/// slices to vanilla hosts ordered by `host_z_max` descending gives:
+/// - `comp[6]` (highest `z_max`): 100% contiguous upper body (neck, chest, back, arms, hands)
+/// - `comp[4]` (next): 100% contiguous lower body (hips, thighs, calves, feet)
+/// - `detail_ci` (`comp[5]`): strictly genitals/detail + any tiny border excess nearest `pelvis_anchor`
+///   (NEVER spilling chest/shoulder/back triangles onto the VaM detail host!).
+pub fn assign_vanilla_hybrid_contiguous(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    detail_tri_flags: &[bool],
+    detail_ci: Option<usize>,
+    pelvis_anchor: [f32; 3],
+    host_z_max: &[f32],
+    budget: &[usize],
+) -> Option<Vec<usize>> {
+    let tri_count = indices.len() / 3;
+    if tri_count == 0 || budget.is_empty() {
+        return Some(Vec::new());
+    }
+    let total_cap: usize = budget.iter().sum();
+    if total_cap < tri_count {
+        return None;
+    }
+    let mut left = budget.to_vec();
+    let mut tri_host = vec![usize::MAX; tri_count];
+
+    // Pass 1: Strictly assign all detail triangles to `detail_ci` first.
+    let mut body_tris: Vec<(usize, f32, f32)> = Vec::with_capacity(tri_count);
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+            if let Some(dci) = detail_ci {
+                if left[dci] > 0 {
+                    tri_host[ti] = dci;
+                    left[dci] -= 1;
+                    continue;
+                }
+            }
+        }
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (p0, p1, p2) = (pos_bind[i0], pos_bind[i1], pos_bind[i2]);
+        let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+        let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
+        let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+        let pdx = cx - pelvis_anchor[0];
+        let pdy = cy - pelvis_anchor[1];
+        let pdz = cz - pelvis_anchor[2];
+        let pelvis_d2 = pdx * pdx + pdy * pdy + pdz * pdz;
+        body_tris.push((ti, cz, pelvis_d2));
+    }
+
+    // If non-detail vanilla hosts are slightly short of `body_tris.len()`, absorb ONLY the tiny
+    // excess closest to `pelvis_anchor` into `detail_ci` (strictly around the pelvic/genital seam).
+    let vanilla_cap: usize = left
+        .iter()
+        .enumerate()
+        .filter(|&(ci, _)| Some(ci) != detail_ci)
+        .map(|(_, &cap)| cap)
+        .sum();
+    if body_tris.len() > vanilla_cap {
+        if let Some(dci) = detail_ci {
+            let excess = (body_tris.len() - vanilla_cap).min(left[dci]);
+            if excess > 0 {
+                body_tris.sort_by(|a, b| a.2.total_cmp(&b.2));
+                for &(ti, _, _) in &body_tris[..excess] {
+                    tri_host[ti] = dci;
+                    left[dci] -= 1;
+                }
+                body_tris.drain(..excess);
+            }
+        }
+    }
+
+    // Pass 2: Order vanilla hosts top-to-bottom (`host_z_max` descending, tie-break by larger cap)
+    // and assign contiguous top-to-bottom Z-slices of `body_tris`!
+    let mut vanilla_order: Vec<usize> = (0..budget.len())
+        .filter(|&ci| Some(ci) != detail_ci && left[ci] > 0)
+        .collect();
+    vanilla_order.sort_by(|&a, &b| {
+        let za = host_z_max.get(a).copied().unwrap_or(f32::NEG_INFINITY);
+        let zb = host_z_max.get(b).copied().unwrap_or(f32::NEG_INFINITY);
+        zb.total_cmp(&za).then_with(|| left[b].cmp(&left[a]))
+    });
+
+    body_tris.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut host_cursor = 0usize;
+    for &(ti, _, _) in &body_tris {
+        while host_cursor < vanilla_order.len() && left[vanilla_order[host_cursor]] == 0 {
+            host_cursor += 1;
+        }
+        let chosen = if host_cursor < vanilla_order.len() {
+            vanilla_order[host_cursor]
+        } else {
+            (0..budget.len()).find(|&ci| left[ci] > 0)?
+        };
+        tri_host[ti] = chosen;
+        left[chosen] -= 1;
+    }
+    Some(tri_host)
+}
+
 /// Chooses the dedicated VaM-detail host index (`ci > 0`) for `detail_tris` triangles given each
 /// host candidate's estimated triangle capacity `host_tri_caps`.
 ///
@@ -652,5 +760,51 @@ mod tests {
         // For huge 20000 detail tris (none fits), falls back to largest ci > 0 (index 1 = 11500t).
         assert_eq!(choose_detail_host(&caps, 20000), Some(1));
         assert_eq!(choose_detail_host(&caps, 0), None);
+    }
+
+    #[test]
+    fn assign_vanilla_hybrid_contiguous_fits_lucia_budgets_with_zero_chest_spillover() {
+        // Synthetic Lucia body: 100 vertical rings from z=-1.00 (feet) to z=+0.46 (neck),
+        // 20 tris/ring = 2000 tris total, with 180 detail tris around pelvis (z ~ -0.08).
+        let mut pos = Vec::new();
+        let mut idx = Vec::new();
+        let mut detail = Vec::new();
+        for r in 0..100usize {
+            let z = -1.00 + (r as f32 / 99.0) * 1.46;
+            for k in 0..20usize {
+                let base = pos.len() as u32;
+                let x = (k as f32 - 10.0) * 0.01;
+                pos.push([x, 0.0, z]);
+                pos.push([x + 0.005, 0.01, z]);
+                pos.push([x, 0.01, z + 0.01]);
+                idx.extend_from_slice(&[base, base + 1, base + 2]);
+                detail.push(z > -0.14 && z < -0.02 && k < 18);
+            }
+        }
+        // Scaled Lucia capacities: comp[6]=930t (z_max=0.46), comp[4]=830t (z_max=0.26),
+        // comp[5]=320t (detail_ci=2), comp[8]=25t (z_max=-0.10). Sum = 2105 >= 2000.
+        let budgets = [930usize, 830, 320, 25];
+        let host_z_max = [0.46f32, 0.26, 0.04, -0.10];
+        let assigned = assign_vanilla_hybrid_contiguous(
+            &pos,
+            &idx,
+            &detail,
+            Some(2),
+            [0.0, 0.0, -0.05],
+            &host_z_max,
+            &budgets,
+        )
+        .expect("must fit Lucia budgets cleanly");
+        assert_eq!(assigned.len(), 2000);
+        // Verify ZERO upper-body/chest/neck triangles (z > 0.15) ever spilled into detail_ci (2) or comp[4] (1)!
+        for ti in 0..2000 {
+            let z = pos[idx[ti * 3] as usize][2];
+            if z > 0.15 {
+                assert_eq!(assigned[ti], 0, "upper-body tri at z={z:.2} must stay on comp[6] (0), got {}", assigned[ti]);
+            }
+            if detail[ti] {
+                assert_eq!(assigned[ti], 2, "detail tri must stay on detail_ci (2)");
+            }
+        }
     }
 }
