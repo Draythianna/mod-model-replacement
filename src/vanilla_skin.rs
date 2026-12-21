@@ -445,22 +445,31 @@ pub fn partition_detail_triangles_with_masks(
         // Neck-seam bevel appends collar vertices at the end of `pos_bind` (never genitalia), so
         // `gflags.len() <= pos_bind.len()` matches cleanly even after `+55v` bevel extrusion!
         if !gflags.is_empty() && gflags.len() <= pos_bind.len() {
-            // Measure the geograft's own bind-space crotch floor (`geo_z_min`) and frontmost
-            // pubis surface (`geo_y_min`, since `-Y` is forward in GTA VI bind space).
-            // Older `vam2gta6` packs tagged the front midline pubis mound as `CLITORIS` (`dv[2] > 0.022`
-            // without an upper bound); excluding anterior-upper pubis triangles (`cz > geo_z_min + 0.032`
-            // AND `cy < geo_y_min + 0.045`) keeps the entire front pubis 100% vanilla skin while
-            // preserving the bottom vulva/labia cleft, internal vaginal canal, and anus on VaM!
+            // Measure the geograft's own bind-space crotch floor (`geo_z_min`), frontmost
+            // pubis surface (`geo_y_min`, `-Y` = forward), and lateral center (`geo_x_mid`).
+            // Restrict VaM detail strictly to true inner genitalia so the entire front pubis,
+            // outer labia majora mounds, inner-thigh creases, and glute wings stay 100% vanilla:
+            // - Exclude anterior-upper pubis (`cz > geo_z_min + 0.032 && cy < geo_y_min + 0.045`).
+            // - On exterior crotch/labia/perineum (`cz <= geo_z_min + 0.035`), require tight
+            //   midline cleft `|cx - geo_x_mid| < 0.012` (1.2 cm from center -> outer labia majora
+            //   & wide perineum/glute wings stay 100% vanilla skin!).
+            // - Inside the pelvic canal (`cz > geo_z_min + 0.035 && cy >= geo_y_min + 0.045`),
+            //   allow up to `|cx - geo_x_mid| < 0.024` (internal vaginal tube, never outer skin).
             let mut geo_z_min = f32::MAX;
             let mut geo_y_min = f32::MAX;
+            let mut geo_x_sum = 0.0f32;
+            let mut geo_x_cnt = 0usize;
             for (vi, &flag) in gflags.iter().enumerate() {
                 if flag {
                     let p = pos_bind[vi];
                     geo_z_min = geo_z_min.min(p[2]);
                     geo_y_min = geo_y_min.min(p[1]);
+                    geo_x_sum += p[0];
+                    geo_x_cnt += 1;
                 }
             }
-            let have_geo_bounds = geo_z_min.is_finite() && geo_y_min.is_finite();
+            let have_geo_bounds = geo_z_min.is_finite() && geo_y_min.is_finite() && geo_x_cnt > 0;
+            let geo_x_mid = if geo_x_cnt > 0 { geo_x_sum / geo_x_cnt as f32 } else { pelvis_pos[0] };
             let mut hits = 0usize;
             for (ti, tri) in indices.chunks_exact(3).enumerate() {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -473,9 +482,18 @@ pub fn partition_detail_triangles_with_masks(
                         && i1 < pos_bind.len()
                         && i2 < pos_bind.len()
                     {
+                        let cx = (pos_bind[i0][0] + pos_bind[i1][0] + pos_bind[i2][0]) * (1.0 / 3.0);
                         let cy = (pos_bind[i0][1] + pos_bind[i1][1] + pos_bind[i2][1]) * (1.0 / 3.0);
                         let cz = (pos_bind[i0][2] + pos_bind[i1][2] + pos_bind[i2][2]) * (1.0 / 3.0);
+                        let ax = (cx - geo_x_mid).abs();
+                        // 1. Exclude front pubis mound.
                         if cz > geo_z_min + 0.032 && cy < geo_y_min + 0.045 {
+                            continue;
+                        }
+                        // 2. Exterior crotch / labia majora / glute wings: keep ONLY inner midline cleft!
+                        let in_internal_canal = cz > geo_z_min + 0.035 && cy >= geo_y_min + 0.045;
+                        let max_ax = if in_internal_canal { 0.024 } else { 0.012 };
+                        if ax > max_ax {
                             continue;
                         }
                     }
@@ -804,14 +822,41 @@ pub fn assign_vanilla_hybrid_waist_split(
     tri_host
 }
 
-/// Surface-conforming waist-seam host assignment for `Vanilla Skin (Hybrid)`:
+/// Fast `#![no_std]` `atan2(y, x)` in `[-PI, PI]` (max error < 0.005 rad, plenty for 10° bins).
+#[inline]
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    use core::f32::consts::{FRAC_PI_2, PI};
+    let ax = x.abs();
+    let ay = y.abs();
+    if ax < 1e-12 && ay < 1e-12 {
+        return 0.0;
+    }
+    let (mn, mx) = if ax < ay { (ax, ay) } else { (ay, ax) };
+    let z = mn / mx;
+    let z2 = z * z;
+    let mut r = z * (0.999866 - z2 * (0.3302995 - z2 * 0.180141));
+    if ay > ax {
+        r = FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = PI - r;
+    }
+    if y < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+/// Surface-conforming, smooth-contour waist-seam host assignment for `Vanilla Skin (Hybrid)`:
 /// - Detail (genitalia internals) triangles go strictly to `detail_ci`.
 /// - Far above (`cz > waist_z + 0.06`) -> `upper_ci`; far below (`cz < waist_z - 0.06`) -> `lower_ci`.
-/// - Inside the 12 cm waist overlap band (`[waist_z - 0.06 .. waist_z + 0.06]`): assigns each
-///   triangle to whichever clean filtered vanilla surface (`upper_grid` vs `lower_grid`) is
-///   physically closer to the triangle centroid! Because Rockstar's upper-body waist hem is slanted
-///   (lower in front, higher in back), this eliminates boundary-clamping vertical stretching on the
-///   lower back while keeping a crisp, zero-stretch transition all 360° around the waist.
+/// - Inside the 12 cm waist overlap band (`[waist_z - 0.06 .. waist_z + 0.06]`):
+///   1. Measures `d2_upper` vs `d2_lower` to find the natural slanted Rockstar waist hem (lower in
+///      front, higher on lower back — zero vertical clamping/stretching!).
+///   2. Fits a smooth 36-bin circular `z_cut(theta)` curve around the torso AND runs a 2-pass
+///      edge-adjacency majority filter so NO isolated/checkerboard triangles alternate along the
+///      waist boundary (eliminating faint stepped triangles!).
 pub fn assign_vanilla_hybrid_waist_surface(
     pos_bind: &[[f32; 3]],
     nrm_bind: &[[f32; 3]],
@@ -826,6 +871,7 @@ pub fn assign_vanilla_hybrid_waist_surface(
 ) -> Vec<usize> {
     let tri_count = indices.len() / 3;
     let mut tri_host = vec![upper_ci; tri_count];
+    let mut band_tris: Vec<(usize, [f32; 3], bool)> = Vec::new();
     for (ti, tri) in indices.chunks_exact(3).enumerate() {
         if detail_tri_flags.get(ti).copied().unwrap_or(false) {
             if let Some(dci) = detail_ci {
@@ -853,7 +899,133 @@ pub fn assign_vanilla_hybrid_waist_surface(
             let fnrm = if nl > 1e-4 { [nr[0] / nl, nr[1] / nl, nr[2] / nl] } else { [0.0; 3] };
             let du = upper_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
             let dl = lower_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
-            tri_host[ti] = if du <= dl { upper_ci } else { lower_ci };
+            let is_upper = du <= dl;
+            tri_host[ti] = if is_upper { upper_ci } else { lower_ci };
+            band_tris.push((ti, c, is_upper));
+        }
+    }
+
+    // Smooth 36-bin circular `z_cut(theta)` curve when enough waist-band triangles exist:
+    // eliminates sawtooth/checkerboard `du <= dl` jitter while preserving the exact slanted hem!
+    if band_tris.len() >= 16 {
+        const BINS: usize = 36;
+        let mut min_u = [f32::MAX; BINS];
+        let mut max_l = [f32::MIN; BINS];
+        let angle_bin = |cx: f32, cy: f32| -> usize {
+            let a = fast_atan2(cy, cx) + core::f32::consts::PI; // [0, 2*PI]
+            let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
+            (f as usize).min(BINS - 1)
+        };
+        for &(_, c, is_u) in &band_tris {
+            let b = angle_bin(c[0], c[1]);
+            if is_u {
+                min_u[b] = min_u[b].min(c[2]);
+            } else {
+                max_l[b] = max_l[b].max(c[2]);
+            }
+        }
+        let mut z_cut = [waist_z; BINS];
+        let mut valid = [false; BINS];
+        for b in 0..BINS {
+            match (min_u[b] < f32::MAX, max_l[b] > f32::MIN) {
+                (true, true) => {
+                    z_cut[b] = 0.5 * (min_u[b] + max_l[b]);
+                    valid[b] = true;
+                }
+                (true, false) => {
+                    z_cut[b] = min_u[b] - 0.005;
+                    valid[b] = true;
+                }
+                (false, true) => {
+                    z_cut[b] = max_l[b] + 0.005;
+                    valid[b] = true;
+                }
+                (false, false) => {}
+            }
+        }
+        // Fill empty bins from nearest valid neighbor, then apply 2 passes of circular 3-tap smoothing.
+        for b in 0..BINS {
+            if !valid[b] {
+                for step in 1..BINS {
+                    let p = (b + BINS - step) % BINS;
+                    let q = (b + step) % BINS;
+                    if valid[p] {
+                        z_cut[b] = z_cut[p];
+                        break;
+                    }
+                    if valid[q] {
+                        z_cut[b] = z_cut[q];
+                        break;
+                    }
+                }
+            }
+        }
+        for _ in 0..2 {
+            let prev = z_cut;
+            for b in 0..BINS {
+                let bl = (b + BINS - 1) % BINS;
+                let br = (b + 1) % BINS;
+                z_cut[b] = 0.25 * prev[bl] + 0.50 * prev[b] + 0.25 * prev[br];
+            }
+        }
+        for &(ti, c, _) in &band_tris {
+            let a = fast_atan2(c[1], c[0]) + core::f32::consts::PI;
+            let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
+            let b0 = (f as usize) % BINS;
+            let b1 = (b0 + 1) % BINS;
+            let frac = (f - (f as usize) as f32).clamp(0.0, 1.0);
+            let cut = z_cut[b0] * (1.0 - frac) + z_cut[b1] * frac;
+            tri_host[ti] = if c[2] >= cut { upper_ci } else { lower_ci };
+        }
+
+        // 2-pass edge-adjacency majority filter on waist-band triangles: flips any isolated
+        // stray triangle whose 2+ edge-sharing neighbors are all on the opposite waist host!
+        let mut edge_map: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for &(ti, _, _) in &band_tris {
+            let base = ti * 3;
+            let v = [indices[base], indices[base + 1], indices[base + 2]];
+            for e in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+                let key = if e.0 < e.1 { (e.0, e.1) } else { (e.1, e.0) };
+                edge_map.entry(key).or_default().push(ti);
+            }
+        }
+        for _ in 0..2 {
+            let mut flips: Vec<(usize, usize)> = Vec::new();
+            for &(ti, _, _) in &band_tris {
+                let cur = tri_host[ti];
+                if cur != upper_ci && cur != lower_ci {
+                    continue;
+                }
+                let opp = if cur == upper_ci { lower_ci } else { upper_ci };
+                let base = ti * 3;
+                let v = [indices[base], indices[base + 1], indices[base + 2]];
+                let mut same_n = 0usize;
+                let mut opp_n = 0usize;
+                for e in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+                    let key = if e.0 < e.1 { (e.0, e.1) } else { (e.1, e.0) };
+                    if let Some(adj) = edge_map.get(&key) {
+                        for &nti in adj {
+                            if nti == ti {
+                                continue;
+                            }
+                            if tri_host[nti] == cur {
+                                same_n += 1;
+                            } else if tri_host[nti] == opp {
+                                opp_n += 1;
+                            }
+                        }
+                    }
+                }
+                if opp_n >= 2 && same_n == 0 {
+                    flips.push((ti, opp));
+                }
+            }
+            if flips.is_empty() {
+                break;
+            }
+            for (ti, new_h) in flips {
+                tri_host[ti] = new_h;
+            }
         }
     }
     tri_host
@@ -2249,30 +2421,32 @@ mod tests {
     }
 
     #[test]
-    fn masks_bin_excludes_anterior_upper_pubis_mound_keeping_crotch_internals() {
-        // Two geograft triangles:
-        // Tri 0: crotch floor / labia cleft (z = -0.17, y = -0.06) -> MUST stay detail (true)!
-        // Tri 1: front pubis mound (z = -0.11 = geo_z_min + 6cm, y = -0.11 = geo_y_min) -> MUST be vanilla (false)!
-        // Tri 2: internal vaginal canal (z = -0.12, y = -0.02 = geo_y_min + 9cm) -> MUST stay detail (true)!
+    fn masks_bin_excludes_pubis_and_outer_labia_majora_keeping_inner_cleft_and_canal() {
+        // 4 geograft triangles:
+        // Tri 0: inner vulva cleft / labia minora (x=0.0, z=-0.17, y=-0.06) -> detail (true)!
+        // Tri 1: front pubis mound (x=0.0, z=-0.11, y=-0.11) -> vanilla (false)!
+        // Tri 2: internal vaginal canal (x=0.015, z=-0.12, y=-0.02) -> detail (true)!
+        // Tri 3: outer labia majora / glute wing (x=0.028, z=-0.16, y=-0.05) -> vanilla (false)!
         let pos = [
-            [-0.01, -0.06, -0.17], [0.01, -0.06, -0.17], [0.0, -0.05, -0.16],
-            [-0.01, -0.11, -0.11], [0.01, -0.11, -0.11], [0.0, -0.11, -0.10],
-            [-0.01, -0.02, -0.12], [0.01, -0.02, -0.12], [0.0, -0.01, -0.11],
+            [-0.004, -0.06, -0.17], [0.004, -0.06, -0.17], [0.0, -0.05, -0.16],
+            [-0.004, -0.11, -0.11], [0.004, -0.11, -0.11], [0.0, -0.11, -0.10],
+            [0.012, -0.02, -0.12], [0.018, -0.02, -0.12], [0.015, -0.01, -0.11],
+            [0.025, -0.05, -0.16], [0.032, -0.05, -0.16], [0.028, -0.04, -0.15],
         ];
-        let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8];
-        let gflags = [true; 9];
+        let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let gflags = [true; 12];
         let mats = [String::from("vam2gta6_skin_pbr")];
         let (flags, src) = partition_detail_triangles_with_masks(
             &pos,
             &idx,
-            &[0, 0, 0],
+            &[0, 0, 0, 0],
             &mats,
             &[],
             Some(&gflags),
             [0.0, 0.0, -0.05],
         );
         assert_eq!(src, "masks_bin");
-        assert_eq!(flags, vec![true, false, true], "pubis mound tri 1 must stay vanilla skin");
+        assert_eq!(flags, vec![true, false, true, false], "pubis (1) and outer labia/wing (3) must stay vanilla skin");
     }
 
     #[test]
