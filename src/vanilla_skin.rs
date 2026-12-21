@@ -1,0 +1,476 @@
+//! Vanilla Skin (Hybrid) Mode for Body Packs (`#![no_std]` + `alloc`).
+//!
+//! Lets users toggle between:
+//! - `SkinMode::Vam` (existing default — VaM external textures with calibrated head tone, 100% untouched)
+//! - `SkinMode::VanillaHybrid`:
+//!   1. Samples the live ped's untouched vanilla body components (`comp[6]` upper body, `comp[4]`
+//!      lower body/legs, `comp[5]` feet) BEFORE replacing them, decoding their exact RAGE9 `ch0`
+//!      positions and `ch28` `UV0` (`fmt=38` SNORM16 * `uv_scale`, `fmt=16` f32x2, or packed dual-UV).
+//!   2. Partitions the VaM body mesh into **main-body skin triangles** (routed to their nearest
+//!      vanilla host component with per-triangle chart-consistent UV projection & automatic UV-seam
+//!      vertex splitting, keeping that host component's live vanilla `DiffuseTex`/`BumpTex`/`SpecTex`/
+//!      game overlays 100% untouched!) and **non-vanilla detail triangles** (genitals/nipples/areolas,
+//!      routed onto a dedicated VaM-textured host component).
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Selectable Body Pack skin source mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SkinMode {
+    /// Existing VaM external diffuse/spec/micro-pores pipeline (default, 100% untouched).
+    Vam = 0,
+    /// Main body reuses the ped's live vanilla skin/overlays via chart-consistent UV projection;
+    /// non-vanilla detail zones (genitals/nipples) keep VaM's texture on a dedicated host slot.
+    VanillaHybrid = 1,
+}
+
+impl SkinMode {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::VanillaHybrid,
+            _ => Self::Vam,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vam" | "vam_skin" | "custom" => Some(Self::Vam),
+            "vanilla" | "vanilla_hybrid" | "hybrid" | "vanilla_skin" => Some(Self::VanillaHybrid),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vam => "VaM Skin",
+            Self::VanillaHybrid => "Vanilla Skin (Hybrid)",
+        }
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Vam => Self::VanillaHybrid,
+            Self::VanillaHybrid => Self::Vam,
+        }
+    }
+}
+
+pub static SKIN_MODE: AtomicU8 = AtomicU8::new(SkinMode::Vam as u8);
+
+#[inline]
+pub fn current_skin_mode() -> SkinMode {
+    SkinMode::from_u8(SKIN_MODE.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub fn set_skin_mode(mode: SkinMode) {
+    SKIN_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn cycle_skin_mode() -> SkinMode {
+    let next = current_skin_mode().next();
+    set_skin_mode(next);
+    next
+}
+
+/// One sampled vertex from a live vanilla RAGE9 ped body component (`comp[6]`/`comp[4]`/`comp[5]`).
+#[derive(Clone, Copy, Debug)]
+pub struct VanillaUvSample {
+    /// Bind-space position `[x, y, z]` (`[v[2], v[1], v[0]]` from vertex space).
+    pub pos: [f32; 3],
+    /// Decoded `UV0` (`ch28`) coordinate on that vanilla component's live `DiffuseTex`.
+    pub uv: [f32; 2],
+}
+
+/// Decodes one RAGE9 `ch28` (`UV0`) coordinate from raw channel bytes (exact inverse of
+/// `viper::native_mesh::build_native_vb` at `fmt=38/stride=4`, `fmt=16/stride=8`, or packed dual-UV).
+#[inline]
+pub fn decode_rage9_uv0_bytes(bytes: &[u8], fmt28: u8, st28: u8, uv_scale: f32) -> Option<[f32; 2]> {
+    let scale = if uv_scale.is_finite() && uv_scale > 1e-6 { uv_scale } else { 1.0 };
+    match (fmt28, st28) {
+        (38, 4) if bytes.len() >= 4 => {
+            let u = i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32767.0 * scale;
+            let v = i16::from_le_bytes([bytes[2], bytes[3]]) as f32 / 32767.0 * scale;
+            (u.is_finite() && v.is_finite()).then_some([u, v])
+        }
+        (16, 8) if bytes.len() >= 8 => {
+            let u = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let v = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            (u.is_finite() && v.is_finite()).then_some([u, v])
+        }
+        (_, 8) if bytes.len() >= 4 => {
+            let u = i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32767.0 * scale;
+            let v = i16::from_le_bytes([bytes[2], bytes[3]]) as f32 / 32767.0 * scale;
+            (u.is_finite() && v.is_finite()).then_some([u, v])
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when a VaM material name identifies non-vanilla anatomical detail geometry
+/// (genitals, nipples/areolas, mouth/teeth/eyes/nails) that should keep VaM's texture instead of
+/// projecting onto the vanilla ped body UV atlas.
+pub fn is_detail_material_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "genital", "vagina", "vulva", "penis", "nipple", "areola", "pubic", "anus", "mouth",
+        "teeth", "tongue", "eye", "lash", "nail",
+    ];
+    KEYWORDS.iter().any(|k| low.contains(k))
+}
+
+/// Classifies each triangle of a VaM body mesh as `true` = non-vanilla detail (genitals/nipples,
+/// stays on VaM texture) or `false` = main body skin (projects onto vanilla ped skin).
+///
+/// Uses explicit material names first; if a merged single-material pack has no detail material
+/// names, falls back to a tight anatomical pelvic-crotch ellipsoid anchored at `pelvis_pos`.
+pub fn partition_detail_triangles(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    tri_mats: &[u16],
+    mat_names: &[String],
+    pelvis_pos: [f32; 3],
+) -> Vec<bool> {
+    let tri_count = indices.len() / 3;
+    let mut is_detail = vec![false; tri_count];
+    let mut by_mat = 0usize;
+    for ti in 0..tri_count {
+        if let Some(&mi) = tri_mats.get(ti) {
+            if let Some(name) = mat_names.get(mi as usize) {
+                if is_detail_material_name(name) {
+                    is_detail[ti] = true;
+                    by_mat += 1;
+                }
+            }
+        }
+    }
+    if by_mat > 0 {
+        return is_detail;
+    }
+    // Single-material fallback: tight pelvic-crotch genital zone under `SKEL_Pelvis`.
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= pos_bind.len() || i1 >= pos_bind.len() || i2 >= pos_bind.len() {
+            continue;
+        }
+        let c = [
+            (pos_bind[i0][0] + pos_bind[i1][0] + pos_bind[i2][0]) * (1.0 / 3.0),
+            (pos_bind[i0][1] + pos_bind[i1][1] + pos_bind[i2][1]) * (1.0 / 3.0),
+            (pos_bind[i0][2] + pos_bind[i1][2] + pos_bind[i2][2]) * (1.0 / 3.0),
+        ];
+        let dx = c[0] - pelvis_pos[0];
+        let dy = c[1] - pelvis_pos[1];
+        let dz = c[2] - pelvis_pos[2];
+        if dx.abs() < 0.068 && dy > -0.075 && dy < 0.095 && dz > -0.145 && dz < -0.015 {
+            is_detail[ti] = true;
+        }
+    }
+    is_detail
+}
+
+/// Fast 3D uniform spatial hash grid (`4 cm` cells) over one vanilla component's `(pos, uv)` cloud.
+pub struct VanillaSurfaceGrid {
+    samples: Vec<VanillaUvSample>,
+    cells: BTreeMap<[i32; 3], Vec<u32>>,
+}
+
+const GRID_CELL: f32 = 0.04;
+/// Maximum UV delta (`|du|` or `|dv|`) allowed within a single chart for per-triangle projection.
+const CHART_UV_TOL: f32 = 0.18;
+/// UV difference threshold at which a shared mesh vertex is split cleanly along a vanilla UV seam.
+const SEAM_SPLIT_UV_TOL: f32 = 0.04;
+
+impl VanillaSurfaceGrid {
+    pub fn build(samples: Vec<VanillaUvSample>) -> Self {
+        let mut cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
+        for (i, s) in samples.iter().enumerate() {
+            let key = Self::cell_of(s.pos);
+            cells.entry(key).or_default().push(i as u32);
+        }
+        Self { samples, cells }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    #[inline]
+    fn cell_of(p: [f32; 3]) -> [i32; 3] {
+        let q = |v: f32| {
+            let f = v / GRID_CELL;
+            let i = f as i32;
+            if f < i as f32 { i - 1 } else { i }
+        };
+        [q(p[0]), q(p[1]), q(p[2])]
+    }
+
+    #[inline]
+    fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        dx * dx + dy * dy + dz * dz
+    }
+
+    /// Returns `(nearest_dist2, nearest_uv)` for `p` (searching rings `0..=3`, with linear fallback).
+    pub fn nearest(&self, p: [f32; 3]) -> Option<(f32, [f32; 2])> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let c = Self::cell_of(p);
+        let mut best_d2 = f32::MAX;
+        let mut best_uv = [0.0f32; 2];
+        for r in [1i32, 3] {
+            for gx in (c[0] - r)..=(c[0] + r) {
+                for gy in (c[1] - r)..=(c[1] + r) {
+                    for gz in (c[2] - r)..=(c[2] + r) {
+                        if let Some(list) = self.cells.get(&[gx, gy, gz]) {
+                            for &idx in list {
+                                let s = self.samples[idx as usize];
+                                let d2 = Self::dist2(p, s.pos);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_uv = s.uv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if best_d2 < f32::MAX {
+                return Some((best_d2, best_uv));
+            }
+        }
+        for s in &self.samples {
+            let d2 = Self::dist2(p, s.pos);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_uv = s.uv;
+            }
+        }
+        (best_d2 < f32::MAX).then_some((best_d2, best_uv))
+    }
+
+    /// Computes a chart-consistent IDW-interpolated UV for `p` restricted strictly to vanilla
+    /// samples within `CHART_UV_TOL` of `anchor_uv` (guaranteed never to jump across a UV seam!).
+    pub fn project_in_chart(&self, p: [f32; 3], anchor_uv: [f32; 2]) -> [f32; 2] {
+        let c = Self::cell_of(p);
+        let mut top: [(f32, [f32; 2]); 3] = [(f32::MAX, anchor_uv); 3];
+        let mut found = 0usize;
+        for r in [1i32, 2] {
+            for gx in (c[0] - r)..=(c[0] + r) {
+                for gy in (c[1] - r)..=(c[1] + r) {
+                    for gz in (c[2] - r)..=(c[2] + r) {
+                        if let Some(list) = self.cells.get(&[gx, gy, gz]) {
+                            for &idx in list {
+                                let s = self.samples[idx as usize];
+                                if (s.uv[0] - anchor_uv[0]).abs() > CHART_UV_TOL
+                                    || (s.uv[1] - anchor_uv[1]).abs() > CHART_UV_TOL
+                                {
+                                    continue;
+                                }
+                                let d2 = Self::dist2(p, s.pos);
+                                if d2 < top[2].0 {
+                                    top[2] = (d2, s.uv);
+                                    if top[2].0 < top[1].0 {
+                                        top.swap(1, 2);
+                                    }
+                                    if top[1].0 < top[0].0 {
+                                        top.swap(0, 1);
+                                    }
+                                    found = (found + 1).min(3);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found > 0 {
+                break;
+            }
+        }
+        if found == 0 {
+            return anchor_uv;
+        }
+        let mut wsum = 0.0f32;
+        let mut u = 0.0f32;
+        let mut v = 0.0f32;
+        for &(d2, uv) in &top[..found] {
+            let w = 1.0 / (d2 + 1e-6);
+            wsum += w;
+            u += uv[0] * w;
+            v += uv[1] * w;
+        }
+        if wsum > 0.0 {
+            [u / wsum, v / wsum]
+        } else {
+            anchor_uv
+        }
+    }
+}
+
+/// Output of per-triangle chart-consistent vanilla UV projection for one host component part.
+#[derive(Clone, Debug)]
+pub struct ProjectedPartMesh {
+    /// Original mesh vertex index for each emitted local vertex (seam vertices appear >= 2 times).
+    pub order: Vec<u32>,
+    /// Projected vanilla `UV0` for each emitted local vertex (1:1 with `order`).
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangle index buffer referencing `order` / `uvs`.
+    pub local_indices: Vec<u32>,
+    /// Number of vertices split cleanly along vanilla UV island seams.
+    pub seam_splits: usize,
+}
+
+/// Projects `tris` onto `grid` with per-triangle chart-consistent UVs and automatic UV-seam
+/// vertex splitting so ZERO triangles stretch across a vanilla UV cut!
+pub fn project_tris_onto_vanilla_grid(
+    tris: &[[u32; 3]],
+    flip: bool,
+    pos_bind: &[[f32; 3]],
+    grid: &VanillaSurfaceGrid,
+) -> ProjectedPartMesh {
+    let mut order: Vec<u32> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut local_indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+    // Maps `orig_v -> list of (local_id, uv)` so shared interior verts stay merged while verts
+    // straddling a vanilla UV seam split cleanly!
+    let mut vert_buckets: BTreeMap<u32, Vec<(u32, [f32; 2])>> = BTreeMap::new();
+    let mut seam_splits = 0usize;
+
+    for t in tris {
+        let tt = if flip { [t[0], t[2], t[1]] } else { *t };
+        let p0 = pos_bind[tt[0] as usize];
+        let p1 = pos_bind[tt[1] as usize];
+        let p2 = pos_bind[tt[2] as usize];
+        let centroid = [
+            (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+            (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+            (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+        ];
+        let anchor_uv = grid.nearest(centroid).map(|(_, uv)| uv).unwrap_or([0.5, 0.5]);
+        let corners = [p0, p1, p2];
+        for k in 0..3 {
+            let ov = tt[k];
+            let uv = grid.project_in_chart(corners[k], anchor_uv);
+            let bucket = vert_buckets.entry(ov).or_default();
+            let existing = bucket.iter().find(|&&(_, buv)| {
+                (buv[0] - uv[0]).abs() <= SEAM_SPLIT_UV_TOL
+                    && (buv[1] - uv[1]).abs() <= SEAM_SPLIT_UV_TOL
+            });
+            let local_id = if let Some(&(id, _)) = existing {
+                id
+            } else {
+                if !bucket.is_empty() {
+                    seam_splits += 1;
+                }
+                let id = order.len() as u32;
+                order.push(ov);
+                uvs.push(uv);
+                bucket.push((id, uv));
+                id
+            };
+            local_indices.push(local_id);
+        }
+    }
+
+    ProjectedPartMesh {
+        order,
+        uvs,
+        local_indices,
+        seam_splits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rage9_uv0_inverts_snorm16_and_f32_formats() {
+        let uv_scale = 2.0f32;
+        let u_enc = ((0.75 / uv_scale) * 32767.0) as i16;
+        let v_enc = ((0.25 / uv_scale) * 32767.0) as i16;
+        let mut raw4 = [0u8; 4];
+        raw4[0..2].copy_from_slice(&u_enc.to_le_bytes());
+        raw4[2..4].copy_from_slice(&v_enc.to_le_bytes());
+        let uv = decode_rage9_uv0_bytes(&raw4, 38, 4, uv_scale).unwrap();
+        assert!((uv[0] - 0.75).abs() < 1e-3 && (uv[1] - 0.25).abs() < 1e-3);
+
+        let mut raw8 = [0u8; 8];
+        raw8[0..4].copy_from_slice(&0.42f32.to_le_bytes());
+        raw8[4..8].copy_from_slice(&0.88f32.to_le_bytes());
+        let uv2 = decode_rage9_uv0_bytes(&raw8, 16, 8, 1.0).unwrap();
+        assert!((uv2[0] - 0.42).abs() < 1e-5 && (uv2[1] - 0.88).abs() < 1e-5);
+    }
+
+    #[test]
+    fn partition_identifies_genital_and_nipple_materials_and_crotch_fallback() {
+        let pos = [
+            [0.0, 0.0, 0.30], // torso
+            [0.1, 0.0, 0.30],
+            [0.0, 0.1, 0.30],
+            [0.0, 0.01, -0.06], // crotch under pelvis (0,0,0)
+            [0.02, 0.01, -0.06],
+            [0.0, 0.03, -0.08],
+        ];
+        let idx = [0u32, 1, 2, 3, 4, 5];
+        // Material-name mode:
+        let mats = [String::from("TorsoSkin"), String::from("Genitals")];
+        let res = partition_detail_triangles(&pos, &idx, &[0, 1], &mats, [0.0, 0.0, 0.0]);
+        assert_eq!(res, vec![false, true]);
+        // Single-material spatial fallback:
+        let single = [String::from("Body")];
+        let res2 = partition_detail_triangles(&pos, &idx, &[0, 0], &single, [0.0, 0.0, 0.0]);
+        assert_eq!(res2, vec![false, true]);
+    }
+
+    #[test]
+    fn chart_consistent_projection_splits_uv_seam_with_zero_stretched_triangles() {
+        // Two vanilla UV charts meeting along x=0:
+        // Left side (x < 0): u ~ 0.05..0.10
+        // Right side (x > 0): u ~ 0.90..0.95 (opposite edge of atlas!)
+        let mut samples = Vec::new();
+        for iy in 0..5 {
+            let y = iy as f32 * 0.02;
+            samples.push(VanillaUvSample { pos: [-0.03, y, 0.0], uv: [0.05, 0.5] });
+            samples.push(VanillaUvSample { pos: [-0.005, y, 0.0], uv: [0.09, 0.5] });
+            samples.push(VanillaUvSample { pos: [0.005, y, 0.0], uv: [0.91, 0.5] });
+            samples.push(VanillaUvSample { pos: [0.03, y, 0.0], uv: [0.95, 0.5] });
+        }
+        let grid = VanillaSurfaceGrid::build(samples);
+        // Two VaM triangles sharing seam vertices v1=(0,0,0) and v2=(0,0.04,0):
+        // Tri 0 lies on left (x < 0), Tri 1 lies on right (x > 0).
+        let pos_bind = [
+            [-0.03, 0.02, 0.0], // v0 (left)
+            [0.0, 0.0, 0.0],    // v1 (seam!)
+            [0.0, 0.04, 0.0],   // v2 (seam!)
+            [0.03, 0.02, 0.0],  // v3 (right)
+        ];
+        let tris = [[0u32, 1, 2], [1, 3, 2]];
+        let proj = project_tris_onto_vanilla_grid(&tris, false, &pos_bind, &grid);
+        // Both shared seam vertices v1 and v2 MUST split cleanly!
+        assert_eq!(proj.seam_splits, 2, "expected 2 seam splits, got {}", proj.seam_splits);
+        // Verify ZERO triangles stretch across the u=0.09..0.91 UV cut!
+        for t in proj.local_indices.chunks_exact(3) {
+            let u0 = proj.uvs[t[0] as usize][0];
+            let u1 = proj.uvs[t[1] as usize][0];
+            let u2 = proj.uvs[t[2] as usize][0];
+            let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
+            assert!(span < 0.20, "stretched triangle across UV seam: u=({u0},{u1},{u2})");
+        }
+    }
+}

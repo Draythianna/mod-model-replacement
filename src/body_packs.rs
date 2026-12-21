@@ -5675,7 +5675,144 @@ fn install_pack_on_ped(
         worst_cost: f32,
         stock_worst_cost: f32,
         top_bones: Vec<String>,
+        is_vanilla_skin: bool,
+        seam_splits: usize,
     }
+
+    // Optional `Vanilla Skin (Hybrid)` mode: sample each vanilla skin host component's untouched
+    // `ch0` positions + `ch28` `UV0` BEFORE replacing them, and partition non-vanilla detail
+    // triangles (genitals/nipples) onto a dedicated VaM-textured host slot.
+    let skin_mode = crate::vanilla_skin::current_skin_mode();
+    let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
+        (0..cands.len()).map(|_| None).collect();
+    let mut detail_tri_flags: Vec<bool> = Vec::new();
+    let mut detail_ci: Option<usize> = None;
+    let mut vanilla_hybrid_active = false;
+    if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
+        let mut grid_count = 0usize;
+        let mut total_samples = 0usize;
+        for (ci, cand) in cands.iter().enumerate() {
+            if !cand.has_skin || !plausible(cand.gd.vb_gpu_addr) {
+                continue;
+            }
+            let Some(tpl) = (unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb) }) else {
+                continue;
+            };
+            let st28 = tpl.strides[28];
+            let fmt28 = tpl.formats[28];
+            if st28 != 4 && st28 != 8 {
+                continue;
+            }
+            let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+            let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
+            let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
+            let vn = vc.min(32768);
+            if vn == 0
+                || !readable(cand.gd.vb_gpu_addr, off0 + vn * 8)
+                || !readable(cand.gd.vb_gpu_addr, off28 + vn * (st28 as usize))
+            {
+                continue;
+            }
+            let uv_scale = f32::from_bits(tpl.header_u32[31]);
+            let mut samples = Vec::with_capacity(vn);
+            for vi in 0..vn {
+                let v = viper::native_mesh::decode_position(cand.gd.vb_gpu_addr, off0, vi);
+                if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                    continue;
+                }
+                let bp = [v[2], v[1], v[0]];
+                let uv_addr = cand.gd.vb_gpu_addr + off28 + vi * (st28 as usize);
+                let uv = if st28 == 4 {
+                    try_read::<[u8; 4]>(uv_addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt28, st28, uv_scale))
+                } else {
+                    try_read::<[u8; 8]>(uv_addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt28, st28, uv_scale))
+                };
+                if let Some(uv) = uv {
+                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, uv });
+                }
+            }
+            if samples.len() >= 16 {
+                total_samples += samples.len();
+                vanilla_grids[ci] = Some(crate::vanilla_skin::VanillaSurfaceGrid::build(samples));
+                grid_count += 1;
+            }
+        }
+        if grid_count > 0 {
+            let mat_names: Vec<String> = asset.materials.iter().map(|m| m.name.clone()).collect();
+            let pelvis_pos = pelvis_bi
+                .and_then(|bi| binds.get(bi as usize).copied().flatten())
+                .unwrap_or([0.0, 0.0, 0.0]);
+            detail_tri_flags = crate::vanilla_skin::partition_detail_triangles(
+                &pos_bind,
+                &work_indices,
+                &asset.triangle_materials,
+                &mat_names,
+                pelvis_pos,
+            );
+            let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
+            if detail_cnt > 0 && cands.len() >= 2 {
+                // Dedicate the smallest-room host (e.g. `comp[5]`) to VaM detail triangles so main
+                // body hosts (`comp[6]`/`comp[4]`) stay 100% on live vanilla skin textures!
+                detail_ci = cands
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| *ci > 0)
+                    .min_by_key(|(_, c)| c.room.0)
+                    .map(|(ci, _)| ci);
+            }
+            vanilla_hybrid_active = true;
+            viper::log!(
+                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, detail_host={:?}",
+                detail_ci.map(|ci| cands[ci].idx),
+            );
+        }
+    }
+
+    let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
+        let mut left = budget.to_vec();
+        let mut tri_host = vec![0usize; tri_count];
+        for (ti, tri) in work_indices.chunks_exact(3).enumerate() {
+            if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+                if let Some(dci) = detail_ci {
+                    if left[dci] > 0 {
+                        tri_host[ti] = dci;
+                        left[dci] -= 1;
+                        continue;
+                    }
+                }
+            }
+            let p0 = pos_bind[tri[0] as usize];
+            let p1 = pos_bind[tri[1] as usize];
+            let p2 = pos_bind[tri[2] as usize];
+            let c = [
+                (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+                (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+                (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+            ];
+            let mut best_ci: Option<(usize, f32)> = None;
+            for (ci, gopt) in vanilla_grids.iter().enumerate() {
+                if left[ci] == 0 || Some(ci) == detail_ci {
+                    continue;
+                }
+                if let Some(grid) = gopt {
+                    if let Some((d2, _)) = grid.nearest(c) {
+                        if best_ci.is_none_or(|(_, bd)| d2 < bd) {
+                            best_ci = Some((ci, d2));
+                        }
+                    }
+                }
+            }
+            let chosen = best_ci
+                .map(|(ci, _)| ci)
+                .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0 && Some(ci) != detail_ci))
+                .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0))?;
+            tri_host[ti] = chosen;
+            left[chosen] -= 1;
+        }
+        Some(tri_host)
+    };
 
     let mpt = md_per_tri(asset);
     let vpt = n as f32 / tri_count.max(1) as f32;
@@ -5686,7 +5823,12 @@ fn install_pack_on_ped(
 
     for _attempt in 0..8 {
         let budget = budgets(&cands, mpt, vpt, &scale);
-        let Some(tri_host) = assign_groups_priority(&budget) else {
+        let assigned = if vanilla_hybrid_active {
+            assign_vanilla_hybrid(&budget)
+        } else {
+            assign_groups_priority(&budget)
+        };
+        let Some(tri_host) = assigned else {
             last_overflow_reason = format!(
                 "tri budget sum {} < {} tris across {} host(s)",
                 budget.iter().sum::<usize>(),
@@ -5712,19 +5854,31 @@ fn install_pack_on_ped(
             if tris.is_empty() {
                 continue;
             }
-            let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-            let mut order: Vec<u32> = Vec::new();
-            let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
-            for t in &tris {
-                let tt = if flip { [t[0], t[2], t[1]] } else { *t };
-                for v in tt {
-                    let id = *remap.entry(v).or_insert_with(|| {
-                        order.push(v);
-                        (order.len() - 1) as u32
-                    });
-                    local_idx.push(id);
+            let is_vanilla_part = vanilla_hybrid_active
+                && Some(ci) != detail_ci
+                && vanilla_grids.get(ci).and_then(|g| g.as_ref()).is_some();
+            let (order, projected_uvs, local_idx, seam_splits) = if is_vanilla_part {
+                let grid = vanilla_grids[ci].as_ref().unwrap();
+                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid(
+                    &tris, flip, &pos_bind, grid,
+                );
+                (proj.order, Some(proj.uvs), proj.local_indices, proj.seam_splits)
+            } else {
+                let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+                let mut order: Vec<u32> = Vec::new();
+                let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+                for t in &tris {
+                    let tt = if flip { [t[0], t[2], t[1]] } else { *t };
+                    for v in tt {
+                        let id = *remap.entry(v).or_insert_with(|| {
+                            order.push(v);
+                            (order.len() - 1) as u32
+                        });
+                        local_idx.push(id);
+                    }
                 }
-            }
+                (order, None, local_idx, 0usize)
+            };
             if order.len() > 65535 {
                 scale[ci] *= (60000.0 / order.len() as f32).clamp(0.4, 0.85);
                 overflow = true;
@@ -5834,10 +5988,14 @@ fn install_pack_on_ped(
             let sub = |i: &u32| *i as usize;
             let p_vs: Vec<[f32; 3]> = order.iter().map(|i| vs[sub(i)]).collect();
             let p_n: Vec<[f32; 3]> = order.iter().map(|i| nvs[sub(i)]).collect();
-            let p_uv: Vec<[f32; 2]> = order
-                .iter()
-                .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
-                .collect();
+            let p_uv: Vec<[f32; 2]> = if let Some(puv) = projected_uvs {
+                puv
+            } else {
+                order
+                    .iter()
+                    .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
+                    .collect()
+            };
             let p_col: Vec<[u8; 4]> = order
                 .iter()
                 .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
@@ -5898,6 +6056,8 @@ fn install_pack_on_ped(
                 worst_cost,
                 stock_worst_cost: stock_wc,
                 top_bones,
+                is_vanilla_skin: is_vanilla_part,
+                seam_splits,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -6326,10 +6486,20 @@ fn install_pack_on_ped(
         hosts_used.push(cand.idx);
         swapped_verts += b.order_len;
         swapped_tris += b.tris;
-        for &sg in &cand.sgs {
-            if !sgs_all.contains(&sg) {
-                sgs_all.push(sg);
+        if !b.is_vanilla_skin {
+            for &sg in &cand.sgs {
+                if !sgs_all.contains(&sg) {
+                    sgs_all.push(sg);
+                }
             }
+        } else {
+            viper::log!(
+                "body_packs:   comp[{}] keeping live vanilla skin & overlays untouched ({}v/{}t, uv_seam_splits={})",
+                cand.idx,
+                b.order_len,
+                b.tris,
+                b.seam_splits,
+            );
         }
     }
 
@@ -6559,6 +6729,7 @@ fn install_pack_on_ped(
         let cloned_idx = cloned_drws.iter().position(|c| c.comp_idx == cand.idx);
         let cloned_drw_ptr = cloned_idx.map(|ci| cloned_drws[ci].drw_ptr()).unwrap_or(0);
         let mut borrowed = false;
+        if !b.is_vanilla_skin {
         if let Some(l) = lender {
             if body_pack_should_borrow(
                 cand.idx,
@@ -6613,6 +6784,7 @@ fn install_pack_on_ped(
                 }
                 borrowed = true;
             }
+        }
         }
         if !borrowed {
             // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` (target_sg = 0) and clear
@@ -6742,6 +6914,9 @@ fn install_pack_on_ped(
         // body tattoo overlays ("J"/"Tomas"), thigh comp[6]/comp[4] shading seams, and clothing
         // cutout masks never bleed onto custom UV body packs, while keeping head-matched lighting!
         for b in &built_parts {
+            if b.is_vanilla_skin {
+                continue;
+            }
             let cand = &cands[b.ci];
             if cand.idx != head_ci && cand.st20 == 4 && cand.has_skin {
                 if let Some(slot) = pack_mat_targets
@@ -7923,6 +8098,10 @@ fn tick_swap_textures(
         let spec_ptr = if want_debug_uv || no_spec { n_zero } else { aux(loaded.tex_spec) };
 
         let sgs = swap.host_sgs.clone();
+    if sgs.is_empty() {
+        swap.tex_bound = true;
+        return;
+    }
         let mut total = 0usize;
         for sg in sgs {
             total += bind_all_pack_textures_on_sg(
@@ -8274,6 +8453,27 @@ impl BodyPackManager {
         let next = self.debug_overlay.next();
         self.debug_overlay = next;
         viper::log!("body_packs: debug_overlay -> {}", next.label());
+        next
+    }
+
+    /// Switches `Skin Source Mode` (`VaM Skin` <-> `Vanilla Skin (Hybrid)`) and immediately
+    /// restores any active swap so the next tick cleanly re-installs in the new mode.
+    pub fn set_skin_mode_and_reapply(&mut self, mode: crate::vanilla_skin::SkinMode) {
+        crate::vanilla_skin::set_skin_mode(mode);
+        viper::log!("body_packs: skin_mode -> {}", mode.label());
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(mut swap) = slot.swap.take() {
+                swap.restore_for_ped(None);
+            }
+            slot.watchdog.last_sig = 0;
+        }
+    }
+
+    /// Cycles `Skin Source Mode` (`VaM Skin` <-> `Vanilla Skin (Hybrid)`) and immediately triggers
+    /// a clean re-apply of any active Body Pack so the new mode takes effect live with zero leaks.
+    pub fn cycle_skin_mode(&mut self) -> crate::vanilla_skin::SkinMode {
+        let next = crate::vanilla_skin::current_skin_mode().next();
+        self.set_skin_mode_and_reapply(next);
         next
     }
 

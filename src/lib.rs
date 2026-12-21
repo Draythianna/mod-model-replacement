@@ -79,6 +79,7 @@ mod studio_mouse;
 mod studio_ui;
 mod tex_atlas;
 mod tex_decode;
+mod vanilla_skin;
 
 /// Times one step of the frame callback into phase `$i` (`live_ptrs::PHASE_US`).
 macro_rules! ph {
@@ -103,7 +104,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.34";
+pub const MOD_VERSION: &str = "0.4.3-beta.35";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -4992,6 +4993,14 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             body_packs::set_tex_debug(None, None);
         }
     }
+    if let Some(raw_mode) = get("bp_skin_mode") {
+        let raw_mode = raw_mode.trim().trim_matches('"');
+        if let Some(sm) = vanilla_skin::SkinMode::from_name(raw_mode) {
+            if sm != vanilla_skin::current_skin_mode() {
+                s.body_packs.set_skin_mode_and_reapply(sm);
+            }
+        }
+    }
     if let Some(raw_tone) = get("bp_skin_tone") {
         let raw_tone = raw_tone.trim().trim_matches('"');
         if let Some(preset) = body_packs::SkinTonePreset::from_name(raw_tone) {
@@ -6493,6 +6502,9 @@ impl ReplaceMenu {
             Row::action("Log Current Skin Tone")
                 .detail("Save to log")
                 .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
+            Row::action("Skin Source Mode")
+                .detail(vanilla_skin::current_skin_mode().label())
+                .description("Switch between VaM Skin (external VaM textures + calibrated tone, default) and Vanilla Skin (Hybrid) (reuses Lucia's/ped's live vanilla skin + overlays on body, VaM textures on detail zones)."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -7447,8 +7459,12 @@ impl ReplaceMenu {
                         ));
                         return Ok(());
                     }
-                    r if r >= 15 => {
-                        let idx = r - 15;
+                    15 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    }
+                    r if r >= 16 => {
+                        let idx = r - 16;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -7473,6 +7489,13 @@ impl ReplaceMenu {
                     if let Some(p) = menu.page_mut() {
                         *p = self.body_packs_page();
                         p.select(8);
+                    }
+                } else if sel == 15 {
+                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_packs_page();
+                        p.select(15);
                     }
                 } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
                     let steps = self.studio_side.step(right, g.now_ms(), 1.0);
