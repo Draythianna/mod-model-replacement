@@ -5589,7 +5589,7 @@ fn install_pack_on_ped(
     // `pack_normal_frame` documents and the Appearance Menu's working encoder does). Swapping the
     // normals' X/Z like the positions tipped every face's lighting sideways.
     let n = pos_bind.len();
-    let nvs: Vec<[f32; 3]> = norm_bind;
+    let mut nvs: Vec<[f32; 3]> = norm_bind;
     let mut wsorted: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(n);
     for i in 0..n {
         let w = skin_weights[i];
@@ -5978,7 +5978,7 @@ fn install_pack_on_ped(
     // (preserving crisp original `nvs` for GPU lighting): blends steep 3D nipple-nub and
     // downward-facing inframammary crease normals into the surrounding chest contour so
     // barycentric projection walks smoothly across the under-breast crease with zero stretching!
-    let macro_nvs: Vec<[f32; 3]> = if vanilla_hybrid_active {
+    let mut macro_nvs: Vec<[f32; 3]> = if vanilla_hybrid_active {
         crate::vanilla_skin::smooth_macro_normals(&work_indices, &nvs, 4)
     } else {
         Vec::new()
@@ -6059,7 +6059,50 @@ fn install_pack_on_ped(
         .and_then(|bi| binds.get(bi as usize).copied().flatten())
         .unwrap_or([0.0, 0.0, 0.0]);
 
+    // Exact 1D curve triangle clipping along the 360° slanted waist contour: splits straddling
+    // triangles watertightly into 1+2 sub-triangles with interpolated positions, normals, UVs, and
+    // top-4 bone weights so ZERO jagged sawtooth triangles remain along the waistline!
+    let preclipped_waist_host: Option<Vec<usize>> = if let Some((uci, lci, waist_z)) = cloned_waist_split {
+        let u_donor = host_vanilla_donor[uci].unwrap_or(uci);
+        let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+        if let (Some(ugrid), Some(lgrid)) = (
+            vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
+            vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
+        ) {
+            let (hosts, added_v, clipped_t) = crate::vanilla_skin::clip_waist_curve_and_assign(
+                &mut pos_bind,
+                &mut nvs,
+                &mut macro_nvs,
+                &mut uvs,
+                &mut wsorted,
+                &mut work_indices,
+                &mut detail_tri_flags,
+                detail_ci,
+                uci,
+                lci,
+                waist_z,
+                ugrid,
+                lgrid,
+            );
+            viper::log!(
+                "body_packs: Vanilla Skin waist curve clip: +{added_v}v / {clipped_t} straddling tri(s) split smoothly along 360° contour (total {}v/{}t)",
+                pos_bind.len(),
+                work_indices.len() / 3,
+            );
+            Some(hosts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let n = pos_bind.len();
+    let tri_count = work_indices.len() / 3;
+
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
+        if let Some(ref pre) = preclipped_waist_host {
+            return Some(pre.clone());
+        }
         if let Some((uci, lci, waist_z)) = cloned_waist_split {
             let u_donor = host_vanilla_donor[uci].unwrap_or(uci);
             let l_donor = host_vanilla_donor[lci].unwrap_or(lci);

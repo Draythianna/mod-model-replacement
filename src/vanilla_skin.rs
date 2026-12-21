@@ -515,16 +515,22 @@ pub fn partition_detail_triangles_with_masks(
                         } else {
                             // Aggressive exterior check: check ALL 3 vertices (not just centroid!)
                             // so ZERO dark triangle tips can poke out onto the visible outer labia
-                            // majora lips or anus halo!
+                            // majora lips, anterior vulva tip, or anus halo!
                             let max_vert_ax = (pos_bind[i0][0] - geo_x_mid)
                                 .abs()
                                 .max((pos_bind[i1][0] - geo_x_mid).abs())
                                 .max((pos_bind[i2][0] - geo_x_mid).abs());
                             if in_rear_anus {
-                                if cz > geo_z_min + 0.040 || max_vert_ax > 0.0035 {
+                                if cz > geo_z_min + 0.026
+                                    || cy < geo_y_min + 0.098
+                                    || max_vert_ax > 0.0018
+                                {
                                     continue;
                                 }
-                            } else if cz < geo_z_min + 0.006 || max_vert_ax > 0.0045 {
+                            } else if cz < geo_z_min + 0.012
+                                || cy < geo_y_min + 0.048
+                                || max_vert_ax > 0.0025
+                            {
                                 continue;
                             }
                         }
@@ -1111,6 +1117,312 @@ pub fn assign_vanilla_hybrid_waist_surface(
         }
     }
     tri_host
+}
+
+/// Blends two top-4 bone-weight tuples `(weights, joints)` at parameter `t ∈ [0, 1]`, keeping the
+/// top 4 joint influences renormalized to sum = 1.0 (zero skinning seam across clipped edges!).
+#[inline]
+pub fn blend_top4_skin_weights(
+    a: ([f32; 4], [u16; 4]),
+    b: ([f32; 4], [u16; 4]),
+    t: f32,
+) -> ([f32; 4], [u16; 4]) {
+    let mut acc: [(u16, f32); 8] = [(0, 0.0); 8];
+    let mut len = 0usize;
+    let mut add = |j: u16, w: f32| {
+        if w <= 1e-6 {
+            return;
+        }
+        for slot in &mut acc[..len] {
+            if slot.0 == j {
+                slot.1 += w;
+                return;
+            }
+        }
+        if len < 8 {
+            acc[len] = (j, w);
+            len += 1;
+        }
+    };
+    let wa = 1.0 - t;
+    for k in 0..4 {
+        add(a.1[k], a.0[k] * wa);
+        add(b.1[k], b.0[k] * t);
+    }
+    acc[..len].sort_by(|x, y| y.1.total_cmp(&x.1));
+    let mut ws = [0.0f32; 4];
+    let mut js = [0u16; 4];
+    let mut sum = 0.0f32;
+    let take = len.min(4);
+    for k in 0..take {
+        js[k] = acc[k].0;
+        ws[k] = acc[k].1;
+        sum += acc[k].1;
+    }
+    if sum > 1e-6 {
+        let inv = 1.0 / sum;
+        for w in &mut ws[..take] {
+            *w *= inv;
+        }
+    } else {
+        ws[0] = 1.0;
+        js[0] = a.1[0];
+    }
+    (ws, js)
+}
+
+/// Exact 1D curve triangle clipping along the 6-pass circular-smoothed slanted waist contour
+/// `z = z_cut(theta)`!
+///
+/// Every waist-band triangle that straddles `z_cut(theta)` is split cleanly into 1 + 2 watertight
+/// sub-triangles sharing canonical edge-deduplicated split vertices with interpolated positions,
+/// unit normals, macro normals, UVs, and top-4 bone weights — eliminating 100% of jagged sawtooth
+/// triangles along the `comp[6]`/`comp[4]` waist seam!
+///
+/// Returns `(tri_host, split_verts_added, clipped_tri_count)`.
+pub fn clip_waist_curve_and_assign(
+    pos_bind: &mut Vec<[f32; 3]>,
+    nvs: &mut Vec<[f32; 3]>,
+    macro_nvs: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    wsorted: &mut Vec<([f32; 4], [u16; 4])>,
+    indices: &mut Vec<u32>,
+    detail_tri_flags: &mut Vec<bool>,
+    detail_ci: Option<usize>,
+    upper_ci: usize,
+    lower_ci: usize,
+    waist_z: f32,
+    upper_grid: &VanillaSurfaceGrid,
+    lower_grid: &VanillaSurfaceGrid,
+) -> (Vec<usize>, usize, usize) {
+    const BINS: usize = 36;
+    let tri_count = indices.len() / 3;
+    let mut min_u = [f32::MAX; BINS];
+    let mut max_l = [f32::MIN; BINS];
+    let mut band_cnt = 0usize;
+
+    let angle_bin = |cx: f32, cy: f32| -> usize {
+        let a = fast_atan2(cy, cx) + core::f32::consts::PI;
+        let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
+        (f as usize).min(BINS - 1)
+    };
+
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+            continue;
+        }
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (p0, p1, p2) = (pos_bind[i0], pos_bind[i1], pos_bind[i2]);
+        let c = [
+            (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+            (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+            (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+        ];
+        if c[2] < waist_z - 0.06 || c[2] > waist_z + 0.06 {
+            continue;
+        }
+        band_cnt += 1;
+        let src_n = if macro_nvs.len() == pos_bind.len() { &*macro_nvs } else { &*nvs };
+        let (n0, n1, n2) = (src_n[i0], src_n[i1], src_n[i2]);
+        let nr = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
+        let nl = viper::glb::sqrt_f32(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]);
+        let fnrm = if nl > 1e-4 { [nr[0] / nl, nr[1] / nl, nr[2] / nl] } else { [0.0; 3] };
+        let du = upper_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
+        let dl = lower_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
+        let b = angle_bin(c[0], c[1]);
+        if du <= dl {
+            min_u[b] = min_u[b].min(c[2]);
+        } else {
+            max_l[b] = max_l[b].max(c[2]);
+        }
+    }
+
+    let mut z_cut = [waist_z; BINS];
+    if band_cnt >= 16 {
+        let mut valid = [false; BINS];
+        for b in 0..BINS {
+            match (min_u[b] < f32::MAX, max_l[b] > f32::MIN) {
+                (true, true) => {
+                    z_cut[b] = 0.5 * (min_u[b] + max_l[b]);
+                    valid[b] = true;
+                }
+                (true, false) => {
+                    z_cut[b] = min_u[b] - 0.005;
+                    valid[b] = true;
+                }
+                (false, true) => {
+                    z_cut[b] = max_l[b] + 0.005;
+                    valid[b] = true;
+                }
+                (false, false) => {}
+            }
+        }
+        for b in 0..BINS {
+            if !valid[b] {
+                for step in 1..BINS {
+                    let p = (b + BINS - step) % BINS;
+                    let q = (b + step) % BINS;
+                    if valid[p] {
+                        z_cut[b] = z_cut[p];
+                        break;
+                    }
+                    if valid[q] {
+                        z_cut[b] = z_cut[q];
+                        break;
+                    }
+                }
+            }
+        }
+        for _ in 0..6 {
+            let prev = z_cut;
+            for b in 0..BINS {
+                let bl = (b + BINS - 1) % BINS;
+                let br = (b + 1) % BINS;
+                z_cut[b] = 0.25 * prev[bl] + 0.50 * prev[b] + 0.25 * prev[br];
+            }
+        }
+    }
+
+    let eval_cut = |px: f32, py: f32| -> f32 {
+        let a = fast_atan2(py, px) + core::f32::consts::PI;
+        let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
+        let b0 = (f as usize) % BINS;
+        let b1 = (b0 + 1) % BINS;
+        let frac = (f - (f as usize) as f32).clamp(0.0, 1.0);
+        z_cut[b0] * (1.0 - frac) + z_cut[b1] * frac
+    };
+
+    let has_macro = macro_nvs.len() == pos_bind.len();
+    let has_uvs = uvs.len() == pos_bind.len();
+    let start_verts = pos_bind.len();
+    let mut edge_split: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut new_indices: Vec<u32> = Vec::with_capacity(indices.len() + 1024);
+    let mut new_detail: Vec<bool> = Vec::with_capacity(tri_count + 350);
+    let mut tri_host: Vec<usize> = Vec::with_capacity(tri_count + 350);
+    let mut clipped_tris = 0usize;
+
+    let norm3 = |v: [f32; 3]| -> [f32; 3] {
+        let l = viper::glb::sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if l > 1e-5 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
+    };
+
+    for ti in 0..tri_count {
+        let i0 = indices[ti * 3];
+        let i1 = indices[ti * 3 + 1];
+        let i2 = indices[ti * 3 + 2];
+        if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+            if let Some(dci) = detail_ci {
+                new_indices.extend_from_slice(&[i0, i1, i2]);
+                new_detail.push(true);
+                tri_host.push(dci);
+                continue;
+            }
+        }
+        let p0 = pos_bind[i0 as usize];
+        let p1 = pos_bind[i1 as usize];
+        let p2 = pos_bind[i2 as usize];
+        let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+        if cz > waist_z + 0.07 {
+            new_indices.extend_from_slice(&[i0, i1, i2]);
+            new_detail.push(false);
+            tri_host.push(upper_ci);
+            continue;
+        }
+        if cz < waist_z - 0.07 {
+            new_indices.extend_from_slice(&[i0, i1, i2]);
+            new_detail.push(false);
+            tri_host.push(lower_ci);
+            continue;
+        }
+        let d0 = p0[2] - eval_cut(p0[0], p0[1]);
+        let d1 = p1[2] - eval_cut(p1[0], p1[1]);
+        let d2 = p2[2] - eval_cut(p2[0], p2[1]);
+        let u0 = d0 >= 0.0;
+        let u1 = d1 >= 0.0;
+        let u2 = d2 >= 0.0;
+        if u0 == u1 && u1 == u2 {
+            new_indices.extend_from_slice(&[i0, i1, i2]);
+            new_detail.push(false);
+            tri_host.push(if u0 { upper_ci } else { lower_ci });
+            continue;
+        }
+
+        // Straddling triangle! Rotate cyclically (preserving winding) so `va` is the lone vertex
+        // on `side_a` and `vb`, `vc` are on `side_b`.
+        let (va, vb, vc, da, db, dc, side_a, side_b) = if u0 != u1 && u0 != u2 {
+            (i0, i1, i2, d0, d1, d2, if u0 { upper_ci } else { lower_ci }, if u0 { lower_ci } else { upper_ci })
+        } else if u1 != u0 && u1 != u2 {
+            (i1, i2, i0, d1, d2, d0, if u1 { upper_ci } else { lower_ci }, if u1 { lower_ci } else { upper_ci })
+        } else {
+            (i2, i0, i1, d2, d0, d1, if u2 { upper_ci } else { lower_ci }, if u2 { lower_ci } else { upper_ci })
+        };
+
+        let mut split_edge = |u: u32, v: u32, du_val: f32, dv_val: f32| -> u32 {
+            let key = if u < v { (u, v) } else { (v, u) };
+            if let Some(&existing) = edge_split.get(&key) {
+                return existing;
+            }
+            // Parameter along canonical `(key.0 -> key.1)` so both adjacent triangles agree bit-for-bit!
+            let (d_lo, d_hi) = if u < v { (du_val, dv_val) } else { (dv_val, du_val) };
+            let denom = d_lo - d_hi;
+            let t = if denom.abs() > 1e-8 { (d_lo / denom).clamp(0.02, 0.98) } else { 0.5 };
+            let (a_i, b_i) = (key.0 as usize, key.1 as usize);
+            let pa = pos_bind[a_i];
+            let pb = pos_bind[b_i];
+            let np = [
+                pa[0] + (pb[0] - pa[0]) * t,
+                pa[1] + (pb[1] - pa[1]) * t,
+                pa[2] + (pb[2] - pa[2]) * t,
+            ];
+            let na = nvs[a_i];
+            let nb = nvs[b_i];
+            let nn = norm3([
+                na[0] + (nb[0] - na[0]) * t,
+                na[1] + (nb[1] - na[1]) * t,
+                na[2] + (nb[2] - na[2]) * t,
+            ]);
+            pos_bind.push(np);
+            nvs.push(nn);
+            if has_macro {
+                let ma = macro_nvs[a_i];
+                let mb = macro_nvs[b_i];
+                macro_nvs.push(norm3([
+                    ma[0] + (mb[0] - ma[0]) * t,
+                    ma[1] + (mb[1] - ma[1]) * t,
+                    ma[2] + (mb[2] - ma[2]) * t,
+                ]));
+            }
+            if has_uvs {
+                let ua = uvs[a_i];
+                let ub = uvs[b_i];
+                uvs.push([ua[0] + (ub[0] - ua[0]) * t, ua[1] + (ub[1] - ua[1]) * t]);
+            }
+            wsorted.push(blend_top4_skin_weights(wsorted[a_i], wsorted[b_i], t));
+            let new_id = (pos_bind.len() - 1) as u32;
+            edge_split.insert(key, new_id);
+            new_id
+        };
+
+        let mab = split_edge(va, vb, da, db);
+        let mac = split_edge(va, vc, da, dc);
+        // 1 triangle on side_a + 2 triangles on side_b (watertight, exact winding preserved!).
+        new_indices.extend_from_slice(&[va, mab, mac]);
+        new_detail.push(false);
+        tri_host.push(side_a);
+
+        new_indices.extend_from_slice(&[mab, vb, vc]);
+        new_detail.push(false);
+        tri_host.push(side_b);
+
+        new_indices.extend_from_slice(&[mab, vc, mac]);
+        new_detail.push(false);
+        tri_host.push(side_b);
+        clipped_tris += 1;
+    }
+
+    *indices = new_indices;
+    *detail_tri_flags = new_detail;
+    (tri_host, pos_bind.len() - start_verts, clipped_tris)
 }
 
 /// Computes the exact set of ped component indices whose live shader groups should be walked and
@@ -2722,19 +3034,19 @@ mod tests {
     #[test]
     fn masks_bin_excludes_pubis_and_outer_labia_majora_keeping_inner_cleft_and_canal() {
         // 6 geograft triangles:
-        // Tri 0: recessed inner vulva cleft / labia minora (all verts |x|<=2mm, z=-0.160 >= geo_z_min+10mm) -> detail (true)!
+        // Tri 0: recessed inner vulva cleft / labia minora (all verts |x|<=2mm, z=-0.155 >= geo_z_min+15mm, y=-0.055 >= geo_y_min+55mm) -> detail (true)!
         // Tri 1: front pubis mound (x=0.0, z=-0.11, y=-0.11) -> vanilla (false)!
         // Tri 2: deep internal vaginal canal (x=0.015, z=-0.10 = geo_z_min+7cm, y=-0.04) -> detail (true)!
-        // Tri 3: outer labia majora lip (outer vert x=0.008 > 4.5mm, even if centroid near cleft) -> vanilla (false)!
-        // Tri 4: outer anus halo (outer vert x=0.006 > 3.5mm) -> vanilla (false)!
-        // Tri 5: upper glute crack above anus (z=-0.10 > geo_z_min+4cm) -> vanilla (false)!
+        // Tri 3: outer labia majora lip (outer vert x=0.004 > 2.5mm) -> vanilla (false)!
+        // Tri 4: outer anus halo (outer vert x=0.003 > 1.8mm) -> vanilla (false)!
+        // Tri 5: upper glute crack above anus (z=-0.10 > geo_z_min+26mm) -> vanilla (false)!
         let pos = [
-            [-0.002, -0.06, -0.160], [0.002, -0.06, -0.160], [0.0, -0.05, -0.155],
+            [-0.0015, -0.055, -0.155], [0.0015, -0.055, -0.155], [0.0, -0.050, -0.152],
             [-0.002, -0.11, -0.11], [0.002, -0.11, -0.11], [0.0, -0.11, -0.10],
             [0.012, -0.04, -0.10], [0.018, -0.04, -0.10], [0.015, -0.03, -0.09],
-            [0.002, -0.05, -0.170], [0.008, -0.05, -0.170], [0.004, -0.04, -0.165],
-            [0.002, -0.01, -0.160], [0.006, -0.01, -0.160], [0.004, -0.01, -0.155],
-            [0.000, -0.01, -0.10], [0.002, -0.01, -0.10], [0.001, -0.01, -0.09],
+            [0.001, -0.05, -0.170], [0.004, -0.05, -0.170], [0.002, -0.04, -0.165],
+            [0.001, -0.01, -0.160], [0.003, -0.01, -0.160], [0.002, -0.01, -0.155],
+            [0.000, -0.01, -0.10], [0.001, -0.01, -0.10], [0.001, -0.01, -0.09],
         ];
         let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
         let gflags = [true; 18];
@@ -2792,6 +3104,61 @@ mod tests {
         uvs_pinned[9][1] = 0.0202;
         let _ = relax_stretched_uvs(&order, &pos, &idx, &[pos[9]], &mut uvs_pinned, &mut uv1s, &mut uv2s);
         assert!((uvs_pinned[9][1] - 0.0202).abs() < 1e-6, "landmark-pinned nipple vert must never drift");
+    }
+
+    #[test]
+    fn clip_waist_curve_splits_straddling_triangles_watertight_with_zero_sawtooth() {
+        // Two adjacent triangles forming a quad spanning z = -0.05..+0.05 across waist_z = 0.0:
+        // Shared diagonal edge (0 -> 2) MUST produce ONE deduplicated split vertex!
+        let mut pos = vec![
+            [0.0, 0.1, -0.05], // 0 (below)
+            [0.05, 0.1, -0.05], // 1 (below)
+            [0.05, 0.1, 0.05], // 2 (above)
+            [0.0, 0.1, 0.05], // 3 (above)
+        ];
+        let mut nvs = vec![[0.0, 1.0, 0.0]; 4];
+        let mut macro_nvs = vec![[0.0, 1.0, 0.0]; 4];
+        let mut uvs = vec![[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]];
+        let mut wsorted = vec![
+            ([1.0, 0.0, 0.0, 0.0], [1, 0, 0, 0]),
+            ([1.0, 0.0, 0.0, 0.0], [1, 0, 0, 0]),
+            ([1.0, 0.0, 0.0, 0.0], [2, 0, 0, 0]),
+            ([1.0, 0.0, 0.0, 0.0], [2, 0, 0, 0]),
+        ];
+        let mut idx = vec![0u32, 1, 2, 0, 2, 3];
+        let mut detail = vec![false, false];
+        let ugrid = VanillaSurfaceGrid::build(vec![VanillaUvSample {
+            pos: [0.025, 0.1, 0.04], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.95], uv1: [0.5, 0.95], uv2: [0.5, 0.95],
+        }]);
+        let lgrid = VanillaSurfaceGrid::build(vec![VanillaUvSample {
+            pos: [0.025, 0.1, -0.04], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.05], uv1: [0.5, 0.05], uv2: [0.5, 0.05],
+        }]);
+        let (hosts, added_v, clipped) = clip_waist_curve_and_assign(
+            &mut pos, &mut nvs, &mut macro_nvs, &mut uvs, &mut wsorted,
+            &mut idx, &mut detail, Some(2), 0, 1, 0.0, &ugrid, &lgrid,
+        );
+        // Both straddling tris split -> 2 clipped tris -> 6 output tris, 3 unique split edges -> +3 verts!
+        assert_eq!(clipped, 2);
+        assert_eq!(added_v, 3, "shared diagonal edge must deduplicate to +3 verts, got {added_v}");
+        assert_eq!(hosts.len(), 6);
+        assert_eq!(idx.len(), 18);
+        // All 3 split vertices must sit right on z = 0.0 with 50/50 blended bone weights (joints 1 & 2)!
+        for vi in 4..7 {
+            assert!(pos[vi][2].abs() < 1e-4, "split vert {vi} not on waist curve: {:?}", pos[vi]);
+            let (ws, _) = wsorted[vi];
+            assert!((ws[0] - 0.5).abs() < 1e-4 && (ws[1] - 0.5).abs() < 1e-4, "bad blended weights: {ws:?}");
+        }
+        // Every upper tri (host 0) must lie >= 0.0; every lower tri (host 1) must lie <= 0.0!
+        for (ti, &h) in hosts.iter().enumerate() {
+            for k in 0..3 {
+                let z = pos[idx[ti * 3 + k] as usize][2];
+                if h == 0 {
+                    assert!(z >= -1e-4, "upper tri {ti} dipped below curve: z={z}");
+                } else {
+                    assert!(z <= 1e-4, "lower tri {ti} poked above curve: z={z}");
+                }
+            }
+        }
     }
 
     #[test]
