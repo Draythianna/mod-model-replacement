@@ -153,6 +153,9 @@ pub fn classify_morph_name(raw: &str) -> Option<MorphChannel> {
 pub struct MorphSample {
     pub base_pos: [f32; 3],
     pub delta: [f32; 3],
+    /// `true` when synthesized from a bone-only jaw joint (must NEVER bleed onto non-jaw
+    /// head/upper-tooth vertices even when upper and lower teeth touch in closed-mouth bind pose!).
+    pub jaw_only: bool,
 }
 
 /// Extracted facial morph targets from a `.glb` / `.vrm` file, grouped by [`MorphChannel`].
@@ -594,7 +597,7 @@ pub fn parse_glb_morph_targets(data: &[u8]) -> Option<MorphBank> {
                     }
                     let bp = mat4_transform_point(&world, base_positions[vi]);
                     let dw = mat4_transform_vec(&world, d);
-                    bank.channels[ci].push(MorphSample { base_pos: bp, delta: dw });
+                    bank.channels[ci].push(MorphSample { base_pos: bp, delta: dw, jaw_only: false });
                     added += 1;
                 }
                 if added > 0 && !bank.matched_names.contains(&label) {
@@ -646,6 +649,51 @@ pub fn set_manual_jaw_open(v: f32) {
 #[inline]
 pub fn manual_jaw_open() -> f32 {
     MANUAL_JAW_OPEN_PCT.load(core::sync::atomic::Ordering::Relaxed) as f32 * 0.01
+}
+
+/// Computes a per-vertex boolean mask (`true` iff vertex `vi` has weight `> 0.02` on the GLB's
+/// jaw joint or any of its descendants). Used by [`PartMorphData::build_with_jaw_mask`] so a
+/// synthesized bone-only `JawOpen` morph NEVER bleeds onto touching upper-tooth or upper-lip
+/// vertices weighted to `Head`!
+pub fn compute_jaw_vert_mask(asset: &viper::glb::GlbAsset) -> Vec<bool> {
+    let n_joints = asset.joint_names.len();
+    let Some(jaw_idx) = asset.joint_names.iter().position(|n| is_jaw_joint_name(n)) else {
+        return vec![false; asset.positions.len()];
+    };
+    let mut is_jaw_subtree = vec![false; n_joints];
+    is_jaw_subtree[jaw_idx] = true;
+    for _ in 0..8 {
+        let mut changed = false;
+        for j in 0..n_joints {
+            if !is_jaw_subtree[j] {
+                if let Some(p) = asset.joint_parents.get(j).copied().flatten() {
+                    if (p as usize) < n_joints && is_jaw_subtree[p as usize] {
+                        is_jaw_subtree[j] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut mask = vec![false; asset.positions.len()];
+    for vi in 0..asset.positions.len() {
+        let js = asset.joints.get(vi).copied().unwrap_or([0; 4]);
+        let ws = asset.weights.get(vi).copied().unwrap_or([0.0; 4]);
+        let mut jw = 0.0f32;
+        for k in 0..4 {
+            let ji = js[k] as usize;
+            if ji < n_joints && is_jaw_subtree[ji] && ws[k] > 1e-4 {
+                jw += ws[k];
+            }
+        }
+        if jw > 0.02 {
+            mask[vi] = true;
+        }
+    }
+    mask
 }
 
 /// Synthesizes a virtual `MorphChannel::JawOpen` deformation for bone-only `.glb`/`.vrm` rigs
@@ -803,7 +851,7 @@ pub(crate) fn synthesize_jawbone_morph_from_slices<F: Fn(usize) -> Option<[f32; 
         delta[up_ax] = (nu - du) * jw;
         delta[fwd_ax] = (nf - df) * jw;
         if delta[up_ax] * delta[up_ax] + delta[fwd_ax] * delta[fwd_ax] > 1e-10 {
-            samples.push(MorphSample { base_pos: p, delta });
+            samples.push(MorphSample { base_pos: p, delta, jaw_only: true });
         }
     }
     if samples.is_empty() {
@@ -874,6 +922,22 @@ impl PartMorphData {
         vb_cpu: usize,
         pos_off: usize,
     ) -> Option<Self> {
+        Self::build_with_jaw_mask(bank, map, part_pos_bind, part_pos_vs, None, vb_sga, vb_cpu, pos_off)
+    }
+
+    /// Like [`Self::build`], additionally enforcing `part_jaw_mask` so `jaw_only` samples NEVER
+    /// attach to touching non-jaw vertices (e.g. upper teeth tips resting on lower teeth tips!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_jaw_mask(
+        bank: &MorphBank,
+        map: &GlbToBind,
+        part_pos_bind: &[[f32; 3]],
+        part_pos_vs: &[[f32; 3]],
+        part_jaw_mask: Option<&[bool]>,
+        vb_sga: usize,
+        vb_cpu: usize,
+        pos_off: usize,
+    ) -> Option<Self> {
         if part_pos_bind.is_empty() || part_pos_vs.len() != part_pos_bind.len() || !bank.has_any() {
             return None;
         }
@@ -902,8 +966,8 @@ impl PartMorphData {
         let mut channels: [Vec<(u32, [f32; 3])>; NUM_MORPH_CHANNELS] = Default::default();
         let mut total_bindings = 0usize;
 
-        let match_r2_exact = 0.003 * 0.003; // 3 mm: matches UV-seam duplicates together
-        let match_r2_near = 0.006 * 0.006; // 6 mm: fallback for simplified vertices
+        let match_r2_exact = 0.001 * 0.001; // 1.0 mm: matches UV-seam duplicates without crossing lips/teeth
+        let match_r2_near = 0.0025 * 0.0025; // 2.5 mm: tight fallback for simplified vertices
 
         for ci in 0..NUM_MORPH_CHANNELS {
             if bank.channels[ci].is_empty() {
@@ -922,6 +986,13 @@ impl PartMorphData {
                         for dz in -1..=1 {
                             if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
                                 for &vi in bucket {
+                                    if s.jaw_only {
+                                        if let Some(jm) = part_jaw_mask {
+                                            if !jm.get(vi as usize).copied().unwrap_or(false) {
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let vp = part_pos_bind[vi as usize];
                                     let d0 = vp[0] - bp[0];
                                     let d1 = vp[1] - bp[1];
@@ -1004,7 +1075,8 @@ impl PartMorphData {
         cur
     }
 
-    /// Writes morphed 24/24/16 positions into `vb_cpu` in-place. Returns `true` if written.
+    /// Writes morphed 24/24/16 positions into `vb_cpu` in-place via single 64-bit atomic stores
+    /// so the GPU render thread never reads a half-written torn vertex. Returns `true` if written.
     pub unsafe fn write_to_vb(&self, weights: &[f32; NUM_MORPH_CHANNELS]) -> bool {
         if !plausible(self.vb_cpu) || self.affected_verts.is_empty() {
             return false;
@@ -1013,8 +1085,16 @@ impl PartMorphData {
         for (vi, p_bind) in morphed {
             let p_vs = bind_to_vertex_space(p_bind);
             let words = pack_rage9_pos(p_vs, self.vb_lo, self.vb_scale);
-            let dst = (self.vb_cpu + self.pos_off + (vi as usize) * 8) as *mut [u32; 2];
-            unsafe { core::ptr::write_unaligned(dst, words) };
+            let addr = self.vb_cpu + self.pos_off + (vi as usize) * 8;
+            if addr & 7 == 0 {
+                let packed = (words[0] as u64) | ((words[1] as u64) << 32);
+                unsafe {
+                    (*(addr as *const core::sync::atomic::AtomicU64))
+                        .store(packed, core::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                unsafe { core::ptr::write_unaligned(addr as *mut [u32; 2], words) };
+            }
         }
         true
     }
@@ -1396,5 +1476,40 @@ mod tests {
         set_manual_jaw_open(0.75);
         assert!((manual_jaw_open() - 0.75).abs() < 0.02);
         set_manual_jaw_open(0.0);
+    }
+
+    #[test]
+    fn jaw_only_morph_never_bleeds_onto_touching_upper_tooth_vertex() {
+        // Upper tooth tip (vi=0, Head-only) and lower tooth tip (vi=1, Jaw-weighted) at the
+        // EXACT SAME 3D coordinate (0.000 mm apart!).
+        let mut bank = MorphBank::default();
+        bank.channels[MorphChannel::JawOpen as usize].push(MorphSample {
+            base_pos: [0.0, 1.50, 0.10],
+            delta: [0.0, -0.05, -0.01],
+            jaw_only: true,
+        });
+        let map = GlbToBind {
+            scale: 1.0,
+            axis: [0, 1, 2],
+            sign: [1.0, 1.0, 1.0],
+            t: [0.0, 0.0, 0.0],
+            err: 0.0,
+        };
+        let part_bind = [[0.0, 1.50, 0.10], [0.0, 1.50, 0.10]];
+        let part_vs = [bind_to_vertex_space(part_bind[0]), bind_to_vertex_space(part_bind[1])];
+        let jaw_mask = [false, true]; // vi=0 is upper tooth (Head), vi=1 is lower tooth (Jaw)
+        let pm = PartMorphData::build_with_jaw_mask(
+            &bank,
+            &map,
+            &part_bind,
+            &part_vs,
+            Some(&jaw_mask),
+            0,
+            0,
+            0,
+        )
+        .expect("morph data built");
+        assert_eq!(pm.affected_verts.len(), 1, "only lower tooth vertex must be affected");
+        assert_eq!(pm.affected_verts[0].0, 1, "upper tooth tip (vi=0) must NEVER receive jaw delta");
     }
 }

@@ -3207,11 +3207,17 @@ impl EnhancedAvatarSwap {
                 }
                 let part_morph = morph_bank.and_then(|mb| {
                     let p_bind: Vec<[f32; 3]> = order.iter().map(|i| pos_bind[sub(i)]).collect();
-                    crate::morph_targets::PartMorphData::build(
+                    let jaw_mask_all = crate::morph_targets::compute_jaw_vert_mask(&work_asset);
+                    let p_jaw: Vec<bool> = order
+                        .iter()
+                        .map(|i| jaw_mask_all.get(sub(i)).copied().unwrap_or(false))
+                        .collect();
+                    crate::morph_targets::PartMorphData::build_with_jaw_mask(
                         mb,
                         &map,
                         &p_bind,
                         &p_vs,
+                        Some(&p_jaw),
                         cand.gd.vb,
                         cand.gd.vb_gpu_addr,
                         vb.channel_offsets[0] as usize,

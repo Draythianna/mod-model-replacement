@@ -1780,6 +1780,25 @@ mod win64 {
         }
         out
     }
+
+    /// In-place-only SGA range refresh (Layer 1 / Layer 2) for live per-frame facial morph updates:
+    /// NEVER reallocates the GPU buffer or rewrites bindless SRVs (Layer 3 `gbuf_create_resource`),
+    /// eliminating the 1–2s GPU vertex-buffer scramble while the render thread is drawing!
+    pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize) {
+        if !plausible(sga_buf) || !crate::live_ptrs::is_readable(sga_buf, 0x40) {
+            return;
+        }
+        let elem_count = core::ptr::read_unaligned((sga_buf + SGA_BUF_ELEM_COUNT) as *const u32);
+        let stride =
+            (core::ptr::read_unaligned((sga_buf + SGA_BUF_STRIDE) as *const u16) & 0x0FFF) as u32;
+        let eff_stride = if stride == 0 { 4 } else { stride };
+        let cpu_ptr = core::ptr::read_unaligned((sga_buf + SGA_BUF_CPU_PTR) as *const usize);
+        let d3d_res = core::ptr::read_unaligned((sga_buf + SGA_BUF_D3D_RES) as *const usize);
+        let total_bytes = (elem_count as u64).saturating_mul(eff_stride as u64);
+        if plausible(cpu_ptr) && total_bytes > 0 {
+            let _ = try_host_range_refresh(cpu_ptr, total_bytes as usize, d3d_res);
+        }
+    }
 }
 
 /// Flushes a single live RAGE9 `sga::Buffer` / `grcVertexBuffer` to the GPU after its CPU bytes
@@ -1793,10 +1812,18 @@ pub unsafe fn flush_sga_buffer(sga_buf: usize, label: &str) -> FlushOutcome {
     win64::flush_sga_buffer(sga_buf, label)
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize) {
+    win64::flush_sga_buffer_inplace_only(sga_buf)
+}
+
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn flush_sga_buffer(_sga_buf: usize, _label: &str) -> FlushOutcome {
     FlushOutcome::default()
 }
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn flush_sga_buffer_inplace_only(_sga_buf: usize) {}
 
 /// Allocates and uploads a private RAGE9 `sgaBuffer*` cloning `(stride, bind, fmt)` from
 /// `orig_buf` via `sga::CreateBuffer` (`0x140AD0AD0`), leaving the shared streamed buffer
@@ -2070,9 +2097,9 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
 }
 
 /// Flushes every `(sga_buf, kind)` in `bufs` and returns a [`FlushSummary`].
-/// Flushes one SGA buffer to VRAM without per-call log spam (used by live facial morph updates).
-pub fn flush_buffer_quiet(buf: usize, label: &str) {
-    let _ = unsafe { flush_sga_buffer(buf, label) };
+/// Flushes one SGA buffer in-place without reallocation or log spam (used by live facial morph updates).
+pub fn flush_buffer_quiet(buf: usize, _label: &str) {
+    unsafe { flush_sga_buffer_inplace_only(buf) };
 }
 
 pub fn flush_buffers(bufs: &[(usize, &str)], phase: &str) -> FlushSummary {
