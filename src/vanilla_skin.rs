@@ -247,65 +247,6 @@ pub fn patch_vb_extra_uv_channels(
     (patch_ch(29, uv1s), patch_ch(30, uv2s))
 }
 
-/// Patches `ch24` (`COLOR0`, baked AO/cavity, alpha clamped to `255`), `ch25` (`COLOR1`,
-/// subsurface/roughness, alpha clamped `>= 64`), and `ch31` (`UV3` = `UV0`) in an already-built
-/// RAGE9 SoA vertex buffer.
-///
-/// Intentionally leaves `ch26` (`COLOR2`) untouched at `build_native_vb`'s neutral `[255,255,255,255]`:
-/// live GTA VI VB dumps proved `ch26` stores discrete integer body-part & clothing-occlusion zone
-/// IDs (`r = 1..250`, `g = 1` torso / `59` forearms), NOT a continuous RGB tint — interpolating
-/// `ch26` caused clothing-occlusion waist holes AND phone-view forearm culling!
-pub fn patch_vb_vanilla_color_and_uv3_channels(
-    vb_bytes: &mut [u8],
-    channel_offsets: &[u32; 52],
-    strides: &[u8; 52],
-    formats: &[u8; 52],
-    uv_scale: f32,
-    col0s: &[[u8; 4]],
-    col1s: &[[u8; 4]],
-    _col2s: &[[u8; 4]],
-    uv0s: &[[f32; 2]],
-) -> (usize, usize, usize, usize) {
-    let mut patch_col = |ch: usize, cols: &[[u8; 4]], min_alpha: u8| -> usize {
-        let off = channel_offsets[ch] as usize;
-        let st = strides[ch] as usize;
-        if off < 128 || st != 4 || cols.is_empty() {
-            return 0;
-        }
-        let end = off.saturating_add(cols.len().saturating_mul(4));
-        if end > vb_bytes.len() {
-            return 0;
-        }
-        for (i, c) in cols.iter().enumerate() {
-            let dst = off + i * 4;
-            vb_bytes[dst..dst + 4].copy_from_slice(&[c[0], c[1], c[2], c[3].max(min_alpha)]);
-        }
-        cols.len()
-    };
-    let w24 = patch_col(24, col0s, 255);
-    let w25 = patch_col(25, col1s, 64);
-    let w26 = 0usize; // Never overwrite discrete ch26 body-zone/occlusion IDs!
-    let w31 = {
-        let off = channel_offsets[31] as usize;
-        let st = strides[31] as usize;
-        let fmt = formats[31];
-        if off >= 128 && (st == 4 || st == 8) && !uv0s.is_empty() && off.saturating_add(uv0s.len().saturating_mul(st)) <= vb_bytes.len() {
-            let mut written = 0usize;
-            for (i, &uv) in uv0s.iter().enumerate() {
-                if let Some(enc) = encode_rage9_uv0_bytes(uv, fmt, st as u8, uv_scale) {
-                    let dst = off + i * st;
-                    vb_bytes[dst..dst + st].copy_from_slice(&enc[..st]);
-                    written += 1;
-                }
-            }
-            written
-        } else {
-            0
-        }
-    };
-    (w24, w25, w26, w31)
-}
-
 /// Parses `vam2gta6`'s `masks.bin` (`VMSK` v1) and returns a per-vertex `bool` slice marking
 /// **true internals-only** genitalia vertices (`LABIA_MINORA | CLITORIS | VAGINA_CANAL | ANUS`,
 /// bits 7..=10 = `0x0780`). Intentionally excludes `LABIA_MAJORA (1 << 6)` because `vam2gta6`
@@ -665,8 +606,6 @@ pub fn partition_detail_triangles(
 /// AND optional unpacked meshlet triangles for exact closest-point barycentric surface projection.
 pub struct VanillaSurfaceGrid {
     samples: Vec<VanillaUvSample>,
-    /// Optional per-sample live Rockstar vertex colors `[ch24 (AO/cavity), ch25 (SSS/rough), ch26 (tint)]`.
-    colors: Vec<[[u8; 4]; 3]>,
     cells: BTreeMap<[i32; 3], Vec<u32>>,
     tris: Vec<[u32; 3]>,
     tri_nrms: Vec<[f32; 3]>,
@@ -1938,15 +1877,7 @@ impl VanillaSurfaceGrid {
                 }
             }
         }
-        Self { samples, colors: Vec::new(), cells, tris, tri_nrms, tri_cells }
-    }
-
-    /// Attaches per-sample live Rockstar vertex colors `[ch24, ch25, ch26]` (1:1 with `samples`).
-    pub fn with_colors(mut self, colors: Vec<[[u8; 4]; 3]>) -> Self {
-        if colors.len() == self.samples.len() {
-            self.colors = colors;
-        }
-        self
+        Self { samples, cells, tris, tri_nrms, tri_cells }
     }
 
     #[inline]
@@ -2103,34 +2034,20 @@ impl VanillaSurfaceGrid {
         self.nearest_with_normal(p, [0.0, 0.0, 0.0])
     }
 
-    /// Computes chart-consistent, normal-aware exact closest-point barycentric
-    /// `(uv0, uv1, uv2, Option<[col0, col1, col2]>)` for `p` restricted strictly to vanilla
-    /// triangles/samples within `CHART_UV_TOL` of `anchor_uv`.
-    pub fn project_in_chart_full(
+    /// Computes chart-consistent, normal-aware exact closest-point barycentric `(uv0, uv1, uv2)`
+    /// for `p` restricted strictly to vanilla triangles/samples within `CHART_UV_TOL` of
+    /// `anchor_uv` (zero Voronoi/nearest-vertex pore & beauty-mark stretching, zero UV seam jump!).
+    pub fn project_in_chart_all_uvs(
         &self,
         p: [f32; 3],
         query_n: [f32; 3],
         anchor_uv: [f32; 2],
-    ) -> ([f32; 2], [f32; 2], [f32; 2], Option<[[u8; 4]; 3]>) {
-        let has_col = self.colors.len() == self.samples.len() && !self.colors.is_empty();
-        let blend_col3 = |i0: usize, i1: usize, i2: usize, b: [f32; 3]| -> [[u8; 4]; 3] {
-            let (c0, c1, c2) = (self.colors[i0], self.colors[i1], self.colors[i2]);
-            let mut out = [[255u8; 4]; 3];
-            for ch in 0..3 {
-                for k in 0..4 {
-                    let v = c0[ch][k] as f32 * b[0]
-                        + c1[ch][k] as f32 * b[1]
-                        + c2[ch][k] as f32 * b[2];
-                    out[ch][k] = v.clamp(0.0, 255.0) as u8;
-                }
-            }
-            out
-        };
+    ) -> ([f32; 2], [f32; 2], [f32; 2]) {
         let c = Self::cell_of(p);
         if !self.tris.is_empty() {
             for min_dot in [0.10f32, -2.0f32] {
                 let mut best_d2 = f32::MAX;
-                let mut best_res = (anchor_uv, anchor_uv, anchor_uv, None);
+                let mut best_res = (anchor_uv, anchor_uv, anchor_uv);
                 for r in [1i32, 2, 3] {
                     for gx in (c[0] - r)..=(c[0] + r) {
                         for gy in (c[1] - r)..=(c[1] + r) {
@@ -2142,8 +2059,11 @@ impl VanillaSurfaceGrid {
                                             continue;
                                         }
                                         let t = self.tris[tu];
-                                        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
-                                        let (s0, s1, s2) = (self.samples[i0], self.samples[i1], self.samples[i2]);
+                                        let (s0, s1, s2) = (
+                                            self.samples[t[0] as usize],
+                                            self.samples[t[1] as usize],
+                                            self.samples[t[2] as usize],
+                                        );
                                         let (d2, b) = closest_point_barycentric(p, s0.pos, s1.pos, s2.pos);
                                         if d2 >= best_d2 {
                                             continue;
@@ -2165,9 +2085,8 @@ impl VanillaSurfaceGrid {
                                             s0.uv2[0] * b[0] + s1.uv2[0] * b[1] + s2.uv2[0] * b[2],
                                             s0.uv2[1] * b[0] + s1.uv2[1] * b[1] + s2.uv2[1] * b[2],
                                         ];
-                                        let cols = has_col.then(|| blend_col3(i0, i1, i2, b));
                                         best_d2 = d2;
-                                        best_res = (uv0, uv1, uv2, cols);
+                                        best_res = (uv0, uv1, uv2);
                                     }
                                 }
                             }
@@ -2180,8 +2099,8 @@ impl VanillaSurfaceGrid {
             }
         }
         for min_dot in [0.10f32, -2.0f32] {
-            let mut top: [(f32, usize, [f32; 2], [f32; 2], [f32; 2]); 3] =
-                [(f32::MAX, 0, anchor_uv, anchor_uv, anchor_uv); 3];
+            let mut top: [(f32, [f32; 2], [f32; 2], [f32; 2]); 3] =
+                [(f32::MAX, anchor_uv, anchor_uv, anchor_uv); 3];
             let mut found = 0usize;
             for r in [1i32, 2] {
                 for gx in (c[0] - r)..=(c[0] + r) {
@@ -2189,8 +2108,7 @@ impl VanillaSurfaceGrid {
                         for gz in (c[2] - r)..=(c[2] + r) {
                             if let Some(list) = self.cells.get(&[gx, gy, gz]) {
                                 for &idx in list {
-                                    let iu = idx as usize;
-                                    let s = self.samples[iu];
+                                    let s = self.samples[idx as usize];
                                     if !Self::normal_ok(query_n, s.nrm, min_dot) {
                                         continue;
                                     }
@@ -2201,7 +2119,7 @@ impl VanillaSurfaceGrid {
                                     }
                                     let d2 = Self::dist2(p, s.pos);
                                     if d2 < top[2].0 {
-                                        top[2] = (d2, iu, s.uv, s.uv1, s.uv2);
+                                        top[2] = (d2, s.uv, s.uv1, s.uv2);
                                         if top[2].0 < top[1].0 {
                                             top.swap(1, 2);
                                         }
@@ -2224,8 +2142,7 @@ impl VanillaSurfaceGrid {
                 let (mut u0, mut v0) = (0.0f32, 0.0f32);
                 let (mut u1, mut v1) = (0.0f32, 0.0f32);
                 let (mut u2, mut v2) = (0.0f32, 0.0f32);
-                let mut cs = [[0.0f32; 4]; 3];
-                for &(d2, iu, uv0, uv1, uv2) in &top[..found] {
+                for &(d2, uv0, uv1, uv2) in &top[..found] {
                     let w = 1.0 / (d2 + 1e-6);
                     wsum += w;
                     u0 += uv0[0] * w;
@@ -2234,41 +2151,13 @@ impl VanillaSurfaceGrid {
                     v1 += uv1[1] * w;
                     u2 += uv2[0] * w;
                     v2 += uv2[1] * w;
-                    if has_col {
-                        let c_s = self.colors[iu];
-                        for ch in 0..3 {
-                            for k in 0..4 {
-                                cs[ch][k] += c_s[ch][k] as f32 * w;
-                            }
-                        }
-                    }
                 }
                 if wsum > 0.0 {
-                    let cols = has_col.then(|| {
-                        let mut out = [[255u8; 4]; 3];
-                        for ch in 0..3 {
-                            for k in 0..4 {
-                                out[ch][k] = (cs[ch][k] / wsum).clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                        out
-                    });
-                    return ([u0 / wsum, v0 / wsum], [u1 / wsum, v1 / wsum], [u2 / wsum, v2 / wsum], cols);
+                    return ([u0 / wsum, v0 / wsum], [u1 / wsum, v1 / wsum], [u2 / wsum, v2 / wsum]);
                 }
             }
         }
-        (anchor_uv, anchor_uv, anchor_uv, None)
-    }
-
-    /// Computes chart-consistent, normal-aware exact closest-point barycentric `(uv0, uv1, uv2)`.
-    pub fn project_in_chart_all_uvs(
-        &self,
-        p: [f32; 3],
-        query_n: [f32; 3],
-        anchor_uv: [f32; 2],
-    ) -> ([f32; 2], [f32; 2], [f32; 2]) {
-        let (u0, u1, u2, _) = self.project_in_chart_full(p, query_n, anchor_uv);
-        (u0, u1, u2)
+        (anchor_uv, anchor_uv, anchor_uv)
     }
 
     /// Computes a chart-consistent, normal-aware IDW-interpolated `UV0` for `p`.
@@ -2288,10 +2177,6 @@ pub struct ProjectedPartMesh {
     pub uv1s: Vec<[f32; 2]>,
     /// Projected vanilla `UV2` (`ch30`, microdetail/wetness) for each emitted local vertex (1:1 with `order`).
     pub uv2s: Vec<[f32; 2]>,
-    /// Projected live Rockstar `ch24` (`COLOR0`, AO/cavity), `ch25` (`COLOR1`, SSS/rough), `ch26` (`COLOR2`).
-    pub col0s: Vec<[u8; 4]>,
-    pub col1s: Vec<[u8; 4]>,
-    pub col2s: Vec<[u8; 4]>,
     /// Triangle index buffer referencing `order` / `uvs`.
     pub local_indices: Vec<u32>,
     /// Number of vertices split cleanly along vanilla UV island seams.
@@ -2338,10 +2223,6 @@ pub fn project_tris_onto_vanilla_grid_warped(
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut uv1s: Vec<[f32; 2]> = Vec::new();
     let mut uv2s: Vec<[f32; 2]> = Vec::new();
-    let mut col0s: Vec<[u8; 4]> = Vec::new();
-    let mut col1s: Vec<[u8; 4]> = Vec::new();
-    let mut col2s: Vec<[u8; 4]> = Vec::new();
-    let has_colors = !grid.colors.is_empty();
     let mut local_indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
     // Maps `orig_v -> list of (local_id, uv)` so shared interior verts stay merged while verts
     // straddling a vanilla UV seam split cleanly!
@@ -2385,7 +2266,7 @@ pub fn project_tris_onto_vanilla_grid_warped(
         let cnrms = [n0, n1, n2];
         for k in 0..3 {
             let ov = tt[k];
-            let (uv, uv1, uv2, cols) = grid.project_in_chart_full(corners[k], cnrms[k], anchor_uv);
+            let (uv, uv1, uv2) = grid.project_in_chart_all_uvs(corners[k], cnrms[k], anchor_uv);
             let bucket = vert_buckets.entry(ov).or_default();
             let existing = bucket.iter().find(|&&(_, buv)| {
                 (buv[0] - uv[0]).abs() <= seam_tol && (buv[1] - uv[1]).abs() <= seam_tol
@@ -2401,12 +2282,6 @@ pub fn project_tris_onto_vanilla_grid_warped(
                 uvs.push(uv);
                 uv1s.push(uv1);
                 uv2s.push(uv2);
-                if has_colors {
-                    let c = cols.unwrap_or([[91, 91, 16, 255], [255, 255, 255, 137], [32, 6, 0, 0]]);
-                    col0s.push(c[0]);
-                    col1s.push(c[1]);
-                    col2s.push(c[2]);
-                }
                 bucket.push((id, uv));
                 id
             };
@@ -2436,9 +2311,6 @@ pub fn project_tris_onto_vanilla_grid_warped(
         uvs,
         uv1s,
         uv2s,
-        col0s,
-        col1s,
-        col2s,
         local_indices,
         seam_splits,
     }
@@ -3165,7 +3037,7 @@ mod tests {
         // Tri 0: deeply recessed inner vulva cleft (all verts |x|<=1mm, z=-0.145 >= geo_z_min+25mm, y=-0.055 >= geo_y_min+55mm) -> detail (true)!
         // Tri 1: front pubis mound (x=0.0, z=-0.11, y=-0.11) -> vanilla (false)!
         // Tri 2: deep internal vaginal canal (x=0.015, z=-0.10 = geo_z_min+7cm, y=-0.04) -> detail (true)!
-        // Tri 3: outer labia lip (outer vert x=0.002 > 1.2mm) -> vanilla (false)!
+        // Tri 3: outer labia lip (outer vert x=0.0025 > 1.2mm) -> vanilla (false)!
         // Tri 4: outer anus halo (outer vert x=0.003 > 1.8mm) -> vanilla (false)!
         // Tri 5: upper glute crack above anus (z=-0.10 > geo_z_min+26mm) -> vanilla (false)!
         let pos = [
@@ -3299,44 +3171,6 @@ mod tests {
         for &vi in &idx {
             assert!((vi as usize) < vs.len(), "clipped index {vi} out of bounds of vs");
         }
-    }
-
-    #[test]
-    fn vanilla_color_channels_barycentric_transfer_and_vb_patch_match_rockstar_neck_and_waist() {
-        let samples = vec![
-            VanillaUvSample { pos: [0.0, -0.1, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.2, 0.2], uv1: [0.2, 0.2], uv2: [0.2, 0.2] },
-            VanillaUvSample { pos: [0.1, -0.1, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.3, 0.2], uv1: [0.3, 0.2], uv2: [0.3, 0.2] },
-            VanillaUvSample { pos: [0.0, -0.1, 0.1], nrm: [0.0, -1.0, 0.0], uv: [0.2, 0.3], uv1: [0.2, 0.3], uv2: [0.2, 0.3] },
-        ];
-        // Real Rockstar neck AO/SSS/tint values from live GTA VI dump:
-        let cols = vec![
-            [[33, 33, 16, 255], [255, 255, 255, 168], [58, 1, 0, 0]],
-            [[91, 91, 16, 255], [255, 255, 255, 136], [32, 6, 0, 0]],
-            [[33, 33, 16, 255], [255, 255, 255, 168], [58, 1, 0, 0]],
-        ];
-        let grid = VanillaSurfaceGrid::build_with_tris(samples, vec![[0, 1, 2]], false).with_colors(cols);
-        let (_, _, _, mid_c) = grid.project_in_chart_full([0.05, -0.1, 0.0], [0.0, -1.0, 0.0], [0.25, 0.2]);
-        let mc = mid_c.expect("must interpolate Rockstar ch24/25/26 colors");
-        assert!((mc[0][0] as i32 - 62).abs() <= 2 && mc[0][2] == 16, "bad ch24 AO: {:?}", mc[0]);
-        assert!((mc[1][3] as i32 - 152).abs() <= 2, "bad ch25 SSS alpha: {:?}", mc[1]);
-        assert!((mc[2][0] as i32 - 45).abs() <= 2, "bad ch26 tint: {:?}", mc[2]);
-
-        let mut vb = vec![0u8; 256];
-        vb[144..148].copy_from_slice(&[255, 255, 255, 255]); // neutral ch26 must stay untouched!
-        let mut offs = [0u32; 52];
-        let mut sts = [0u8; 52];
-        let mut fmts = [0u8; 52];
-        offs[24] = 128; sts[24] = 4; fmts[24] = 28;
-        offs[25] = 136; sts[25] = 4; fmts[25] = 28;
-        offs[26] = 144; sts[26] = 4; fmts[26] = 28;
-        offs[31] = 152; sts[31] = 4; fmts[31] = 38;
-        let (w24, w25, w26, w31) = patch_vb_vanilla_color_and_uv3_channels(
-            &mut vb, &offs, &sts, &fmts, 4.0, &[mc[0]], &[mc[1]], &[mc[2]], &[[0.25, 0.2]],
-        );
-        assert_eq!((w24, w25, w26, w31), (1, 1, 0, 1));
-        assert_eq!(&vb[128..132], &[mc[0][0], mc[0][1], mc[0][2], 255]);
-        assert_eq!(&vb[136..140], &mc[1]);
-        assert_eq!(&vb[144..148], &[255, 255, 255, 255], "ch26 discrete body-zone IDs must never be overwritten");
     }
 
     #[test]
