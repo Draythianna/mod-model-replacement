@@ -456,6 +456,7 @@ pub fn partition_detail_triangles_with_masks(
             // - Inside the pelvic canal (`cz > geo_z_min + 0.035 && cy >= geo_y_min + 0.045`),
             //   allow up to `|cx - geo_x_mid| < 0.024` (internal vaginal tube, never outer skin).
             let mut geo_z_min = f32::MAX;
+            let mut geo_z_max = f32::MIN;
             let mut geo_y_min = f32::MAX;
             let mut geo_x_sum = 0.0f32;
             let mut geo_x_cnt = 0usize;
@@ -463,12 +464,16 @@ pub fn partition_detail_triangles_with_masks(
                 if flag {
                     let p = pos_bind[vi];
                     geo_z_min = geo_z_min.min(p[2]);
+                    geo_z_max = geo_z_max.max(p[2]);
                     geo_y_min = geo_y_min.min(p[1]);
                     geo_x_sum += p[0];
                     geo_x_cnt += 1;
                 }
             }
-            let have_geo_bounds = geo_z_min.is_finite() && geo_y_min.is_finite() && geo_x_cnt > 0;
+            let have_geo_bounds = geo_z_min.is_finite()
+                && geo_y_min.is_finite()
+                && geo_x_cnt > 0
+                && (geo_z_max - geo_z_min) > 0.02;
             let geo_x_mid = if pelvis_pos[0].is_finite() {
                 pelvis_pos[0]
             } else if geo_x_cnt > 0 {
@@ -503,18 +508,25 @@ pub fn partition_detail_triangles_with_masks(
                             && cy >= geo_y_min + 0.045
                             && cy <= geo_y_min + 0.088;
                         let in_rear_anus = !in_internal_canal && cy > geo_y_min + 0.088;
-                        if in_rear_anus && cz > geo_z_min + 0.055 {
-                            continue; // glute crack above anus stays 100% vanilla skin
-                        }
-                        let max_ax = if in_internal_canal {
-                            0.022
-                        } else if in_rear_anus {
-                            0.004
+                        if in_internal_canal {
+                            if ax > 0.022 {
+                                continue;
+                            }
                         } else {
-                            0.0045
-                        };
-                        if ax > max_ax {
-                            continue;
+                            // Aggressive exterior check: check ALL 3 vertices (not just centroid!)
+                            // so ZERO dark triangle tips can poke out onto the visible outer labia
+                            // majora lips or anus halo!
+                            let max_vert_ax = (pos_bind[i0][0] - geo_x_mid)
+                                .abs()
+                                .max((pos_bind[i1][0] - geo_x_mid).abs())
+                                .max((pos_bind[i2][0] - geo_x_mid).abs());
+                            if in_rear_anus {
+                                if cz > geo_z_min + 0.040 || max_vert_ax > 0.0035 {
+                                    continue;
+                                }
+                            } else if cz < geo_z_min + 0.006 || max_vert_ax > 0.0045 {
+                                continue;
+                            }
                         }
                     }
                     is_detail[ti] = true;
@@ -980,20 +992,31 @@ pub fn assign_vanilla_hybrid_waist_surface(
                 }
             }
         }
-        // Fit a single clean, level waist-ring height `z_cut_flat` from the circular transition
-        // (avoiding diagonal staircase steps across VaM's horizontal quad rings!) and keep both
-        // triangles of every quad pair on the same side so the seam follows a clean quad edge loop.
-        let mut z_sum = 0.0f32;
-        for &z in &z_cut {
-            z_sum += z;
+        // Restore 6-pass circular-smoothed slanted `z_cut(theta)` (matching Rockstar's exact
+        // slanted waist hem — lower in front, higher on lower back — for ZERO back stretching
+        // and clean pubis!), paired with vertex-level classification AND quad-pair unification!
+        for _ in 0..6 {
+            let prev = z_cut;
+            for b in 0..BINS {
+                let bl = (b + BINS - 1) % BINS;
+                let br = (b + 1) % BINS;
+                z_cut[b] = 0.25 * prev[bl] + 0.50 * prev[b] + 0.25 * prev[br];
+            }
         }
-        let z_cut_flat = (z_sum / BINS as f32).clamp(waist_z - 0.02, waist_z + 0.025);
+        let eval_cut = |px: f32, py: f32| -> f32 {
+            let a = fast_atan2(py, px) + core::f32::consts::PI;
+            let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
+            let b0 = (f as usize) % BINS;
+            let b1 = (b0 + 1) % BINS;
+            let frac = (f - (f as usize) as f32).clamp(0.0, 1.0);
+            z_cut[b0] * (1.0 - frac) + z_cut[b1] * frac
+        };
         for &(ti, _, _) in &band_tris {
             let base = ti * 3;
             let mut up_verts = 0u8;
             for k in 0..3 {
                 let p = pos_bind[indices[base + k] as usize];
-                if p[2] >= z_cut_flat {
+                if p[2] >= eval_cut(p[0], p[1]) {
                     up_verts += 1;
                 }
             }
@@ -1001,9 +1024,9 @@ pub fn assign_vanilla_hybrid_waist_surface(
         }
 
         // Quad-pair & edge-adjacency consistency pass:
-        // 1. Any two waist-band triangles sharing an edge whose opposite vertices sit on opposite
-        //    sides of a diagonal split (forming a quad split diagonally) are unified by their
-        //    4-vertex quad average Z >= z_cut_flat -> ZERO diagonal sawtooth teeth!
+        // 1. Any two waist-band triangles sharing a diagonal edge (`|dz| > 4mm`) are unified by
+        //    their 4-vertex quad average `(x, y, z)` against `eval_cut(qx, qy)` -> ZERO diagonal
+        //    sawtooth teeth while preserving the exact slanted hem!
         // 2. 2-pass majority filter flips any remaining isolated stray triangle.
         let mut edge_map: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
         for &(ti, _, _) in &band_tris {
@@ -1014,7 +1037,6 @@ pub fn assign_vanilla_hybrid_waist_surface(
                 edge_map.entry(key).or_default().push(ti);
             }
         }
-        // Unify diagonally-split quads (longest shared edge between two disagreeing triangles).
         for (&(ea, eb), adj) in &edge_map {
             if adj.len() != 2 {
                 continue;
@@ -1025,20 +1047,27 @@ pub fn assign_vanilla_hybrid_waist_surface(
             }
             let pa = pos_bind[ea as usize];
             let pb = pos_bind[eb as usize];
-            // Diagonal edges of horizontal quad rings have significant ΔZ (`|dz| > 4mm`).
             if (pa[2] - pb[2]).abs() < 0.004 {
                 continue;
             }
-            let mut qz = 0.0f32;
+            let (mut qx, mut qy, mut qz) = (0.0f32, 0.0f32, 0.0f32);
             let mut qn = 0u32;
             for ti in [t0, t1] {
                 let base = ti * 3;
                 for k in 0..3 {
-                    qz += pos_bind[indices[base + k] as usize][2];
+                    let p = pos_bind[indices[base + k] as usize];
+                    qx += p[0];
+                    qy += p[1];
+                    qz += p[2];
                     qn += 1;
                 }
             }
-            let h = if (qz / qn as f32) >= z_cut_flat { upper_ci } else { lower_ci };
+            let inv = 1.0 / qn as f32;
+            let h = if (qz * inv) >= eval_cut(qx * inv, qy * inv) {
+                upper_ci
+            } else {
+                lower_ci
+            };
             tri_host[t0] = h;
             tri_host[t1] = h;
         }
@@ -1950,9 +1979,20 @@ pub fn project_tris_onto_vanilla_grid_warped(
 
     // Localized harmonic Laplacian UV relaxation on UV-collapsed / stretched interior vertices
     // (such as the inframammary crease under a fuller VaM breast where multiple rows project onto
-    // the same narrow vanilla chest-wall line!). Leaves normal-density skin, UV seams, and mesh
-    // boundaries 100% untouched.
-    relax_stretched_uvs(&order, pos_bind, &local_indices, &mut uvs, &mut uv1s, &mut uv2s);
+    // the same narrow vanilla chest-wall line!). Pins a 4.0 cm radius around every detected
+    // landmark anchor (nipL, nipR, navel) so nipples & navel NEVER drift even 1 mm!
+    let pin_centers: Vec<[f32; 3]> = warp
+        .map(|w| w.anchors.iter().map(|&(a, _, _)| a).collect())
+        .unwrap_or_default();
+    relax_stretched_uvs(
+        &order,
+        pos_bind,
+        &local_indices,
+        &pin_centers,
+        &mut uvs,
+        &mut uv1s,
+        &mut uv2s,
+    );
 
     ProjectedPartMesh {
         order,
@@ -1967,11 +2007,13 @@ pub fn project_tris_onto_vanilla_grid_warped(
 /// Relaxes UV coordinates (`uv0`, `uv1`, `uv2`) via 12 iterations of inverse-3D-edge-length
 /// weighted harmonic Laplacian smoothing ONLY on interior non-seam vertices incident to UV-collapsed
 /// triangles (`area_uv / area_3d < 0.45 * median_ratio`), eliminating under-breast crease stretching
-/// while keeping normal-density skin (nipples, navel, pores) and all UV seams 100% pinned!
+/// while pinning all UV seams, mesh boundaries, and a 4.0 cm radius around `pin_centers`
+/// (detected nipples & navel)!
 pub fn relax_stretched_uvs(
     order: &[u32],
     pos_bind: &[[f32; 3]],
     local_indices: &[u32],
+    pin_centers: &[[f32; 3]],
     uvs: &mut [[f32; 2]],
     uv1s: &mut [[f32; 2]],
     uv2s: &mut [[f32; 2]],
@@ -2056,6 +2098,24 @@ pub fn relax_stretched_uvs(
         let w = 1.0 / d.max(1e-4);
         nbrs[ia].push((ib, w));
         nbrs[ib].push((ia, w));
+    }
+
+    // Pin a 4.0 cm radius around every detected landmark anchor (nipples + navel) so harmonic UV
+    // relaxation in the inframammary crease NEVER shifts the painted nipple or navel even 1 mm!
+    const LANDMARK_PIN_R2: f32 = 0.040 * 0.040;
+    if !pin_centers.is_empty() {
+        for i in 0..vn {
+            let p = pos_bind[order[i] as usize];
+            for &c in pin_centers {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let dz = p[2] - c[2];
+                if dx * dx + dy * dy + dz * dz <= LANDMARK_PIN_R2 {
+                    pinned[i] = true;
+                    break;
+                }
+            }
+        }
     }
 
     // 3. Mark interior vertices incident to UV-collapsed triangles (+ 1-ring transition halo).
@@ -2662,19 +2722,19 @@ mod tests {
     #[test]
     fn masks_bin_excludes_pubis_and_outer_labia_majora_keeping_inner_cleft_and_canal() {
         // 6 geograft triangles:
-        // Tri 0: inner vulva cleft / labia minora (x=0.0, z=-0.17, y=-0.06) -> detail (true)!
+        // Tri 0: recessed inner vulva cleft / labia minora (all verts |x|<=2mm, z=-0.160 >= geo_z_min+10mm) -> detail (true)!
         // Tri 1: front pubis mound (x=0.0, z=-0.11, y=-0.11) -> vanilla (false)!
         // Tri 2: deep internal vaginal canal (x=0.015, z=-0.10 = geo_z_min+7cm, y=-0.04) -> detail (true)!
-        // Tri 3: outer labia majora lip (x=0.008, z=-0.16, y=-0.05) -> vanilla (false)!
-        // Tri 4: outer anus halo (x=0.007, z=-0.16, y=-0.01) -> vanilla (false)!
-        // Tri 5: upper glute crack above anus (x=0.002, z=-0.10, y=-0.01) -> vanilla (false)!
+        // Tri 3: outer labia majora lip (outer vert x=0.008 > 4.5mm, even if centroid near cleft) -> vanilla (false)!
+        // Tri 4: outer anus halo (outer vert x=0.006 > 3.5mm) -> vanilla (false)!
+        // Tri 5: upper glute crack above anus (z=-0.10 > geo_z_min+4cm) -> vanilla (false)!
         let pos = [
-            [-0.002, -0.06, -0.17], [0.002, -0.06, -0.17], [0.0, -0.05, -0.16],
+            [-0.002, -0.06, -0.160], [0.002, -0.06, -0.160], [0.0, -0.05, -0.155],
             [-0.002, -0.11, -0.11], [0.002, -0.11, -0.11], [0.0, -0.11, -0.10],
             [0.012, -0.04, -0.10], [0.018, -0.04, -0.10], [0.015, -0.03, -0.09],
-            [0.006, -0.05, -0.16], [0.010, -0.05, -0.16], [0.008, -0.04, -0.15],
-            [0.005, -0.01, -0.16], [0.009, -0.01, -0.16], [0.007, -0.01, -0.15],
-            [0.000, -0.01, -0.10], [0.004, -0.01, -0.10], [0.002, -0.01, -0.09],
+            [0.002, -0.05, -0.170], [0.008, -0.05, -0.170], [0.004, -0.04, -0.165],
+            [0.002, -0.01, -0.160], [0.006, -0.01, -0.160], [0.004, -0.01, -0.155],
+            [0.000, -0.01, -0.10], [0.002, -0.01, -0.10], [0.001, -0.01, -0.09],
         ];
         let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
         let gflags = [true; 18];
@@ -2720,12 +2780,18 @@ mod tests {
         let order: Vec<u32> = (0..16).collect();
         let mut uv1s = uvs.clone();
         let mut uv2s = uvs.clone();
-        let relaxed = relax_stretched_uvs(&order, &pos, &idx, &mut uvs, &mut uv1s, &mut uv2s);
+        let relaxed = relax_stretched_uvs(&order, &pos, &idx, &[], &mut uvs, &mut uv1s, &mut uv2s);
         assert!(relaxed >= 2, "expected interior collapsed crease verts to relax, got {relaxed}");
         // Interior vertex (ix=1, iy=2) = index 9 started collapsed at v=0.0202; harmonic relaxation
         // MUST spread it smoothly toward the uniform target v=0.04 while pinning boundary iy=0,3!
         assert!(uvs[9][1] > 0.032 && uvs[9][1] < 0.045, "collapsed crease vert did not relax cleanly: {:?}", uvs[9]);
         assert!((uvs[1][1] - 0.0).abs() < 1e-6 && (uvs[13][1] - 0.06).abs() < 1e-6, "boundary UVs must stay pinned");
+
+        // Verify landmark pin_centers freezes vertices within 4.0 cm (nipple protection!):
+        let mut uvs_pinned = uvs.clone();
+        uvs_pinned[9][1] = 0.0202;
+        let _ = relax_stretched_uvs(&order, &pos, &idx, &[pos[9]], &mut uvs_pinned, &mut uv1s, &mut uv2s);
+        assert!((uvs_pinned[9][1] - 0.0202).abs() < 1e-6, "landmark-pinned nipple vert must never drift");
     }
 
     #[test]
