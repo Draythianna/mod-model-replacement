@@ -312,14 +312,15 @@ pub fn partition_detail_triangles_with_masks(
         return (is_detail, "material");
     }
     if let Some(gflags) = vmsk_genitalia {
-        if gflags.len() == pos_bind.len() {
+        // Neck-seam bevel appends collar vertices at the end of `pos_bind` (never genitalia), so
+        // `gflags.len() <= pos_bind.len()` matches cleanly even after `+55v` bevel extrusion!
+        if !gflags.is_empty() && gflags.len() <= pos_bind.len() {
             let mut hits = 0usize;
             for (ti, tri) in indices.chunks_exact(3).enumerate() {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 < gflags.len()
-                    && i1 < gflags.len()
-                    && i2 < gflags.len()
-                    && (gflags[i0] || gflags[i1] || gflags[i2])
+                if (i0 < gflags.len() && gflags[i0])
+                    || (i1 < gflags.len() && gflags[i1])
+                    || (i2 < gflags.len() && gflags[i2])
                 {
                     is_detail[ti] = true;
                     hits += 1;
@@ -609,6 +610,36 @@ pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) ->
         detail_sg_ci,
         host_vanilla_donor,
     }
+}
+
+/// Computes the exact set of ped component indices whose live shader groups should be walked and
+/// kept bound to VaM textures by `tick_swap_textures()`.
+///
+/// - In `VaM Skin` mode (`is_vanilla_skin == false` for all parts): returns every swapped host.
+/// - In `Vanilla Skin (Hybrid)` mode: returns ONLY the VaM-detail SG owner component(s) (e.g.
+///   `[4]` when `comp[5]`'s VaM detail uses `comp[4]`'s garment SG), NEVER any untouched vanilla
+///   skin host (`comp[6]`, `comp[5]`, `comp[8]`), preventing `tick_swap_textures()` from
+///   overwriting vanilla skin SGs with VaM's 2×2 atlas!
+pub fn collect_vam_tex_hosts(
+    part_comp_indices: &[usize],
+    is_vanilla_skin: &[bool],
+    sg_owner_comp: &[Option<usize>],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in 0..part_comp_indices.len() {
+        if is_vanilla_skin.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let comp = sg_owner_comp
+            .get(i)
+            .copied()
+            .flatten()
+            .unwrap_or(part_comp_indices[i]);
+        if !out.contains(&comp) {
+            out.push(comp);
+        }
+    }
+    out
 }
 
 /// Chooses the dedicated VaM-detail host index (`ci > 0`) for `detail_tris` triangles given each
@@ -1218,5 +1249,40 @@ mod tests {
         let (flags_m, src_m) = partition_detail_triangles_with_masks(&pos, &idx, &tri_mats, &mats, &uvs, Some(&parsed), [0.0, 0.0, 0.0]);
         assert_eq!(src_m, "masks_bin");
         assert_eq!(flags_m, vec![false, false, false, false, false, true]);
+
+        // 3. masks.bin VMSK with +3 appended neck-bevel vertices (`pos_bevel.len() == 21 > 18`):
+        // MUST still use `masks_bin` and never mark bevel tris as genitalia!
+        let mut pos_bevel = pos.to_vec();
+        pos_bevel.extend_from_slice(&[[0.0, 0.0, 0.43]; 3]);
+        let mut idx_bevel = idx.clone();
+        idx_bevel.extend_from_slice(&[18, 19, 20]);
+        let mut tri_mats_bevel = tri_mats.to_vec();
+        tri_mats_bevel.push(0);
+        let (flags_b, src_b) = partition_detail_triangles_with_masks(
+            &pos_bevel,
+            &idx_bevel,
+            &tri_mats_bevel,
+            &mats,
+            &uvs,
+            Some(&parsed),
+            [0.0, 0.0, 0.0],
+        );
+        assert_eq!(src_b, "masks_bin");
+        assert_eq!(flags_b, vec![false, false, false, false, false, true, false]);
+    }
+
+    #[test]
+    fn collect_vam_tex_hosts_never_includes_vanilla_skin_hosts_in_hybrid_mode() {
+        // Lucia Hybrid: comp[6]=vanilla, comp[4]=vanilla(sg=5), comp[5]=VaM(sg=4), comp[8]=vanilla(sg=5)
+        let comps = [6usize, 4, 5, 8];
+        let is_van = [true, true, false, true];
+        let sg_owners = [Some(6), Some(5), Some(4), Some(5)];
+        // ONLY comp[4] (the SG donated to VaM detail!) may be walked/rebound by tick_swap_textures!
+        assert_eq!(collect_vam_tex_hosts(&comps, &is_van, &sg_owners), vec![4]);
+
+        // VaM Skin mode: all 4 hosts receive VaM textures.
+        let all_vam = [false, false, false, false];
+        let own_sgs = [None, None, None, None];
+        assert_eq!(collect_vam_tex_hosts(&comps, &all_vam, &own_sgs), vec![6, 4, 5, 8]);
     }
 }

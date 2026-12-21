@@ -4038,6 +4038,12 @@ impl ClonedHostDrawable {
         unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
     }
 
+    fn set_shader_group(&mut self, sg: usize) {
+        if plausible(sg) {
+            unsafe { self.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
+        }
+    }
+
     /// Attempts to build a fully isolated per-ped drawable clone for `cand`.
     /// Returns `None` (without mutating anything) if `sga::CreateBuffer` is unavailable or fails.
     #[allow(clippy::too_many_arguments)]
@@ -4223,6 +4229,9 @@ struct PedPackSwap {
     rd_ptr: usize,
     entries_ptr: usize,
     hosts: Vec<usize>,
+    /// Subset of component indices whose live shader groups are bound to VaM textures and should
+    /// be monitored/rebound by `tick_swap_textures()` (NEVER includes untouched vanilla skin hosts!).
+    vam_tex_hosts: Vec<usize>,
     parts: Vec<HostPatch>,
     cloned_drws: Vec<ClonedHostDrawable>,
     host_sgs: Vec<usize>,
@@ -4508,6 +4517,7 @@ impl PedPackSwap {
         self.saved_hidden_masks.clear();
         self.saved_comp_flags.clear();
         self.hosts.clear();
+        self.vam_tex_hosts.clear();
         self.host_sgs.clear();
         self.comp_guard = None;
     }
@@ -6287,6 +6297,7 @@ fn install_pack_on_ped(
     let mut cloned_drws: Vec<ClonedHostDrawable> = Vec::new();
     let mut hosts_used: Vec<usize> = Vec::new();
     let mut sgs_all: Vec<usize> = Vec::new();
+    let mut vam_tex_hosts: Vec<usize> = Vec::new();
     let mut sga_bufs: Vec<(usize, &'static str)> = Vec::new();
     let mut saved_drw_bounds: Vec<(usize, [f32; 12])> = Vec::new();
     let mut saved_model_aabbs: Vec<(usize, Vec<[f32; 8]>)> = Vec::new();
@@ -6640,6 +6651,10 @@ fn install_pack_on_ped(
         swapped_tris += b.tris;
         if !b.is_vanilla_skin {
             let sg_owner = b.vanilla_sg_donor_ci.unwrap_or(b.ci);
+            let sg_comp = cands[sg_owner].idx;
+            if !vam_tex_hosts.contains(&sg_comp) {
+                vam_tex_hosts.push(sg_comp);
+            }
             for &sg in &cands[sg_owner].sgs {
                 if !sgs_all.contains(&sg) {
                     sgs_all.push(sg);
@@ -6957,6 +6972,9 @@ fn install_pack_on_ped(
                 .unwrap_or(0);
             if target_sg != 0 {
                 borrowed_sg_for_comp.push((cand.idx, target_sg));
+                if let Some(ci) = cloned_idx {
+                    cloned_drws[ci].set_shader_group(target_sg);
+                }
             }
             // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` and clear global `0x822F6C34`
             // via `mat_hook` without mutating `CPedRenderData`! Register BOTH `rd_render` and
@@ -7246,6 +7264,7 @@ fn install_pack_on_ped(
         rd_ptr,
         entries_ptr,
         hosts: hosts_used,
+        vam_tex_hosts,
         parts,
         cloned_drws,
         host_sgs: sgs_all,
@@ -8760,7 +8779,7 @@ fn tick_swap_textures(
         if !plausible(ep) {
             continue;
         }
-        for &h in &swap.hosts {
+        for &h in &swap.vam_tex_hosts {
             if h >= cc {
                 continue;
             }
