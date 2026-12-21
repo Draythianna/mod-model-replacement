@@ -5700,6 +5700,7 @@ fn install_pack_on_ped(
     if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
         let mut grid_count = 0usize;
         let mut total_samples = 0usize;
+        let mut host_diag: Vec<String> = Vec::new();
         for (ci, cand) in cands.iter().enumerate() {
             if !cand.has_skin || !plausible(cand.gd.vb_gpu_addr) {
                 continue;
@@ -5713,7 +5714,10 @@ fn install_pack_on_ped(
                 continue;
             }
             let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+            let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
             let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
+            let st4 = tpl.strides[4];
+            let fmt4 = tpl.formats[4];
             let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
             let vn = vc.min(32768);
             if vn == 0
@@ -5722,14 +5726,32 @@ fn install_pack_on_ped(
             {
                 continue;
             }
+            let can_read_nrm = st4 == 4
+                && (fmt4 == 41 || fmt4 == 24)
+                && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
             let uv_scale = f32::from_bits(tpl.header_u32[31]);
             let mut samples = Vec::with_capacity(vn);
+            let mut z_lo = f32::MAX;
+            let mut z_hi = f32::MIN;
+            let mut u_lo = f32::MAX;
+            let mut u_hi = f32::MIN;
+            let mut v_lo = f32::MAX;
+            let mut v_hi = f32::MIN;
+            let mut nrm_ok = 0usize;
             for vi in 0..vn {
                 let v = viper::native_mesh::decode_position(cand.gd.vb_gpu_addr, off0, vi);
                 if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
                     continue;
                 }
                 let bp = [v[2], v[1], v[0]];
+                let nrm = if can_read_nrm {
+                    try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
+                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                        .inspect(|_| nrm_ok += 1)
+                        .unwrap_or([0.0; 3])
+                } else {
+                    [0.0; 3]
+                };
                 let uv_addr = cand.gd.vb_gpu_addr + off28 + vi * (st28 as usize);
                 let uv = if st28 == 4 {
                     try_read::<[u8; 4]>(uv_addr)
@@ -5739,10 +5761,20 @@ fn install_pack_on_ped(
                         .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt28, st28, uv_scale))
                 };
                 if let Some(uv) = uv {
-                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, uv });
+                    z_lo = z_lo.min(bp[2]);
+                    z_hi = z_hi.max(bp[2]);
+                    u_lo = u_lo.min(uv[0]);
+                    u_hi = u_hi.max(uv[0]);
+                    v_lo = v_lo.min(uv[1]);
+                    v_hi = v_hi.max(uv[1]);
+                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv });
                 }
             }
             if samples.len() >= 16 {
+                host_diag.push(format!(
+                    "c[{}](v={},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},nrm={})",
+                    cand.idx, samples.len(), z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi, nrm_ok
+                ));
                 total_samples += samples.len();
                 vanilla_grids[ci] = Some(crate::vanilla_skin::VanillaSurfaceGrid::build(samples));
                 grid_count += 1;
@@ -5771,15 +5803,23 @@ fn install_pack_on_ped(
             }
             vanilla_hybrid_active = true;
             viper::log!(
-                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, detail_host={:?}",
+                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, detail_host={:?} [{}]",
                 detail_ci.map(|ci| cands[ci].idx),
+                host_diag.join(" "),
             );
         }
     }
 
+    let pelvis_anchor = pelvis_bi
+        .and_then(|bi| binds.get(bi as usize).copied().flatten())
+        .unwrap_or([0.0, 0.0, 0.0]);
+
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
         let mut left = budget.to_vec();
-        let mut tri_host = vec![0usize; tri_count];
+        let mut tri_host = vec![usize::MAX; tri_count];
+        // Pass 1: Strictly assign all detail triangles to `detail_ci` FIRST so main-body
+        // triangles never collide with or displace genitals/nipples!
+        let mut body_tris: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(tri_count);
         for (ti, tri) in work_indices.chunks_exact(3).enumerate() {
             if detail_tri_flags.get(ti).copied().unwrap_or(false) {
                 if let Some(dci) = detail_ci {
@@ -5790,28 +5830,101 @@ fn install_pack_on_ped(
                     }
                 }
             }
-            let p0 = pos_bind[tri[0] as usize];
-            let p1 = pos_bind[tri[1] as usize];
-            let p2 = pos_bind[tri[2] as usize];
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (p0, p1, p2) = (pos_bind[i0], pos_bind[i1], pos_bind[i2]);
             let c = [
                 (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
                 (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
                 (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
             ];
-            let mut best_ci: Option<(usize, f32)> = None;
+            let (n0, n1, n2) = (
+                nvs.get(i0).copied().unwrap_or([0.0; 3]),
+                nvs.get(i1).copied().unwrap_or([0.0; 3]),
+                nvs.get(i2).copied().unwrap_or([0.0; 3]),
+            );
+            let fn_raw = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
+            let fn_l = viper::glb::sqrt_f32(fn_raw[0] * fn_raw[0] + fn_raw[1] * fn_raw[1] + fn_raw[2] * fn_raw[2]);
+            let fnrm = if fn_l > 1e-4 { [fn_raw[0] / fn_l, fn_raw[1] / fn_l, fn_raw[2] / fn_l] } else { [0.0; 3] };
+            let mut best_ci = 0usize;
+            let mut best_d2 = f32::MAX;
+            for (ci, gopt) in vanilla_grids.iter().enumerate() {
+                if Some(ci) == detail_ci {
+                    continue;
+                }
+                if let Some(grid) = gopt {
+                    if let Some((d2, _)) = grid.nearest_with_normal(c, fnrm) {
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_ci = ci;
+                        }
+                    }
+                }
+            }
+            let pdx = c[0] - pelvis_anchor[0];
+            let pdy = c[1] - pelvis_anchor[1];
+            let pdz = c[2] - pelvis_anchor[2];
+            let pelvis_d2 = pdx * pdx + pdy * pdy + pdz * pdz;
+            body_tris.push((ti, best_ci, best_d2, pelvis_d2));
+        }
+
+        // If total vanilla host capacity is slightly smaller than `body_tris.len()`, absorb ONLY
+        // the excess triangles closest to `pelvis_anchor` into `detail_ci` (keeping any tiny
+        // border spillover strictly around the pelvic/genital seam — NEVER on the chest or back!).
+        let vanilla_cap: usize = left
+            .iter()
+            .enumerate()
+            .filter(|&(ci, _)| Some(ci) != detail_ci)
+            .map(|(_, &cap)| cap)
+            .sum();
+        if body_tris.len() > vanilla_cap {
+            if let Some(dci) = detail_ci {
+                let excess = (body_tris.len() - vanilla_cap).min(left[dci]);
+                if excess > 0 {
+                    body_tris.sort_by(|a, b| a.3.total_cmp(&b.3));
+                    for &(ti, _, _, _) in &body_tris[..excess] {
+                        tri_host[ti] = dci;
+                        left[dci] -= 1;
+                    }
+                    body_tris.drain(..excess);
+                }
+            }
+        }
+
+        // Pass 2: Distance-sorted spatial host assignment (tightest vanilla surface match first!).
+        body_tris.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut overflow_tris: Vec<usize> = Vec::new();
+        for &(ti, best_ci, _, _) in &body_tris {
+            if left[best_ci] > 0 {
+                tri_host[ti] = best_ci;
+                left[best_ci] -= 1;
+            } else {
+                overflow_tris.push(ti);
+            }
+        }
+        // Pass 3: Assign remaining overflow triangles to their next-closest available vanilla host
+        // (never spilling onto `detail_ci` unless no vanilla host has room left).
+        for ti in overflow_tris {
+            let tri = &work_indices[ti * 3..ti * 3 + 3];
+            let (p0, p1, p2) = (pos_bind[tri[0] as usize], pos_bind[tri[1] as usize], pos_bind[tri[2] as usize]);
+            let c = [
+                (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+                (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+                (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+            ];
+            let mut next_ci: Option<(usize, f32)> = None;
             for (ci, gopt) in vanilla_grids.iter().enumerate() {
                 if left[ci] == 0 || Some(ci) == detail_ci {
                     continue;
                 }
                 if let Some(grid) = gopt {
                     if let Some((d2, _)) = grid.nearest(c) {
-                        if best_ci.is_none_or(|(_, bd)| d2 < bd) {
-                            best_ci = Some((ci, d2));
+                        if next_ci.is_none_or(|(_, bd)| d2 < bd) {
+                            next_ci = Some((ci, d2));
                         }
                     }
                 }
             }
-            let chosen = best_ci
+            let chosen = next_ci
                 .map(|(ci, _)| ci)
                 .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0 && Some(ci) != detail_ci))
                 .or_else(|| (0..cands.len()).find(|&ci| left[ci] > 0))?;
@@ -5867,7 +5980,7 @@ fn install_pack_on_ped(
             let (order, projected_uvs, local_idx, seam_splits) = if is_vanilla_part {
                 let grid = vanilla_grids[ci].as_ref().unwrap();
                 let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid(
-                    &tris, flip, &pos_bind, grid,
+                    &tris, flip, &pos_bind, &nvs, grid,
                 );
                 (proj.order, Some(proj.uvs), proj.local_indices, proj.seam_splits)
             } else {
@@ -6018,11 +6131,16 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
-            let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+            let Some(mut vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
                 scale[ci] *= 0.75;
                 overflow = true;
                 continue;
             };
+            if is_vanilla_part {
+                // Live vanilla `BumpTex` is a real tangent-space normal map — patch true UV-aligned
+                // octahedral tangents into `ch4`/`ch9`/`ch10` so normal-map lighting never inverts!
+                crate::avatar_swap::patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
+            }
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
@@ -7731,10 +7849,10 @@ pub(crate) fn feather_neck_collar_diffuse_uv(
                     visited[bidx] = 1;
                     let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
                     let alpha = 0.85 * t;
-                    // Subtle +5..7% warm-neutral collar-rim luminance lift tapering smoothly to
-                    // 1.0 over the 6.5 cm band so the VaM collar bridges cleanly into Lucia's
-                    // slightly brighter smooth retail neck!
-                    let lift = [1.0 + 0.05 * t, 1.0 + 0.06 * t, 1.0 + 0.07 * t];
+                    // Subtle +2..3% warm-neutral collar-rim luminance lift tapering smoothly to
+                    // 1.0 over the 11 cm band so the VaM collar bridges cleanly into Lucia's
+                    // smooth retail neck without an overly bright band!
+                    let lift = [1.0 + 0.02 * t, 1.0 + 0.025 * t, 1.0 + 0.03 * t];
                     let off = (py * w + px) * 4;
                     if alpha > 0.005 {
                         for c in 0..3 {
@@ -7776,6 +7894,299 @@ pub(crate) fn feather_neck_collar_diffuse_uv(
         }
     }
     (feathered, bled)
+}
+
+/// Feathers a specular/roughness or tangent-space normal RGBA8 map over the same 11 cm neck
+/// collar UV band (`target_override = Some([128, 128, 255])` for neutral normal, or `None` to
+/// blend toward the collar-ring average for specular/roughness) plus 4 px outside-island gutter
+/// bleed so there is no specular or normal highlight catch right along the neck seam!
+pub(crate) fn feather_neck_collar_aux_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    target_override: Option<[f32; 3]>,
+) -> (usize, usize) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16
+        || h < 16
+        || rgba.len() != w * h * 4
+        || asset.positions.len() < 12
+        || asset.positions.len() != asset.uvs.len()
+        || asset.indices.len() < 9
+    {
+        return (0, 0);
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in &asset.positions {
+        for a in 0..3 {
+            if p[a].is_finite() {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    let span_y = hi[1] - lo[1];
+    let span_z = hi[2] - lo[2];
+    let (up_ax, h0, h1) = if span_y >= span_z { (1usize, 0usize, 2usize) } else { (2usize, 0usize, 1usize) };
+    let body_h = hi[up_ax] - lo[up_ax];
+    if !body_h.is_finite() || body_h < 0.3 {
+        return (0, 0);
+    }
+    let top_cut = hi[up_ax] - 0.10 * body_h;
+    let qpos = |p: [f32; 3]| -> [i32; 3] {
+        [(p[0] * 1000.0) as i32, (p[1] * 1000.0) as i32, (p[2] * 1000.0) as i32]
+    };
+    let mut edge_counts: BTreeMap<([i32; 3], [i32; 3]), u16> = BTreeMap::new();
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.positions.len() || i1 >= asset.positions.len() || i2 >= asset.positions.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (asset.positions[i0], asset.positions[i1], asset.positions[i2]);
+        if p0[up_ax] < top_cut && p1[up_ax] < top_cut && p2[up_ax] < top_cut {
+            continue;
+        }
+        let qs = [qpos(p0), qpos(p1), qpos(p2)];
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+            if qs[a] == qs[b] {
+                continue;
+            }
+            let key = if qs[a] < qs[b] { (qs[a], qs[b]) } else { (qs[b], qs[a]) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut rim_q: BTreeMap<[i32; 3], ()> = BTreeMap::new();
+    for ((qa, qb), cnt) in edge_counts {
+        if cnt == 1 {
+            rim_q.insert(qa, ());
+            rim_q.insert(qb, ());
+        }
+    }
+    if rim_q.is_empty() {
+        return (0, 0);
+    }
+    let rim_cut = hi[up_ax] - 0.08 * body_h;
+    let (mut sum_h0, mut sum_h1, mut sum_up, mut rim_cnt) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+    for p in &asset.positions {
+        if p[up_ax] >= rim_cut && rim_q.contains_key(&qpos(*p)) {
+            sum_h0 += p[h0];
+            sum_h1 += p[h1];
+            sum_up += p[up_ax];
+            rim_cnt += 1;
+        }
+    }
+    if rim_cnt < 4 {
+        return (0, 0);
+    }
+    let cx = sum_h0 / rim_cnt as f32;
+    let cy = sum_h1 / rim_cnt as f32;
+    let neck_top = sum_up / rim_cnt as f32;
+    let scale = (body_h / 1.45).clamp(0.7, 1.3);
+    let band_h = 0.110 * scale;
+    let max_rad = 0.20 * scale;
+    let max_rad2 = max_rad * max_rad;
+
+    let mut vert_t = vec![0.0f32; asset.positions.len()];
+    let (mut r_sum, mut g_sum, mut b_sum, mut sample_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for (vi, &p) in asset.positions.iter().enumerate() {
+        let z = p[up_ax];
+        if z < neck_top - band_h {
+            continue;
+        }
+        let dx = p[h0] - cx;
+        let dy = p[h1] - cy;
+        if dx * dx + dy * dy > max_rad2 {
+            continue;
+        }
+        let u_raw = ((z - (neck_top - band_h)) / band_h).clamp(0.0, 1.0);
+        let t = u_raw * u_raw * (3.0 - 2.0 * u_raw);
+        vert_t[vi] = t;
+        if t >= 0.80 {
+            let uv = asset.uvs[vi];
+            let tx = ((tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32) + 0.5) as usize;
+            let ty = ((tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32) + 0.5) as usize;
+            let off = (ty.min(h - 1) * w + tx.min(w - 1)) * 4;
+            r_sum += rgba[off] as f64;
+            g_sum += rgba[off + 1] as f64;
+            b_sum += rgba[off + 2] as f64;
+            sample_n += 1;
+        }
+    }
+    let target_rgb = match target_override {
+        Some(rgb) => rgb,
+        None => {
+            if sample_n < 4 {
+                return (0, 0);
+            }
+            [
+                (r_sum / sample_n as f64) as f32,
+                (g_sum / sample_n as f64) as f32,
+                (b_sum / sample_n as f64) as f32,
+            ]
+        }
+    };
+
+    let mut collar_tris: Vec<([f32; 2], [f32; 2], [f32; 2], [f32; 3])> = Vec::new();
+    let (mut bx0, mut by0, mut bx1, mut by1) = (w, h, 0usize, 0usize);
+    let uv_to_px = |uv: [f32; 2]| -> [f32; 2] {
+        [
+            tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32,
+            tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32,
+        ]
+    };
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_t.len() || i1 >= vert_t.len() || i2 >= vert_t.len() {
+            continue;
+        }
+        let ts = [vert_t[i0], vert_t[i1], vert_t[i2]];
+        if ts[0] <= 0.01 && ts[1] <= 0.01 && ts[2] <= 0.01 {
+            continue;
+        }
+        let (p0, p1, p2) = (uv_to_px(asset.uvs[i0]), uv_to_px(asset.uvs[i1]), uv_to_px(asset.uvs[i2]));
+        let (min_x, max_x) = (p0[0].min(p1[0]).min(p2[0]), p0[0].max(p1[0]).max(p2[0]));
+        let (min_y, max_y) = (p0[1].min(p1[1]).min(p2[1]), p0[1].max(p1[1]).max(p2[1]));
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        bx0 = bx0.min((min_x as usize).saturating_sub(6));
+        by0 = by0.min((min_y as usize).saturating_sub(6));
+        bx1 = bx1.max(((max_x as usize) + 7).min(w));
+        by1 = by1.max(((max_y as usize) + 7).min(h));
+        collar_tris.push((p0, p1, p2, ts));
+    }
+    if collar_tris.is_empty() || bx1 <= bx0 || by1 <= by0 {
+        return (0, 0);
+    }
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let mut occupied = vec![0u8; bw * bh];
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.uvs.len() || i1 >= asset.uvs.len() || i2 >= asset.uvs.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (uv_to_px(asset.uvs[i0]), uv_to_px(asset.uvs[i1]), uv_to_px(asset.uvs[i2]));
+        let (min_x, max_x) = (p0[0].min(p1[0]).min(p2[0]), p0[0].max(p1[0]).max(p2[0]));
+        let (min_y, max_y) = (p0[1].min(p1[1]).min(p2[1]), p0[1].max(p1[1]).max(p2[1]));
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        if (max_x as usize) < bx0 || (min_x as usize) >= bx1 || (max_y as usize) < by0 || (min_y as usize) >= by1 {
+            continue;
+        }
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (min_x.max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((max_x as usize) + 1).min(bx1);
+        let y0 = (min_y.max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((max_y as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    occupied[(py - by0) * bw + (px - bx0)] = 1;
+                }
+            }
+        }
+    }
+    let mut feathered = 0usize;
+    let mut rim_texels: Vec<(usize, usize, [u8; 3])> = Vec::new();
+    let mut visited = vec![0u8; bw * bh];
+    for (p0, p1, p2, ts) in collar_tris {
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((p0[0].max(p1[0]).max(p2[0]) as usize) + 1).min(bx1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((p0[1].max(p1[1]).max(p2[1]) as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if visited[bidx] != 0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    visited[bidx] = 1;
+                    let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
+                    let alpha = 0.85 * t;
+                    let off = (py * w + px) * 4;
+                    if alpha > 0.005 {
+                        for c in 0..3 {
+                            let cur = rgba[off + c] as f32;
+                            let blended = cur * (1.0 - alpha) + target_rgb[c] * alpha;
+                            rgba[off + c] = (blended + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        feathered += 1;
+                    }
+                    if t >= 0.80 {
+                        rim_texels.push((px, py, [rgba[off], rgba[off + 1], rgba[off + 2]]));
+                    }
+                }
+            }
+        }
+    }
+    let mut bled = 0usize;
+    for (rx, ry, rgb) in rim_texels {
+        let y_lo = ry.saturating_sub(4).max(by0);
+        let y_hi = (ry + 5).min(by1);
+        let x_lo = rx.saturating_sub(4).max(bx0);
+        let x_hi = (rx + 5).min(bx1);
+        for py in y_lo..y_hi {
+            for px in x_lo..x_hi {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if occupied[bidx] == 0 {
+                    occupied[bidx] = 2;
+                    let off = (py * w + px) * 4;
+                    rgba[off] = rgb[0];
+                    rgba[off + 1] = rgb[1];
+                    rgba[off + 2] = rgb[2];
+                    rgba[off + 3] = 255;
+                    bled += 1;
+                }
+            }
+        }
+    }
+    (feathered, bled)
+}
+
+/// Feathers the external spec/roughness map over the 11 cm neck collar band toward the collar-ring
+/// average so there is no specular highlight catch right along the neck seam.
+pub(crate) fn feather_neck_collar_spec_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    feather_neck_collar_aux_uv(asset, width, height, rgba, None)
+}
+
+/// Feathers a tangent-space normal map over the 11 cm neck collar band toward neutral `[128, 128, 255]`.
+#[allow(dead_code)]
+pub(crate) fn feather_neck_collar_normal_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    feather_neck_collar_aux_uv(asset, width, height, rgba, Some([128.0, 128.0, 255.0]))
 }
 
 /// Applies the selected [`SkinTonePreset`] in-place to linear RGBA8 pixel bytes (leaving alpha
@@ -8922,9 +9333,14 @@ impl BodyPackManager {
         let rough = current_skin_tune().rough;
         let fallback_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
         let tex_spec = if let Some((w, h, mut rgba)) = pack.load_texture_rgba(pack.manifest.textures.spec.as_deref()) {
+            let (s_feathered, s_bled) = feather_neck_collar_spec_uv(&asset, w, h, &mut rgba);
             raw_spec_rgba = Some((w, h, rgba.clone()));
             calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
-            viper::log!("body_packs: decoded & matte-calibrated external spec {w}x{h} for '{}' (rough={:.2})", pack.folder_name, rough);
+            viper::log!(
+                "body_packs: decoded & matte-calibrated external spec {w}x{h} for '{}' (rough={:.2}, neck_feather={s_feathered}px/bleed={s_bled}px)",
+                pack.folder_name,
+                rough,
+            );
             let name = format!("mr_bp_{}_s", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
         } else {
@@ -10739,5 +11155,30 @@ mod tests {
         // 1 px above the top rim UV edge (py=15, px=24) must be bled with skin color instead of black!
         let gutter_off = (15 * w + 24) * 4;
         assert!(rgba[gutter_off] > 150, "gutter R={}", rgba[gutter_off]);
+
+        // Verify spec/roughness feathering blends collar rim smoothly toward collar average
+        // and normal feathering blends collar rim smoothly toward neutral [128, 128, 255].
+        let mut spec = vec![0u8; w * h * 4];
+        let mut nrm = vec![0u8; w * h * 4];
+        for py in 0..h {
+            for px in 0..w {
+                let off = (py * w + px) * 4;
+                if (16..=32).contains(&px) && (16..=32).contains(&py) {
+                    spec[off..off + 4].copy_from_slice(&[if py < 20 { 220 } else { 60 }, 180, 200, 255]);
+                    nrm[off..off + 4].copy_from_slice(&[60, 210, 200, 255]);
+                } else {
+                    spec[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    nrm[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let (sf, sb) = feather_neck_collar_spec_uv(&asset, w as u32, h as u32, &mut spec);
+        let (nf, nb) = feather_neck_collar_normal_uv(&asset, w as u32, h as u32, &mut nrm);
+        assert!(sf > 0 && sb > 0, "spec feathered={sf} bled={sb}");
+        assert!(nf > 0 && nb > 0, "normal feathered={nf} bled={nb}");
+        let rim_off = (16 * w + 24) * 4;
+        assert!((nrm[rim_off] as i32 - 128).abs() < 25, "normal R={}", nrm[rim_off]);
+        assert!((nrm[rim_off + 1] as i32 - 128).abs() < 25, "normal G={}", nrm[rim_off + 1]);
+        assert!(nrm[rim_off + 2] > 235, "normal B={}", nrm[rim_off + 2]);
     }
 }

@@ -1698,7 +1698,7 @@ fn compute_uv_tangents(
 /// Overwrites `ch4` (`fmt=41`) and `ch9`/`ch10` (`fmt=41` or `fmt=24`) in a built SoA vertex
 /// buffer with true UV-aligned RAGE9 octahedral tangents + bitangent handedness so custom `.glb`/
 /// `.vrm` normal maps (`BumpTex`) shade cleanly with zero inverted/striped tangent-frame seams!
-fn patch_vb_uv_tangents(
+pub(crate) fn patch_vb_uv_tangents(
     vb: &mut BuiltSoaVb,
     tpl: &SoaTemplate,
     pos_vs: &[[f32; 3]],
