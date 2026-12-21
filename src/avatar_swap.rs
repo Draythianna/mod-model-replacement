@@ -3200,9 +3200,8 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
-                if baked_normal.is_some() {
-                    patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
-                }
+                // NOTE: keep `build_native_vb`'s default tangent frame on `avatar_swap` while
+                // `FLAT_NORMAL_RGBA` is bound so mirrored UV seams never develop dark bands.
                 if baked_emissive.is_some() {
                     crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
                 }
@@ -4167,16 +4166,11 @@ impl EnhancedAvatarSwap {
         } else {
             solid(tex_name, [255, 255, 255, 255])
         };
-        let pending_bump = if let Some((w, h, px)) = baked_normal {
-            viper::log!(
-                "model-replacement: uploading custom normal map {w}x{h} with UV-aligned RAGE9 octahedral tangents"
-            );
-            g.create_texture(&format!("{tex_name}_n"), w, h, &px)
-                .ok()
-                .or_else(|| solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA))
-        } else {
-            solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA)
-        };
+        // 11. Queue diffuse atlas, clean flat normal (avoids RAGE9 `BumpSampler` channel/OpenGL-Y
+        //     mismatch and 256px normal-atlas pixelation on multi-material avatars), neutral spec,
+        //     optional emissive atlas, and 3 overlay-neutralizing maps!
+        let _ = baked_normal;
+        let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
             g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
@@ -4512,18 +4506,28 @@ impl EnhancedAvatarSwap {
     /// Drives `.glb`/`.vrm` facial morph targets (maw/jaw visemes & eye blinks) from GTA VI's live
     /// `FACIAL_*` bones. Zero-overhead when no morph targets exist or weights are unchanged.
     fn tick_morphs(&mut self, ped: &Ped<'_>) {
-        if self.morph_parts.is_empty() || !self.morph_tracker.has_any() {
+        let manual_jaw = crate::morph_targets::manual_jaw_open();
+        if self.morph_parts.is_empty() || (!self.morph_tracker.has_any() && manual_jaw <= 0.0 && self.morph_last_weights[crate::morph_targets::MorphChannel::JawOpen as usize] <= 0.0) {
             return;
         }
         let now_ms = viper_rt::sys::now_ms();
         if now_ms.saturating_sub(self.morph_last_ms) < 33 {
             return;
         }
-        let skel = ped_skeleton(ped);
-        if !plausible(skel) {
-            return;
+        let mut w = if self.morph_tracker.has_any() {
+            let skel = ped_skeleton(ped);
+            if plausible(skel) {
+                self.morph_tracker.sample(skel)
+            } else {
+                [0.0f32; crate::morph_targets::NUM_MORPH_CHANNELS]
+            }
+        } else {
+            [0.0f32; crate::morph_targets::NUM_MORPH_CHANNELS]
+        };
+        if manual_jaw > 0.0 {
+            let ji = crate::morph_targets::MorphChannel::JawOpen as usize;
+            w[ji] = w[ji].max(manual_jaw);
         }
-        let w = self.morph_tracker.sample(skel);
         let mut max_diff = 0.0f32;
         for i in 0..crate::morph_targets::NUM_MORPH_CHANNELS {
             max_diff = max_diff.max((w[i] - self.morph_last_weights[i]).abs());

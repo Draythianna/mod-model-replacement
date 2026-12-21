@@ -632,11 +632,27 @@ fn is_jaw_joint_name(name: &str) -> bool {
         || c.starts_with("jaw")
 }
 
+/// Manual jaw-open override (`0..=100` percent) driven from `Facial Expressions -> Jaw Open`
+/// so custom `.glb`/`.vrm` avatars (including bone-only virtual jaws like `Beast_classic`)
+/// respond immediately to the menu slider in addition to live speech (`FACIAL_jaw`).
+static MANUAL_JAW_OPEN_PCT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub fn set_manual_jaw_open(v: f32) {
+    let pct = (v.clamp(0.0, 1.0) * 100.0 + 0.5) as u8;
+    MANUAL_JAW_OPEN_PCT.store(pct, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn manual_jaw_open() -> f32 {
+    MANUAL_JAW_OPEN_PCT.load(core::sync::atomic::Ordering::Relaxed) as f32 * 0.01
+}
+
 /// Synthesizes a virtual `MorphChannel::JawOpen` deformation for bone-only `.glb`/`.vrm` rigs
 /// (e.g. `Beast_classic`) that have a skinned `jaw` joint (and optional lower-teeth/tongue
 /// descendants) but NO authored `JawOpen`/`aa` morph targets.
 ///
-/// Rotating jaw-weighted vertices around the GLB's own `jaw` joint pivot (`~22 deg` downward)
+/// Rotating jaw-weighted vertices around the GLB's own `jaw` joint pivot (`~28 deg` downward)
 /// inside the CPU->GPU morph pipeline drives both live speech (`FACIAL_jaw`) and the manual
 /// `Facial Expressions -> Jaw Open` menu slider with ZERO 19 cm bone-pivot detachment!
 pub fn synthesize_jawbone_morph_if_missing(
@@ -645,11 +661,18 @@ pub fn synthesize_jawbone_morph_if_missing(
 ) -> usize {
     let jaw_pivot_from_ibm = |ji: usize| -> Option<[f32; 3]> {
         let m = asset.inverse_bind_matrices.get(ji)?;
-        // Column-major rigid inverse-bind matrix: joint bind pos = -(R^T * t).
+        // Handle both unit-scale rigid IBMs and uniformly scaled (e.g. cm->m) IBMs:
+        // for `M = [s*R | t]`, `M^-1 * 0 = -(R^T * t) / s = -(col_dot(M, t)) / |col|^2`.
+        let sx2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        let sy2 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+        let sz2 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+        if sx2 < 1e-10 || sy2 < 1e-10 || sz2 < 1e-10 {
+            return None;
+        }
         let p = [
-            -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]),
-            -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]),
-            -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]),
+            -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]) / sx2,
+            -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]) / sy2,
+            -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]) / sz2,
         ];
         (p[0].is_finite() && p[1].is_finite() && p[2].is_finite()).then_some(p)
     };
@@ -731,27 +754,55 @@ pub(crate) fn synthesize_jawbone_morph_from_slices<F: Fn(usize) -> Option<[f32; 
         return 0;
     }
 
+    // Auto-detect mesh up axis (Y-up for glTF/VRM vs Z-up for Blender/Unreal/FBX rigs) and mesh scale.
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for a in 0..3 {
+            if p[a].is_finite() {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    let span_y = hi[1] - lo[1];
+    let span_z = hi[2] - lo[2];
+    let (up_ax, fwd_ax) = if span_y >= span_z { (1usize, 2usize) } else { (2usize, 1usize) };
+    let body_h = (hi[up_ax] - lo[up_ax]).max(0.1);
+    let mean_p = [sum_p[0] / sum_w, sum_p[1] / sum_w, sum_p[2] / sum_w];
+    let mut fallback_pivot = mean_p;
+    fallback_pivot[up_ax] += 0.025 * body_h;
+    fallback_pivot[fwd_ax] -= 0.035 * body_h;
+    let max_pivot_dist = (0.45 * body_h).max(0.35);
     let pivot = joint_bind_pos(jaw_idx)
-        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
-        .unwrap_or([sum_p[0] / sum_w, sum_p[1] / sum_w + 0.03, sum_p[2] / sum_w - 0.04]);
+        .filter(|p| {
+            let dx = p[0] - mean_p[0];
+            let dy = p[1] - mean_p[1];
+            let dz = p[2] - mean_p[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            d2.is_finite() && d2 <= max_pivot_dist * max_pivot_dist
+        })
+        .unwrap_or(fallback_pivot);
 
-    // Detect whether the snout/chin points +Z or -Z relative to the jaw pivot so opening ALWAYS
-    // rotates the chin DOWNWARD (-Y)!
-    let mean_dz = (sum_p[2] / sum_w) - pivot[2];
-    let dir_sign = if mean_dz < -1e-4 { -1.0f32 } else { 1.0f32 };
-    // ~22 deg max opening: cos(0.384) = 0.9272, sin(0.384) = 0.3746.
-    const COS_A: f32 = 0.927_183_9;
-    let sin_a = 0.374_606_6 * dir_sign;
+    // Detect whether the snout/chin points +fwd or -fwd relative to the jaw pivot so opening
+    // ALWAYS rotates the chin DOWNWARD (-up_ax)!
+    let mean_dfwd = mean_p[fwd_ax] - pivot[fwd_ax];
+    let dir_sign = if mean_dfwd < -1e-4 { -1.0f32 } else { 1.0f32 };
+    // ~28 deg max opening: cos(0.4887) = 0.8829, sin(0.4887) = 0.4695.
+    const COS_A: f32 = 0.882_947_6;
+    let sin_a = 0.469_471_6 * dir_sign;
 
     let mut samples: Vec<MorphSample> = Vec::with_capacity(jaw_verts.len());
     for (vi, jw) in jaw_verts {
         let p = positions[vi];
-        let dy = p[1] - pivot[1];
-        let dz = p[2] - pivot[2];
-        let ny = dy * COS_A - dz * sin_a;
-        let nz = dy * sin_a + dz * COS_A;
-        let delta = [0.0, (ny - dy) * jw, (nz - dz) * jw];
-        if delta[1] * delta[1] + delta[2] * delta[2] > 1e-10 {
+        let du = p[up_ax] - pivot[up_ax];
+        let df = p[fwd_ax] - pivot[fwd_ax];
+        let nu = du * COS_A - df * sin_a;
+        let nf = du * sin_a + df * COS_A;
+        let mut delta = [0.0f32; 3];
+        delta[up_ax] = (nu - du) * jw;
+        delta[fwd_ax] = (nf - df) * jw;
+        if delta[up_ax] * delta[up_ax] + delta[fwd_ax] * delta[fwd_ax] > 1e-10 {
             samples.push(MorphSample { base_pos: p, delta });
         }
     }
@@ -1312,5 +1363,38 @@ mod tests {
         // Both chin and lower teeth sit in front (+Z) of pivot, so opening moves them downward (-Y).
         assert!(ch[0].delta[1] < -0.02, "chin delta={:?}", ch[0].delta);
         assert!(ch[1].delta[1] < -0.02, "teeth delta={:?}", ch[1].delta);
+    }
+
+    #[test]
+    fn synthesize_jawbone_morph_handles_z_up_and_bad_pivot_fallback() {
+        // Z-up FBX/Blender-style beast rig (height along Z = 0.0..1.8, snout along +Y).
+        let joint_names = [String::from("Head"), String::from("Jaw")];
+        let joint_parents = [None, Some(0)];
+        let positions = [
+            [0.0, 0.0, 0.0],    // foot (establishes Z-up span = 1.8)
+            [0.0, 0.05, 1.80],  // top of head
+            [0.0, 0.14, 1.52],  // lower jaw / snout tip
+        ];
+        let joints = [[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]];
+        let weights = [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+
+        let mut bank: Option<MorphBank> = None;
+        // Pass a bogus 100x scaled pivot far away from the head -> must fall back cleanly and rotate -Z!
+        let n = synthesize_jawbone_morph_from_slices(
+            &positions,
+            &joints,
+            &weights,
+            &joint_names,
+            &joint_parents,
+            |_| Some([0.0, 100.0, 150.0]),
+            &mut bank,
+        );
+        assert_eq!(n, 1);
+        let ch = &bank.unwrap().channels[MorphChannel::JawOpen as usize];
+        assert!(ch[0].delta[2] < -0.01, "expected downward -Z jaw delta on Z-up rig, got {:?}", ch[0].delta);
+
+        set_manual_jaw_open(0.75);
+        assert!((manual_jaw_open() - 0.75).abs() < 0.02);
+        set_manual_jaw_open(0.0);
     }
 }

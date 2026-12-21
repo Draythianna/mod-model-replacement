@@ -5941,7 +5941,8 @@ fn install_pack_on_ped(
     let mut fitted = false;
     let mut last_overflow_reason = String::new();
 
-    for _attempt in 0..8 {
+    for attempt in 0..8usize {
+        let vanilla_seam_tol = [0.12f32, 0.20, 0.32, 1.0][attempt.min(3)];
         let budget = budgets(&cands, mpt, vpt, &scale);
         let assigned = if vanilla_hybrid_active {
             assign_vanilla_hybrid(&budget)
@@ -5979,8 +5980,8 @@ fn install_pack_on_ped(
                 && vanilla_grids.get(ci).and_then(|g| g.as_ref()).is_some();
             let (order, projected_uvs, local_idx, seam_splits) = if is_vanilla_part {
                 let grid = vanilla_grids[ci].as_ref().unwrap();
-                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid(
-                    &tris, flip, &pos_bind, &nvs, grid,
+                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_with_tol(
+                    &tris, flip, &pos_bind, &nvs, grid, vanilla_seam_tol,
                 );
                 (proj.order, Some(proj.uvs), proj.local_indices, proj.seam_splits)
             } else {
@@ -6131,16 +6132,11 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
-            let Some(mut vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+            let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
                 scale[ci] *= 0.75;
                 overflow = true;
                 continue;
             };
-            if is_vanilla_part {
-                // Live vanilla `BumpTex` is a real tangent-space normal map — patch true UV-aligned
-                // octahedral tangents into `ch4`/`ch9`/`ch10` so normal-map lighting never inverts!
-                crate::avatar_swap::patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
-            }
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
@@ -6164,6 +6160,12 @@ fn install_pack_on_ped(
                 );
                 let r_vb = vb_len as f32 / vb.bytes.len().max(1) as f32;
                 let r_md = md_len as f32 / (md_words.len() * 4).max(1) as f32;
+                if is_vanilla_part && seam_splits > 0 && attempt < 3 && vb.bytes.len() > vb_len && md_words.len() * 4 <= md_len {
+                    // First relax `vanilla_seam_tol` on the next attempt BEFORE shrinking `scale[ci]`
+                    // so total triangle budget never drops below `tri_count`!
+                    overflow = true;
+                    continue;
+                }
                 let shrink = if is_vanilla_part {
                     (r_vb.min(r_md) * 0.96).clamp(0.65, 0.94)
                 } else {

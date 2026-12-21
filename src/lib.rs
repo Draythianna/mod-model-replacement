@@ -104,7 +104,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.37";
+pub const MOD_VERSION: &str = "0.4.3-beta.38";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -5481,6 +5481,11 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
     s.facial.pose = s.facial.pose.clamped();
     s.facial.clear_cache();
+    morph_targets::set_manual_jaw_open(if s.facial.enabled {
+        s.facial.pose.jaw_open * s.facial.pose.intensity
+    } else {
+        0.0
+    });
 
     if let Some(pv) = get(protagonist_swap::CFG_VOICE_KEY) {
         s.protagonist.set_voice_mode(g, protagonist_swap::VoiceMode::parse(pv));
@@ -7964,6 +7969,7 @@ impl ReplaceMenu {
                         0 => {
                             s.facial_target = s.facial_target.next();
                             s.facial.enabled = s.facial_target != FacialTarget::Off;
+                            morph_targets::set_manual_jaw_open(if s.facial.enabled { s.facial.pose.jaw_open * s.facial.pose.intensity } else { 0.0 });
                         }
                         1 => {
                             let cur = s.facial.preset;
@@ -7974,6 +7980,7 @@ impl ReplaceMenu {
                                 .unwrap_or(0);
                             let next = FacialPreset::ALL[idx];
                             s.facial.set_preset(next);
+                            morph_targets::set_manual_jaw_open(if s.facial.enabled { s.facial.pose.jaw_open * s.facial.pose.intensity } else { 0.0 });
                         }
                         2 => {
                             const STEPS: &[f32] = &[0.0, 0.25, 0.5, 0.75, 1.0];
@@ -7981,6 +7988,7 @@ impl ReplaceMenu {
                             let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(1);
                             s.facial.pose.jaw_open = STEPS[idx];
                             s.facial.preset = FacialPreset::Custom;
+                            morph_targets::set_manual_jaw_open(s.facial.pose.jaw_open * s.facial.pose.intensity.max(0.01));
                         }
                         3 => {
                             const STEPS: &[f32] = &[-1.0, -0.5, 0.0, 0.5, 1.0];

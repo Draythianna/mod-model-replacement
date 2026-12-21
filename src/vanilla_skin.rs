@@ -221,11 +221,11 @@ pub struct VanillaSurfaceGrid {
 }
 
 const GRID_CELL: f32 = 0.04;
-/// Maximum UV delta (`|du|` or `|dv|`) allowed within a single chart for per-triangle projection
-/// (0.08 keeps IDW strictly inside one UV island on Lucia's torso/arms/legs atlas).
-const CHART_UV_TOL: f32 = 0.08;
-/// UV difference threshold at which a shared mesh vertex is split cleanly along a vanilla UV seam.
-const SEAM_SPLIT_UV_TOL: f32 = 0.06;
+/// Maximum UV delta (`|du|` or `|dv|`) allowed within a single chart for per-triangle projection.
+const CHART_UV_TOL: f32 = 0.10;
+/// Default UV difference threshold at which a shared mesh vertex is split cleanly along a vanilla
+/// UV seam (can be relaxed adaptively if a host's VB is tight).
+pub const SEAM_SPLIT_UV_TOL: f32 = 0.12;
 
 /// Chooses the dedicated VaM-detail host index (`ci > 0`) for `detail_tris` triangles given each
 /// host candidate's estimated triangle capacity `host_tri_caps`.
@@ -430,13 +430,26 @@ pub struct ProjectedPartMesh {
 }
 
 /// Projects `tris` onto `grid` with per-triangle chart-consistent, normal-aware UVs and automatic
-/// UV-seam vertex splitting so ZERO triangles stretch across a vanilla UV cut or opposite surface!
+/// UV-seam vertex splitting (using `SEAM_SPLIT_UV_TOL`).
 pub fn project_tris_onto_vanilla_grid(
     tris: &[[u32; 3]],
     flip: bool,
     pos_bind: &[[f32; 3]],
     nrm_bind: &[[f32; 3]],
     grid: &VanillaSurfaceGrid,
+) -> ProjectedPartMesh {
+    project_tris_onto_vanilla_grid_with_tol(tris, flip, pos_bind, nrm_bind, grid, SEAM_SPLIT_UV_TOL)
+}
+
+/// Projects `tris` onto `grid` with a configurable `seam_tol` so tight host VBs can adaptively
+/// relax seam splitting instead of overflowing and dropping below the mesh's triangle count!
+pub fn project_tris_onto_vanilla_grid_with_tol(
+    tris: &[[u32; 3]],
+    flip: bool,
+    pos_bind: &[[f32; 3]],
+    nrm_bind: &[[f32; 3]],
+    grid: &VanillaSurfaceGrid,
+    seam_tol: f32,
 ) -> ProjectedPartMesh {
     let mut order: Vec<u32> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -479,8 +492,7 @@ pub fn project_tris_onto_vanilla_grid(
             let uv = grid.project_in_chart(corners[k], cnrms[k], anchor_uv);
             let bucket = vert_buckets.entry(ov).or_default();
             let existing = bucket.iter().find(|&&(_, buv)| {
-                (buv[0] - uv[0]).abs() <= SEAM_SPLIT_UV_TOL
-                    && (buv[1] - uv[1]).abs() <= SEAM_SPLIT_UV_TOL
+                (buv[0] - uv[0]).abs() <= seam_tol && (buv[1] - uv[1]).abs() <= seam_tol
             });
             let local_id = if let Some(&(id, _)) = existing {
                 id
