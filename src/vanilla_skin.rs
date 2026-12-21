@@ -469,7 +469,13 @@ pub fn partition_detail_triangles_with_masks(
                 }
             }
             let have_geo_bounds = geo_z_min.is_finite() && geo_y_min.is_finite() && geo_x_cnt > 0;
-            let geo_x_mid = if geo_x_cnt > 0 { geo_x_sum / geo_x_cnt as f32 } else { pelvis_pos[0] };
+            let geo_x_mid = if pelvis_pos[0].is_finite() {
+                pelvis_pos[0]
+            } else if geo_x_cnt > 0 {
+                geo_x_sum / geo_x_cnt as f32
+            } else {
+                0.0
+            };
             let mut hits = 0usize;
             for (ti, tri) in indices.chunks_exact(3).enumerate() {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -490,9 +496,18 @@ pub fn partition_detail_triangles_with_masks(
                         if cz > geo_z_min + 0.032 && cy < geo_y_min + 0.045 {
                             continue;
                         }
-                        // 2. Exterior crotch / labia majora / glute wings: keep ONLY inner midline cleft!
+                        // 2. Exterior crotch / outer labia majora / perineum / anus halo:
+                        //    keep ONLY the narrow inner mucosal cleft (`< 6mm`), tight anus opening
+                        //    (`< 5mm`), and internal pelvic vaginal canal (`< 22mm` inside pelvis)!
                         let in_internal_canal = cz > geo_z_min + 0.035 && cy >= geo_y_min + 0.045;
-                        let max_ax = if in_internal_canal { 0.024 } else { 0.012 };
+                        let in_rear_perineum = !in_internal_canal && cy > geo_y_min + 0.085;
+                        let max_ax = if in_internal_canal {
+                            0.022
+                        } else if in_rear_perineum {
+                            0.005
+                        } else {
+                            0.006
+                        };
                         if ax > max_ax {
                             continue;
                         }
@@ -960,7 +975,9 @@ pub fn assign_vanilla_hybrid_waist_surface(
                 }
             }
         }
-        for _ in 0..2 {
+        // Heavy 6-pass circular smoothing so the waist contour is ultra-smooth across hip flanks
+        // (eliminating diagonal staircase steps across quads).
+        for _ in 0..6 {
             let prev = z_cut;
             for b in 0..BINS {
                 let bl = (b + BINS - 1) % BINS;
@@ -968,14 +985,26 @@ pub fn assign_vanilla_hybrid_waist_surface(
                 z_cut[b] = 0.25 * prev[bl] + 0.50 * prev[b] + 0.25 * prev[br];
             }
         }
-        for &(ti, c, _) in &band_tris {
-            let a = fast_atan2(c[1], c[0]) + core::f32::consts::PI;
+        // Vertex-level classification (`v_is_upper`) so both triangles of a horizontal quad ring
+        // stay on the same side instead of splitting diagonally into sawtooth triangles!
+        let eval_cut = |px: f32, py: f32| -> f32 {
+            let a = fast_atan2(py, px) + core::f32::consts::PI;
             let f = (a / (2.0 * core::f32::consts::PI)) * (BINS as f32);
             let b0 = (f as usize) % BINS;
             let b1 = (b0 + 1) % BINS;
             let frac = (f - (f as usize) as f32).clamp(0.0, 1.0);
-            let cut = z_cut[b0] * (1.0 - frac) + z_cut[b1] * frac;
-            tri_host[ti] = if c[2] >= cut { upper_ci } else { lower_ci };
+            z_cut[b0] * (1.0 - frac) + z_cut[b1] * frac
+        };
+        for &(ti, _, _) in &band_tris {
+            let base = ti * 3;
+            let mut up_verts = 0u8;
+            for k in 0..3 {
+                let p = pos_bind[indices[base + k] as usize];
+                if p[2] >= eval_cut(p[0], p[1]) {
+                    up_verts += 1;
+                }
+            }
+            tri_host[ti] = if up_verts >= 2 { upper_ci } else { lower_ci };
         }
 
         // 2-pass edge-adjacency majority filter on waist-band triangles: flips any isolated
@@ -1332,7 +1361,9 @@ pub fn detect_upper_torso_landmarks(
                 delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
             );
             if dlen > 0.001 && dlen < 0.08 {
-                warp.anchors.push((vp, delta, 0.055));
+                // Tight 3.8 cm sigma covers the entire nipple/areola cleanly while falling off
+                // to <10% at the inframammary crease (~6 cm below), preventing under-breast stretch!
+                warp.anchors.push((vp, delta, 0.038));
                 parts.push(alloc::format!(
                     "{label}=({:+.1},{:+.1},{:+.1})mm",
                     delta[0] * 1000.0,
@@ -2422,31 +2453,33 @@ mod tests {
 
     #[test]
     fn masks_bin_excludes_pubis_and_outer_labia_majora_keeping_inner_cleft_and_canal() {
-        // 4 geograft triangles:
+        // 5 geograft triangles:
         // Tri 0: inner vulva cleft / labia minora (x=0.0, z=-0.17, y=-0.06) -> detail (true)!
         // Tri 1: front pubis mound (x=0.0, z=-0.11, y=-0.11) -> vanilla (false)!
         // Tri 2: internal vaginal canal (x=0.015, z=-0.12, y=-0.02) -> detail (true)!
-        // Tri 3: outer labia majora / glute wing (x=0.028, z=-0.16, y=-0.05) -> vanilla (false)!
+        // Tri 3: outer labia majora lip (x=0.010, z=-0.16, y=-0.05) -> vanilla (false)!
+        // Tri 4: outer anus halo (x=0.008, z=-0.16, y=-0.01) -> vanilla (false)!
         let pos = [
-            [-0.004, -0.06, -0.17], [0.004, -0.06, -0.17], [0.0, -0.05, -0.16],
-            [-0.004, -0.11, -0.11], [0.004, -0.11, -0.11], [0.0, -0.11, -0.10],
+            [-0.002, -0.06, -0.17], [0.002, -0.06, -0.17], [0.0, -0.05, -0.16],
+            [-0.002, -0.11, -0.11], [0.002, -0.11, -0.11], [0.0, -0.11, -0.10],
             [0.012, -0.02, -0.12], [0.018, -0.02, -0.12], [0.015, -0.01, -0.11],
-            [0.025, -0.05, -0.16], [0.032, -0.05, -0.16], [0.028, -0.04, -0.15],
+            [0.011, -0.05, -0.16], [0.015, -0.05, -0.16], [0.013, -0.04, -0.15],
+            [0.009, -0.01, -0.16], [0.013, -0.01, -0.16], [0.011, -0.01, -0.15],
         ];
-        let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-        let gflags = [true; 12];
+        let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let gflags = [true; 15];
         let mats = [String::from("vam2gta6_skin_pbr")];
         let (flags, src) = partition_detail_triangles_with_masks(
             &pos,
             &idx,
-            &[0, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
             &mats,
             &[],
             Some(&gflags),
             [0.0, 0.0, -0.05],
         );
         assert_eq!(src, "masks_bin");
-        assert_eq!(flags, vec![true, false, true, false], "pubis (1) and outer labia/wing (3) must stay vanilla skin");
+        assert_eq!(flags, vec![true, false, true, false, false], "pubis (1), outer labia (3), and outer anus halo (4) must stay vanilla skin");
     }
 
     #[test]

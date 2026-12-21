@@ -5974,11 +5974,12 @@ fn install_pack_on_ped(
         );
     }
 
-    // 2-ring Laplacian-smoothed macro normals for Vanilla Skin barycentric UV lookup ONLY
-    // (preserving crisp original `nvs` for GPU lighting): prevents steep 3D nipple-nub normals
-    // from mangling vanilla Lucia's painted areola/nipple projection.
+    // 4-ring Laplacian-smoothed macro normals for Vanilla Skin barycentric UV lookup ONLY
+    // (preserving crisp original `nvs` for GPU lighting): blends steep 3D nipple-nub and
+    // downward-facing inframammary crease normals into the surrounding chest contour so
+    // barycentric projection walks smoothly across the under-breast crease with zero stretching!
     let macro_nvs: Vec<[f32; 3]> = if vanilla_hybrid_active {
-        crate::vanilla_skin::smooth_macro_normals(&work_indices, &nvs, 2)
+        crate::vanilla_skin::smooth_macro_normals(&work_indices, &nvs, 4)
     } else {
         Vec::new()
     };
