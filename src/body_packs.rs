@@ -5866,13 +5866,20 @@ fn install_pack_on_ped(
                 } else {
                     Vec::new()
                 };
-                // Filter out out-of-range UDIM waistband strip vertices (`u > 1.02 || v > 1.02`) on
-                // lower-body legs hosts (`z_lo <= -0.40`) so they never bleed a lighter band onto hips!
-                let filter_waistband = z_lo <= -0.40;
-                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris(
+                // Strip Rockstar's overlapping waist-wrap strips on BOTH upper-body (`v < 0.25`
+                // wrapped lower-body overlap) and lower-body (`u/v > 1.02` UDIM waistband +
+                // `v > 0.75` wrapped upper-body overlap) so neither bleeds a pale band onto hips!
+                let waist_filter = if z_hi > 0.30 && z_lo > -0.40 {
+                    crate::vanilla_skin::WaistWrapFilter::UpperTorso
+                } else if z_lo <= -0.40 {
+                    crate::vanilla_skin::WaistWrapFilter::LowerLegs
+                } else {
+                    crate::vanilla_skin::WaistWrapFilter::None
+                };
+                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered(
                     samples,
                     vanilla_tris,
-                    filter_waistband,
+                    waist_filter,
                 );
                 host_diag.push(format!(
                     "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
@@ -5990,10 +5997,20 @@ fn install_pack_on_ped(
                 .max_by_key(|&ci| vanilla_host_meta[ci].tri_cap)
         });
         if let (Some(uci), Some(lci)) = (upper_ci, lower_ci) {
-            let u_zlo = vanilla_host_meta[uci].z_lo;
+            let u_zlo = vanilla_grids
+                .get(uci)
+                .and_then(|g| g.as_ref())
+                .and_then(|g| g.clean_torso_z_bounds())
+                .map(|(lo, _)| lo)
+                .unwrap_or(vanilla_host_meta[uci].z_lo);
             let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
-            let l_zhi = vanilla_host_meta[l_donor].z_hi;
-            let waist_z = ((u_zlo + l_zhi) * 0.5).clamp(-0.08, 0.02);
+            let l_zhi = vanilla_grids
+                .get(l_donor)
+                .and_then(|g| g.as_ref())
+                .and_then(|g| g.clean_torso_z_bounds())
+                .map(|(_, hi)| hi)
+                .unwrap_or(vanilla_host_meta[l_donor].z_hi);
+            let waist_z = ((u_zlo + l_zhi) * 0.5).clamp(-0.06, 0.05);
             Some((uci, lci, waist_z))
         } else {
             None
@@ -6001,6 +6018,41 @@ fn install_pack_on_ped(
     } else {
         None
     };
+
+    // Automatic 3D landmark RBF alignment (nipples + belly button) on the upper torso host so
+    // vanilla Lucia's painted areola/nipple & navel land dead-center on ANY VaM body preset!
+    let upper_landmark_warp: Option<(usize, crate::vanilla_skin::SurfaceLandmarkWarp)> =
+        if vanilla_hybrid_active {
+            let uci_opt = cloned_waist_split
+                .map(|(uci, _, _)| uci)
+                .or_else(|| {
+                    (0..cands.len())
+                        .filter(|&ci| Some(ci) != detail_ci && host_vanilla_donor[ci].is_some())
+                        .max_by(|&a, &b| vanilla_host_z_max[a].total_cmp(&vanilla_host_z_max[b]))
+                });
+            uci_opt.and_then(|uci| {
+                let dci = host_vanilla_donor[uci]?;
+                let ugrid = vanilla_grids.get(dci)?.as_ref()?;
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+                let (warp, summary) = crate::vanilla_skin::detect_upper_torso_landmarks(
+                    &pos_bind,
+                    proj_nrms,
+                    ugrid,
+                    vanilla_host_meta[dci].z_hi,
+                );
+                viper::log!(
+                    "body_packs: Vanilla Skin landmarks (c[{}], waist_z={}): {}",
+                    cands[dci].idx,
+                    cloned_waist_split
+                        .map(|(_, _, wz)| format!("{wz:+.3}m"))
+                        .unwrap_or_else(|| String::from("n/a")),
+                    summary,
+                );
+                (!warp.is_empty()).then_some((dci, warp))
+            })
+        } else {
+            None
+        };
 
     let pelvis_anchor = pelvis_bi
         .and_then(|bi| binds.get(bi as usize).copied().flatten())
@@ -6084,8 +6136,11 @@ fn install_pack_on_ped(
             let (order, projected_uvs, projected_uv1s, projected_uv2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
                 let grid = vanilla_grids[dci].as_ref().unwrap();
                 let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
-                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_with_tol(
-                    &tris, flip, &pos_bind, proj_nrms, grid, vanilla_seam_tol,
+                let warp_opt = upper_landmark_warp
+                    .as_ref()
+                    .and_then(|(wci, w)| (*wci == dci).then_some(w));
+                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_warped(
+                    &tris, flip, &pos_bind, proj_nrms, grid, vanilla_seam_tol, warp_opt,
                 );
                 (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), proj.local_indices, proj.seam_splits)
             } else {

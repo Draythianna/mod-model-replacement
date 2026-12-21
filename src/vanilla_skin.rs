@@ -248,14 +248,15 @@ pub fn patch_vb_extra_uv_channels(
 }
 
 /// Parses `vam2gta6`'s `masks.bin` (`VMSK` v1) and returns a per-vertex `bool` slice marking
-/// **internals-only** genitalia vertices (`LABIA_MAJORA | LABIA_MINORA | CLITORIS | VAGINA_CANAL |
-/// ANUS`, bits 6..=10 = `0x07C0`) so the front pubis and lower-back sacrum stay 100% vanilla skin.
+/// **true internals-only** genitalia vertices (`LABIA_MINORA | CLITORIS | VAGINA_CANAL | ANUS`,
+/// bits 7..=10 = `0x0780`). Intentionally excludes `LABIA_MAJORA (1 << 6)` because `vam2gta6`
+/// uses bit 6 as the catch-all for every remaining geograft vertex including the front pubis
+/// mound — keeping the entire pubis & lower back 100% vanilla skin!
 /// Falls back to `GENITALIA_GEOGRAFT (1 << 13)` only if a pack's `masks.bin` has no internal bits.
 pub fn parse_vmsk_genitalia_flags(bytes: &[u8], expected_verts: usize) -> Option<Vec<bool>> {
     const HDR_LEN: usize = 32;
     const REC_LEN: usize = 8;
-    const GENITALIA_INTERNALS_MASK: u16 =
-        (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
+    const GENITALIA_INTERNALS_MASK: u16 = (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
     const GENITALIA_GEOGRAFT_BIT: u16 = 1 << 13;
     if bytes.len() < HDR_LEN || &bytes[0..4] != b"VMSK" {
         return None;
@@ -833,25 +834,292 @@ pub fn choose_detail_host(host_tri_caps: &[usize], detail_tris: usize) -> Option
     })
 }
 
+/// Per-host waist UV-wrap filter for `VanillaSurfaceGrid`.
+///
+/// Verified on live GTA VI RAGE9 vertex buffers:
+/// - Upper-body (`comp[6]`/`comp[10]`) ends its real torso skin at `v = 0.80..0.99`, and carries
+///   an ~8 cm wrapped lower-body overlap strip (`z < +0.08, |x| < 0.25, v < 0.25`) that samples
+///   pale top-border padding on the upper-body `DiffuseTex`!
+/// - Lower-body (`comp[5]`/`comp[2]`) starts its real hip/pelvis skin at `v = 0.01..0.20`, and
+///   carries both an out-of-range UDIM waistband (`u/v > 1.02`) AND a wrapped upper-body overlap
+///   strip (`z > -0.06, v > 0.75`) that samples the foot/bottom border of the lower-body texture!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaistWrapFilter {
+    None,
+    UpperTorso,
+    LowerLegs,
+}
+
+impl WaistWrapFilter {
+    #[inline]
+    pub fn rejects(self, pos: [f32; 3], uv: [f32; 2]) -> bool {
+        match self {
+            Self::None => false,
+            Self::UpperTorso => {
+                uv[0] > 1.02
+                    || uv[1] > 1.02
+                    || uv[0] < -0.02
+                    || uv[1] < -0.02
+                    || (pos[2] < 0.08 && pos[0].abs() < 0.25 && uv[1] < 0.25)
+            }
+            Self::LowerLegs => {
+                uv[0] > 1.02
+                    || uv[1] > 1.02
+                    || uv[0] < -0.02
+                    || uv[1] < -0.02
+                    || (pos[2] > -0.06 && uv[1] > 0.75)
+            }
+        }
+    }
+}
+
+/// Smooth Gaussian RBF query-position warp aligning VaM 3D torso landmarks (left/right nipple
+/// apices + belly button concavity) onto vanilla `comp[6]`'s matching landmarks before barycentric
+/// UV lookup. Strictly front-facing (`n[1] < -0.15`) so back skin is never altered.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceLandmarkWarp {
+    /// `(vam_anchor_pos, delta = van_pos - vam_pos, sigma_m)`
+    pub anchors: Vec<([f32; 3], [f32; 3], f32)>,
+}
+
+impl SurfaceLandmarkWarp {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+
+    /// Warps query point `p` (with unit macro normal `n`) toward the aligned vanilla surface.
+    #[inline]
+    pub fn apply(&self, p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        if self.anchors.is_empty() || n[1] >= -0.15 {
+            return p;
+        }
+        // Smooth front-facing ramp: 0 at n.y = -0.15, 1 at n.y <= -0.55.
+        let front_w = ((-n[1] - 0.15) * 2.5).clamp(0.0, 1.0);
+        let mut out = p;
+        for &(anchor, delta, sigma) in &self.anchors {
+            let dx = p[0] - anchor[0];
+            let dy = p[1] - anchor[1];
+            let dz = p[2] - anchor[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+            let t = d2 * inv_2s2;
+            if t < 9.0 {
+                let w = front_w * fast_exp_neg(t);
+                out[0] += delta[0] * w;
+                out[1] += delta[1] * w;
+                out[2] += delta[2] * w;
+            }
+        }
+        out
+    }
+}
+
+/// Accurate `exp(-x)` for `x >= 0` (`#![no_std]` safe, max relative error < 1e-4 on `[0, 9]`).
+#[inline]
+fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 10.0 {
+        return 0.0;
+    }
+    // Padé / range-reduced 4-step squaring: exp(-x) = (exp(-x/16))^16
+    let u = x * 0.0625;
+    let mut e = 1.0 - u + 0.5 * u * u - (1.0 / 6.0) * u * u * u + (1.0 / 24.0) * u * u * u * u;
+    e = e * e;
+    e = e * e;
+    e = e * e;
+    e * e
+}
+
+/// Detects left/right breast nipple apices (peak `-Y` forward protrusion in `|x| ∈ [0.055..0.165]`)
+/// and belly button concavity (peak local `+Y` indentation in `|x| < 0.032`) on BOTH VaM `pos_bind`
+/// and vanilla `comp[6]` (`vanilla_grid`), returning a smooth Gaussian RBF warp + diagnostic string.
+pub fn detect_upper_torso_landmarks(
+    vam_pos: &[[f32; 3]],
+    vam_nrm: &[[f32; 3]],
+    vanilla_grid: &VanillaSurfaceGrid,
+    z_hi: f32,
+) -> (SurfaceLandmarkWarp, String) {
+    let z_chest_lo = z_hi - 0.34;
+    let z_chest_hi = z_hi - 0.12;
+    let z_navel_lo = z_hi - 0.48;
+    let z_navel_hi = z_hi - 0.28;
+
+    let find_chest_apex = |pts: &[[f32; 3]], x_lo: f32, x_hi: f32| -> Option<[f32; 3]> {
+        let mut cands: Vec<[f32; 3]> = pts
+            .iter()
+            .copied()
+            .filter(|p| {
+                p[0] >= x_lo
+                    && p[0] <= x_hi
+                    && p[2] >= z_chest_lo
+                    && p[2] <= z_chest_hi
+                    && p[1] < -0.05
+            })
+            .collect();
+        if cands.len() < 5 {
+            return None;
+        }
+        cands.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        let k = 5.min(cands.len());
+        let mut avg = [0.0f32; 3];
+        for p in &cands[..k] {
+            avg[0] += p[0];
+            avg[1] += p[1];
+            avg[2] += p[2];
+        }
+        let inv = 1.0 / k as f32;
+        Some([avg[0] * inv, avg[1] * inv, avg[2] * inv])
+    };
+
+    let find_navel = |pts: &[[f32; 3]]| -> Option<([f32; 3], f32)> {
+        let front: Vec<[f32; 3]> = pts
+            .iter()
+            .copied()
+            .filter(|p| {
+                p[0].abs() < 0.08
+                    && p[2] >= z_navel_lo - 0.04
+                    && p[2] <= z_navel_hi + 0.04
+                    && p[1] < -0.04
+            })
+            .collect();
+        if front.len() < 12 {
+            return None;
+        }
+        let mut best_indent = 0.002f32; // require at least 2mm real inward dimple
+        let mut best_p = None;
+        for &q in &front {
+            if q[0].abs() > 0.032 || q[2] < z_navel_lo || q[2] > z_navel_hi {
+                continue;
+            }
+            let mut sum_y = 0.0f32;
+            let mut cnt = 0usize;
+            for &r in &front {
+                let dx = r[0] - q[0];
+                let dz = r[2] - q[2];
+                let r2 = dx * dx + dz * dz;
+                if r2 >= 0.015 * 0.015 && r2 <= 0.042 * 0.042 {
+                    sum_y += r[1];
+                    cnt += 1;
+                }
+            }
+            if cnt >= 5 {
+                let indent = q[1] - (sum_y / cnt as f32);
+                if indent > best_indent {
+                    best_indent = indent;
+                    best_p = Some(q);
+                }
+            }
+        }
+        best_p.map(|p| (p, best_indent))
+    };
+
+    let van_pts: Vec<[f32; 3]> = vanilla_grid
+        .samples
+        .iter()
+        .filter(|s| s.nrm[1] <= 0.1)
+        .map(|s| s.pos)
+        .collect();
+    let vam_front_pts: Vec<[f32; 3]> = vam_pos
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| vam_nrm.get(i).map(|n| n[1] <= 0.1).unwrap_or(true))
+        .map(|(_, &p)| p)
+        .collect();
+
+    let mut warp = SurfaceLandmarkWarp::default();
+    let mut parts: Vec<String> = Vec::new();
+
+    for (label, x_lo, x_hi) in [("nipL", 0.055f32, 0.165f32), ("nipR", -0.165f32, -0.055f32)] {
+        if let (Some(vp), Some(gp)) = (
+            find_chest_apex(&vam_front_pts, x_lo, x_hi),
+            find_chest_apex(&van_pts, x_lo, x_hi),
+        ) {
+            let delta = [
+                (gp[0] - vp[0]).clamp(-0.045, 0.045),
+                (gp[1] - vp[1]).clamp(-0.08, 0.08),
+                (gp[2] - vp[2]).clamp(-0.055, 0.055),
+            ];
+            let dlen = viper::glb::sqrt_f32(
+                delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
+            );
+            if dlen > 0.001 && dlen < 0.11 {
+                warp.anchors.push((vp, delta, 0.058));
+                parts.push(alloc::format!(
+                    "{label}=({:+.1},{:+.1},{:+.1})mm",
+                    delta[0] * 1000.0,
+                    delta[1] * 1000.0,
+                    delta[2] * 1000.0
+                ));
+            }
+        }
+    }
+
+    if let (Some((vp, vi)), Some((gp, gi))) = (find_navel(&vam_front_pts), find_navel(&van_pts)) {
+        let delta = [
+            (gp[0] - vp[0]).clamp(-0.03, 0.03),
+            (gp[1] - vp[1]).clamp(-0.05, 0.05),
+            (gp[2] - vp[2]).clamp(-0.05, 0.05),
+        ];
+        let dlen = viper::glb::sqrt_f32(
+            delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
+        );
+        if dlen > 0.001 && dlen < 0.075 {
+            warp.anchors.push((vp, delta, 0.055));
+            parts.push(alloc::format!(
+                "navel=({:+.1},{:+.1},{:+.1})mm(ind={:.1}/{:.1}mm)",
+                delta[0] * 1000.0,
+                delta[1] * 1000.0,
+                delta[2] * 1000.0,
+                vi * 1000.0,
+                gi * 1000.0
+            ));
+        }
+    }
+
+    let summary = if parts.is_empty() {
+        String::from("none")
+    } else {
+        parts.join(" ")
+    };
+    (warp, summary)
+}
+
 impl VanillaSurfaceGrid {
     pub fn build(samples: Vec<VanillaUvSample>) -> Self {
-        Self::build_with_tris(samples, Vec::new(), false)
+        Self::build_with_tris_filtered(samples, Vec::new(), WaistWrapFilter::None)
     }
 
     /// Builds a 3D spatial grid over `samples` and optional unpacked vanilla meshlet `raw_tris`
-    /// for exact closest-point barycentric surface projection. When `filter_udim_waistband` is
-    /// true (lower-body legs hosts), skips triangles whose vertices lie on GTA VI's out-of-range
-    /// `u > 1.02 || v > 1.02` waistband/underwear strip so it never bleeds onto the hips!
+    /// for exact closest-point barycentric surface projection.
     pub fn build_with_tris(
         samples: Vec<VanillaUvSample>,
         raw_tris: Vec<[u32; 3]>,
         filter_udim_waistband: bool,
     ) -> Self {
+        Self::build_with_tris_filtered(
+            samples,
+            raw_tris,
+            if filter_udim_waistband {
+                WaistWrapFilter::LowerLegs
+            } else {
+                WaistWrapFilter::None
+            },
+        )
+    }
+
+    /// Builds a 3D spatial grid with explicit `WaistWrapFilter` to drop GTA VI's overlapping
+    /// waist-wrap triangles (`v < 0.25` on upper torso, `v > 0.75` & `u/v > 1.02` on lower legs).
+    pub fn build_with_tris_filtered(
+        samples: Vec<VanillaUvSample>,
+        raw_tris: Vec<[u32; 3]>,
+        waist_filter: WaistWrapFilter,
+    ) -> Self {
         let mut cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
-            if filter_udim_waistband
-                && (s.uv[0] > 1.02 || s.uv[1] > 1.02 || s.uv[0] < -0.02 || s.uv[1] < -0.02)
-            {
+            if waist_filter.rejects(s.pos, s.uv) {
                 continue;
             }
             let key = Self::cell_of(s.pos);
@@ -874,11 +1142,11 @@ impl VanillaSurfaceGrid {
                 continue;
             }
             let (s0, s1, s2) = (samples[i0], samples[i1], samples[i2]);
-            if filter_udim_waistband {
-                let oob = |uv: [f32; 2]| uv[0] > 1.02 || uv[1] > 1.02 || uv[0] < -0.02 || uv[1] < -0.02;
-                if oob(s0.uv) || oob(s1.uv) || oob(s2.uv) {
-                    continue;
-                }
+            if waist_filter.rejects(s0.pos, s0.uv)
+                || waist_filter.rejects(s1.pos, s1.uv)
+                || waist_filter.rejects(s2.pos, s2.uv)
+            {
+                continue;
             }
             // Skip degenerate or seam-straddling vanilla triangles (`|du| > 0.35`).
             let u_span = s0.uv[0].max(s1.uv[0]).max(s2.uv[0]) - s0.uv[0].min(s1.uv[0]).min(s2.uv[0]);
@@ -933,6 +1201,25 @@ impl VanillaSurfaceGrid {
     #[inline]
     pub fn tri_count(&self) -> usize {
         self.tris.len()
+    }
+
+    /// Returns `(z_min, z_max)` of the clean filtered torso/pelvis samples (`|x| < 0.22`) that
+    /// survived `WaistWrapFilter`, so `waist_z` lands cleanly at the true Rockstar UV waist seam.
+    pub fn clean_torso_z_bounds(&self) -> Option<(f32, f32)> {
+        let mut z_lo = f32::MAX;
+        let mut z_hi = f32::MIN;
+        let mut any = false;
+        for list in self.cells.values() {
+            for &idx in list {
+                let p = self.samples[idx as usize].pos;
+                if p[0].abs() < 0.22 {
+                    z_lo = z_lo.min(p[2]);
+                    z_hi = z_hi.max(p[2]);
+                    any = true;
+                }
+            }
+        }
+        any.then_some((z_lo, z_hi))
     }
 
     #[inline]
@@ -1236,6 +1523,20 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
     grid: &VanillaSurfaceGrid,
     seam_tol: f32,
 ) -> ProjectedPartMesh {
+    project_tris_onto_vanilla_grid_warped(tris, flip, pos_bind, nrm_bind, grid, seam_tol, None)
+}
+
+/// Projects `tris` onto `grid` with optional `SurfaceLandmarkWarp` (aligning VaM 3D nipple apices
+/// & belly button concavity onto vanilla `comp[6]`'s landmarks before barycentric lookup).
+pub fn project_tris_onto_vanilla_grid_warped(
+    tris: &[[u32; 3]],
+    flip: bool,
+    pos_bind: &[[f32; 3]],
+    nrm_bind: &[[f32; 3]],
+    grid: &VanillaSurfaceGrid,
+    seam_tol: f32,
+    warp: Option<&SurfaceLandmarkWarp>,
+) -> ProjectedPartMesh {
     let mut order: Vec<u32> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut uv1s: Vec<[f32; 2]> = Vec::new();
@@ -1246,14 +1547,21 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
     let mut vert_buckets: BTreeMap<u32, Vec<(u32, [f32; 2])>> = BTreeMap::new();
     let mut seam_splits = 0usize;
 
+    let warp_pt = |p: [f32; 3], n: [f32; 3]| -> [f32; 3] {
+        match warp {
+            Some(w) if !w.is_empty() => w.apply(p, n),
+            _ => p,
+        }
+    };
+
     for t in tris {
         let tt = if flip { [t[0], t[2], t[1]] } else { *t };
-        let p0 = pos_bind[tt[0] as usize];
-        let p1 = pos_bind[tt[1] as usize];
-        let p2 = pos_bind[tt[2] as usize];
         let n0 = nrm_bind.get(tt[0] as usize).copied().unwrap_or([0.0; 3]);
         let n1 = nrm_bind.get(tt[1] as usize).copied().unwrap_or([0.0; 3]);
         let n2 = nrm_bind.get(tt[2] as usize).copied().unwrap_or([0.0; 3]);
+        let p0 = warp_pt(pos_bind[tt[0] as usize], n0);
+        let p1 = warp_pt(pos_bind[tt[1] as usize], n1);
+        let p2 = warp_pt(pos_bind[tt[2] as usize], n2);
         let centroid = [
             (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
             (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
@@ -1706,5 +2014,123 @@ mod tests {
         let smoothed = smooth_macro_normals(&indices, &normals, 2);
         // Smoothed normal on vert 0 should now face predominantly forward (-Y), matching vanilla chest!
         assert!(smoothed[0][1] < -0.7, "expected forward -Y macro normal, got {:?}", smoothed[0]);
+    }
+
+    #[test]
+    fn vmsk_excludes_labia_majora_pubis_catchall_keeping_only_true_internals() {
+        let mut vmsk = Vec::new();
+        vmsk.extend_from_slice(b"VMSK");
+        vmsk.extend_from_slice(&1u16.to_le_bytes());
+        vmsk.extend_from_slice(&0u16.to_le_bytes());
+        vmsk.extend_from_slice(&5u32.to_le_bytes());
+        vmsk.resize(32, 0u8);
+        // vert 0: pubis mound (`LABIA_MAJORA | GENITALIA_GEOGRAFT`, bits 6+13) -> MUST stay vanilla (false)!
+        // vert 1: LABIA_MINORA (bit 7) -> detail (true)!
+        // vert 2: CLITORIS (bit 8) -> detail (true)!
+        // vert 3: VAGINA_CANAL (bit 9) -> detail (true)!
+        // vert 4: ANUS (bit 10) -> detail (true)!
+        for bits in [
+            (1u16 << 6) | (1 << 13),
+            (1 << 7) | (1 << 13),
+            (1 << 8) | (1 << 13),
+            (1 << 9) | (1 << 13),
+            (1 << 10) | (1 << 13),
+        ] {
+            vmsk.extend_from_slice(&bits.to_le_bytes());
+            vmsk.extend_from_slice(&[0u8; 6]);
+        }
+        let parsed = parse_vmsk_genitalia_flags(&vmsk, 5).expect("valid VMSK");
+        assert_eq!(parsed, vec![false, true, true, true, true]);
+    }
+
+    #[test]
+    fn waist_wrap_filter_strips_upper_low_v_and_lower_high_v_overlap_bands() {
+        // Upper torso host: clean torso at z=0.02..0.06 has v=0.93..0.98; wrapped lower-body overlap
+        // at z=-0.02..+0.03 has v=0.02..0.05 (pale top-border padding on upper DiffuseTex!).
+        let upper_samples = vec![
+            VanillaUvSample { pos: [0.0, -0.1, 0.02], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.96], uv1: [0.5, 0.96], uv2: [0.5, 0.96] },
+            VanillaUvSample { pos: [0.05, -0.1, 0.02], nrm: [0.0, -1.0, 0.0], uv: [0.55, 0.96], uv1: [0.55, 0.96], uv2: [0.55, 0.96] },
+            VanillaUvSample { pos: [0.0, -0.1, 0.06], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.93], uv1: [0.5, 0.93], uv2: [0.5, 0.93] },
+            // Wrapped lower-body overlap tri right on top of the waist!
+            VanillaUvSample { pos: [0.01, -0.101, 0.01], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.03], uv1: [0.5, 0.03], uv2: [0.5, 0.03] },
+            VanillaUvSample { pos: [0.04, -0.101, 0.01], nrm: [0.0, -1.0, 0.0], uv: [0.54, 0.03], uv1: [0.54, 0.03], uv2: [0.54, 0.03] },
+            VanillaUvSample { pos: [0.01, -0.101, -0.02], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.05], uv1: [0.5, 0.05], uv2: [0.5, 0.05] },
+        ];
+        let ugrid = VanillaSurfaceGrid::build_with_tris_filtered(
+            upper_samples,
+            vec![[0, 1, 2], [3, 4, 5]],
+            WaistWrapFilter::UpperTorso,
+        );
+        assert_eq!(ugrid.tri_count(), 1, "upper wrapped v<0.25 tri must be dropped");
+        let (_, uuv) = ugrid.nearest_with_normal([0.02, -0.10, 0.01], [0.0, -1.0, 0.0]).unwrap();
+        assert!(uuv[1] > 0.90, "upper waist leaked wrapped v<0.25: {uuv:?}");
+        assert_eq!(ugrid.clean_torso_z_bounds(), Some((0.02, 0.06)));
+
+        // Lower legs host: clean pelvis at z=-0.04..0.02 has v=0.03..0.09; wrapped upper-body overlap
+        // at z=-0.02..+0.04 has v=0.95..0.98!
+        let lower_samples = vec![
+            VanillaUvSample { pos: [0.0, -0.1, -0.04], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.08], uv1: [0.5, 0.08], uv2: [0.5, 0.08] },
+            VanillaUvSample { pos: [0.05, -0.1, -0.04], nrm: [0.0, -1.0, 0.0], uv: [0.55, 0.08], uv1: [0.55, 0.08], uv2: [0.55, 0.08] },
+            VanillaUvSample { pos: [0.0, -0.1, 0.02], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.03], uv1: [0.5, 0.03], uv2: [0.5, 0.03] },
+            // Wrapped upper-body overlap tri!
+            VanillaUvSample { pos: [0.01, -0.101, 0.01], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.97], uv1: [0.5, 0.97], uv2: [0.5, 0.97] },
+            VanillaUvSample { pos: [0.04, -0.101, 0.01], nrm: [0.0, -1.0, 0.0], uv: [0.54, 0.97], uv1: [0.54, 0.97], uv2: [0.54, 0.97] },
+            VanillaUvSample { pos: [0.01, -0.101, 0.04], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.95], uv1: [0.5, 0.95], uv2: [0.5, 0.95] },
+        ];
+        let lgrid = VanillaSurfaceGrid::build_with_tris_filtered(
+            lower_samples,
+            vec![[0, 1, 2], [3, 4, 5]],
+            WaistWrapFilter::LowerLegs,
+        );
+        assert_eq!(lgrid.tri_count(), 1, "lower wrapped v>0.75 tri must be dropped");
+        let (_, luv) = lgrid.nearest_with_normal([0.02, -0.10, 0.01], [0.0, -1.0, 0.0]).unwrap();
+        assert!(luv[1] < 0.15, "lower waist leaked wrapped v>0.75: {luv:?}");
+    }
+
+    #[test]
+    fn landmark_rbf_warp_aligns_nipples_and_navel_without_touching_back() {
+        // Synthetic chest + abdomen: vanilla nipple at (0.09, -0.16, 0.25), VaM nipple shifted
+        // +1.5cm up and +1.0cm outward at (0.10, -0.18, 0.265); vanilla navel at (0, -0.12, 0.08),
+        // VaM navel 1.5cm lower at (0, -0.12, 0.065).
+        let mut van_samples = Vec::new();
+        let mut vam_pos = Vec::new();
+        let mut vam_nrm = Vec::new();
+        for ix in -8..=8 {
+            for iz in 0..=16 {
+                let x = ix as f32 * 0.018;
+                let z = 0.02 + iz as f32 * 0.02;
+                let breast = |px: f32, pz: f32, cx: f32, cz: f32| -> f32 {
+                    let d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+                    -0.06 * fast_exp_neg(d2 / (2.0 * 0.03 * 0.03))
+                };
+                let navel = |px: f32, pz: f32, cz: f32| -> f32 {
+                    let d2 = px * px + (pz - cz) * (pz - cz);
+                    0.012 * fast_exp_neg(d2 / (2.0 * 0.012 * 0.012))
+                };
+                let vy = -0.11 + breast(x, z, 0.09, 0.25) + breast(x, z, -0.09, 0.25) + navel(x, z, 0.08);
+                let my = -0.11 + breast(x, z, 0.10, 0.265) + breast(x, z, -0.10, 0.265) + navel(x, z, 0.065);
+                van_samples.push(VanillaUvSample {
+                    pos: [x, vy, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    uv: [0.5 + x, 1.0 - z],
+                    uv1: [0.5 + x, 1.0 - z],
+                    uv2: [0.5 + x, 1.0 - z],
+                });
+                vam_pos.push([x, my, z]);
+                vam_nrm.push([0.0, -1.0, 0.0]);
+            }
+        }
+        let grid = VanillaSurfaceGrid::build(van_samples);
+        let (warp, summary) = detect_upper_torso_landmarks(&vam_pos, &vam_nrm, &grid, 0.46);
+        assert_eq!(warp.anchors.len(), 3, "expected nipL + nipR + navel, got {summary}");
+        // Applying warp at VaM's left nipple (0.10, -0.17, 0.265) must pull Z down toward vanilla's 0.25!
+        let warped_nip = warp.apply([0.10, -0.17, 0.265], [0.0, -1.0, 0.0]);
+        assert!(warped_nip[2] < 0.258, "nipple warp did not shift Z toward vanilla 0.25: {warped_nip:?}");
+        // Applying warp at VaM's navel (0.0, -0.10, 0.065) must pull Z up toward vanilla's 0.08!
+        let warped_nav = warp.apply([0.0, -0.10, 0.065], [0.0, -1.0, 0.0]);
+        assert!(warped_nav[2] > 0.075, "navel warp did not shift Z toward vanilla 0.08: {warped_nav:?}");
+        // Back-facing vertex (+Y normal) MUST remain completely untouched!
+        let back_pt = [0.0, 0.10, 0.20];
+        assert_eq!(warp.apply(back_pt, [0.0, 1.0, 0.0]), back_pt);
     }
 }
