@@ -3296,6 +3296,7 @@ pub struct WatchdogState {
     pub reapply_count: u32,
     pub consecutive_failures: u32,
     pub last_attempt_ms: u64,
+    pub last_failed_sig: u64,
     pub pending_sig: u64,
     pub pending_since_ms: u64,
 }
@@ -3332,11 +3333,16 @@ impl WatchdogState {
                 return WatchdogDecision::BackoffWait;
             }
         }
+        // Never infinite-loop on an outfit that already failed 3 consecutive times: stay idle
+        // until the outfit signature changes (or the user switches mode / re-applies)!
+        if self.consecutive_failures >= 3 && cur_sig == self.last_failed_sig {
+            return WatchdogDecision::BackoffWait;
+        }
         let min_gap_ms: u64 = match self.consecutive_failures {
             0 => 0,
-            1 => 250,
-            2 => 600,
-            _ => 1500,
+            1 => 500,
+            2 => 1500,
+            _ => 3000,
         };
         if min_gap_ms > 0 && now_ms.saturating_sub(self.last_attempt_ms) < min_gap_ms {
             return WatchdogDecision::BackoffWait;
@@ -3350,6 +3356,7 @@ impl WatchdogState {
     pub fn note_success(&mut self, sig: u64, was_reapply: bool) {
         self.last_sig = sig;
         self.consecutive_failures = 0;
+        self.last_failed_sig = 0;
         self.pending_sig = 0;
         self.pending_since_ms = 0;
         if was_reapply {
@@ -3357,8 +3364,10 @@ impl WatchdogState {
         }
     }
 
-    pub fn note_failure(&mut self) {
+    pub fn note_failure(&mut self, sig: u64, finished_ms: u64) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_failed_sig = sig;
+        self.last_attempt_ms = finished_ms;
     }
 }
 
@@ -5753,14 +5762,12 @@ fn install_pack_on_ped(
             );
             let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
             if detail_cnt > 0 && cands.len() >= 2 {
-                // Dedicate the smallest-room host (e.g. `comp[5]`) to VaM detail triangles so main
-                // body hosts (`comp[6]`/`comp[4]`) stay 100% on live vanilla skin textures!
-                detail_ci = cands
-                    .iter()
-                    .enumerate()
-                    .filter(|(ci, _)| *ci > 0)
-                    .min_by_key(|(_, c)| c.room.0)
-                    .map(|(ci, _)| ci);
+                // Pick the smallest host `ci > 0` whose estimated triangle capacity actually fits
+                // `detail_cnt` (e.g. `comp[5]` ~4500t instead of tiny `comp[8]` ~300t!).
+                let est_mpt = md_per_tri(asset);
+                let est_vpt = n as f32 / tri_count.max(1) as f32;
+                let init_caps = budgets(&cands, est_mpt, est_vpt, &vec![1.0f32; cands.len()]);
+                detail_ci = crate::vanilla_skin::choose_detail_host(&init_caps, detail_cnt);
             }
             vanilla_hybrid_active = true;
             viper::log!(
@@ -6039,7 +6046,12 @@ fn install_pack_on_ped(
                 );
                 let r_vb = vb_len as f32 / vb.bytes.len().max(1) as f32;
                 let r_md = md_len as f32 / (md_words.len() * 4).max(1) as f32;
-                scale[ci] *= (r_vb.min(r_md) * 0.90).clamp(0.35, 0.88);
+                let shrink = if is_vanilla_part {
+                    (r_vb.min(r_md) * 0.96).clamp(0.65, 0.94)
+                } else {
+                    (r_vb.min(r_md) * 0.90).clamp(0.35, 0.88)
+                };
+                scale[ci] *= shrink;
                 overflow = true;
                 continue;
             }
@@ -7561,8 +7573,8 @@ pub(crate) fn feather_neck_collar_diffuse_uv(
     let cy = sum_h1 / rim_cnt as f32;
     let neck_top = sum_up / rim_cnt as f32;
     let scale = (body_h / 1.45).clamp(0.7, 1.3);
-    let band_h = 0.065 * scale;
-    let max_rad = 0.16 * scale;
+    let band_h = 0.110 * scale;
+    let max_rad = 0.20 * scale;
     let max_rad2 = max_rad * max_rad;
 
     let mut vert_t = vec![0.0f32; asset.positions.len()];
@@ -8466,6 +8478,8 @@ impl BodyPackManager {
                 swap.restore_for_ped(None);
             }
             slot.watchdog.last_sig = 0;
+            slot.watchdog.consecutive_failures = 0;
+            slot.watchdog.last_failed_sig = 0;
         }
     }
 
@@ -9012,8 +9026,8 @@ impl BodyPackManager {
                         target.label(),
                     );
                     install_err = Some(why);
-                    slot_rec.watchdog.last_attempt_ms = now_ms;
-                    slot_rec.watchdog.note_failure();
+                    let cur_sig = read_worn_body_signature(&ped);
+                    slot_rec.watchdog.note_failure(cur_sig, g.now_ms());
                 }
             }
         } else {
@@ -9216,7 +9230,7 @@ impl BodyPackManager {
                                     target.label(),
                                 );
                             }
-                            slot.watchdog.note_failure();
+                            slot.watchdog.note_failure(cur_sig, g.now_ms());
                         }
                     }
                 }
@@ -10301,9 +10315,18 @@ mod tests {
 
         // Stream-out invalidates `swap_live` -> immediate RebindNow, then failure backoff engages cleanly.
         assert_eq!(wd.evaluate(true, false, sig_c, 2000), WatchdogDecision::RebindNow);
-        wd.note_failure();
+        wd.note_failure(sig_c, 2000);
         assert_eq!(wd.evaluate(false, false, sig_c, 2100), WatchdogDecision::BackoffWait);
-        assert_eq!(wd.evaluate(false, false, sig_c, 2300), WatchdogDecision::RebindNow);
+        assert_eq!(wd.evaluate(false, false, sig_c, 2600), WatchdogDecision::RebindNow);
+        // After 3 consecutive failures on the SAME outfit `sig_c`, watchdog MUST stop retrying
+        // (prevents 1 FPS infinite install-retry stall!) until the outfit signature changes!
+        wd.note_failure(sig_c, 2600);
+        assert_eq!(wd.evaluate(false, false, sig_c, 4200), WatchdogDecision::RebindNow);
+        wd.note_failure(sig_c, 4200);
+        assert_eq!(wd.evaluate(false, false, sig_c, 999_999), WatchdogDecision::BackoffWait);
+        // Once the outfit changes to `sig_d`, watchdog resumes cleanly!
+        let sig_d = 0x5678_9ABC_DEF0_1234u64;
+        assert_eq!(wd.evaluate(false, false, sig_d, 999_999), WatchdogDecision::RebindNow);
     }
 
     #[test]

@@ -188,9 +188,37 @@ pub struct VanillaSurfaceGrid {
 
 const GRID_CELL: f32 = 0.04;
 /// Maximum UV delta (`|du|` or `|dv|`) allowed within a single chart for per-triangle projection.
-const CHART_UV_TOL: f32 = 0.18;
-/// UV difference threshold at which a shared mesh vertex is split cleanly along a vanilla UV seam.
-const SEAM_SPLIT_UV_TOL: f32 = 0.04;
+const CHART_UV_TOL: f32 = 0.20;
+/// UV difference threshold at which a shared mesh vertex is split cleanly along a vanilla UV seam
+/// (0.10 splits every real UV island cut without inflating vertex counts on smooth interior skin).
+const SEAM_SPLIT_UV_TOL: f32 = 0.10;
+
+/// Chooses the dedicated VaM-detail host index (`ci > 0`) for `detail_tris` triangles given each
+/// host candidate's estimated triangle capacity `host_tri_caps`.
+///
+/// Picks the **smallest** host `ci > 0` whose capacity is `>= detail_tris` (e.g. `comp[5]` with
+/// ~4500t instead of `comp[8]` with ~300t for 2644 detail tris!). If no single host `ci > 0` can
+/// fit all `detail_tris`, picks the **largest** host `ci > 0` so overflow is minimized.
+pub fn choose_detail_host(host_tri_caps: &[usize], detail_tris: usize) -> Option<usize> {
+    if detail_tris == 0 || host_tri_caps.len() < 2 {
+        return None;
+    }
+    let fitting = host_tri_caps
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(_, &cap)| cap >= detail_tris)
+        .min_by_key(|&(_, &cap)| cap)
+        .map(|(ci, _)| ci);
+    fitting.or_else(|| {
+        host_tri_caps
+            .iter()
+            .enumerate()
+            .skip(1)
+            .max_by_key(|&(_, &cap)| cap)
+            .map(|(ci, _)| ci)
+    })
+}
 
 impl VanillaSurfaceGrid {
     pub fn build(samples: Vec<VanillaUvSample>) -> Self {
@@ -472,5 +500,18 @@ mod tests {
             let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
             assert!(span < 0.20, "stretched triangle across UV seam: u=({u0},{u1},{u2})");
         }
+    }
+
+    #[test]
+    fn choose_detail_host_picks_smallest_fitting_host_not_tiny_267v_slot() {
+        // Lucia's real hosts: comp[6]=13000t, comp[4]=11500t, comp[5]=4500t, comp[8]=300t.
+        let caps = [13000usize, 11500, 4500, 300];
+        // For 2644 detail tris, must pick index 2 (comp[5]=4500t), NEVER index 3 (comp[8]=300t)!
+        assert_eq!(choose_detail_host(&caps, 2644), Some(2));
+        // For tiny 150 detail tris, comp[8] (300t) fits and is smallest.
+        assert_eq!(choose_detail_host(&caps, 150), Some(3));
+        // For huge 20000 detail tris (none fits), falls back to largest ci > 0 (index 1 = 11500t).
+        assert_eq!(choose_detail_host(&caps, 20000), Some(1));
+        assert_eq!(choose_detail_host(&caps, 0), None);
     }
 }
