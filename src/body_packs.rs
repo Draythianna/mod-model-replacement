@@ -6060,6 +6060,26 @@ fn install_pack_on_ped(
 
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
         if let Some((uci, lci, waist_z)) = cloned_waist_split {
+            let u_donor = host_vanilla_donor[uci].unwrap_or(uci);
+            let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+            if let (Some(ugrid), Some(lgrid)) = (
+                vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
+                vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
+            ) {
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+                return Some(crate::vanilla_skin::assign_vanilla_hybrid_waist_surface(
+                    &pos_bind,
+                    proj_nrms,
+                    &work_indices,
+                    &detail_tri_flags,
+                    detail_ci,
+                    uci,
+                    lci,
+                    waist_z,
+                    ugrid,
+                    lgrid,
+                ));
+            }
             return Some(crate::vanilla_skin::assign_vanilla_hybrid_waist_split(
                 &pos_bind,
                 &work_indices,

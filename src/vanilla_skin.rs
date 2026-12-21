@@ -445,6 +445,22 @@ pub fn partition_detail_triangles_with_masks(
         // Neck-seam bevel appends collar vertices at the end of `pos_bind` (never genitalia), so
         // `gflags.len() <= pos_bind.len()` matches cleanly even after `+55v` bevel extrusion!
         if !gflags.is_empty() && gflags.len() <= pos_bind.len() {
+            // Measure the geograft's own bind-space crotch floor (`geo_z_min`) and frontmost
+            // pubis surface (`geo_y_min`, since `-Y` is forward in GTA VI bind space).
+            // Older `vam2gta6` packs tagged the front midline pubis mound as `CLITORIS` (`dv[2] > 0.022`
+            // without an upper bound); excluding anterior-upper pubis triangles (`cz > geo_z_min + 0.032`
+            // AND `cy < geo_y_min + 0.045`) keeps the entire front pubis 100% vanilla skin while
+            // preserving the bottom vulva/labia cleft, internal vaginal canal, and anus on VaM!
+            let mut geo_z_min = f32::MAX;
+            let mut geo_y_min = f32::MAX;
+            for (vi, &flag) in gflags.iter().enumerate() {
+                if flag {
+                    let p = pos_bind[vi];
+                    geo_z_min = geo_z_min.min(p[2]);
+                    geo_y_min = geo_y_min.min(p[1]);
+                }
+            }
+            let have_geo_bounds = geo_z_min.is_finite() && geo_y_min.is_finite();
             let mut hits = 0usize;
             for (ti, tri) in indices.chunks_exact(3).enumerate() {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -452,6 +468,17 @@ pub fn partition_detail_triangles_with_masks(
                     || (i1 < gflags.len() && gflags[i1])
                     || (i2 < gflags.len() && gflags[i2])
                 {
+                    if have_geo_bounds
+                        && i0 < pos_bind.len()
+                        && i1 < pos_bind.len()
+                        && i2 < pos_bind.len()
+                    {
+                        let cy = (pos_bind[i0][1] + pos_bind[i1][1] + pos_bind[i2][1]) * (1.0 / 3.0);
+                        let cz = (pos_bind[i0][2] + pos_bind[i1][2] + pos_bind[i2][2]) * (1.0 / 3.0);
+                        if cz > geo_z_min + 0.032 && cy < geo_y_min + 0.045 {
+                            continue;
+                        }
+                    }
                     is_detail[ti] = true;
                     hits += 1;
                 }
@@ -777,6 +804,61 @@ pub fn assign_vanilla_hybrid_waist_split(
     tri_host
 }
 
+/// Surface-conforming waist-seam host assignment for `Vanilla Skin (Hybrid)`:
+/// - Detail (genitalia internals) triangles go strictly to `detail_ci`.
+/// - Far above (`cz > waist_z + 0.06`) -> `upper_ci`; far below (`cz < waist_z - 0.06`) -> `lower_ci`.
+/// - Inside the 12 cm waist overlap band (`[waist_z - 0.06 .. waist_z + 0.06]`): assigns each
+///   triangle to whichever clean filtered vanilla surface (`upper_grid` vs `lower_grid`) is
+///   physically closer to the triangle centroid! Because Rockstar's upper-body waist hem is slanted
+///   (lower in front, higher in back), this eliminates boundary-clamping vertical stretching on the
+///   lower back while keeping a crisp, zero-stretch transition all 360° around the waist.
+pub fn assign_vanilla_hybrid_waist_surface(
+    pos_bind: &[[f32; 3]],
+    nrm_bind: &[[f32; 3]],
+    indices: &[u32],
+    detail_tri_flags: &[bool],
+    detail_ci: Option<usize>,
+    upper_ci: usize,
+    lower_ci: usize,
+    waist_z: f32,
+    upper_grid: &VanillaSurfaceGrid,
+    lower_grid: &VanillaSurfaceGrid,
+) -> Vec<usize> {
+    let tri_count = indices.len() / 3;
+    let mut tri_host = vec![upper_ci; tri_count];
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+            if let Some(dci) = detail_ci {
+                tri_host[ti] = dci;
+                continue;
+            }
+        }
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (p0, p1, p2) = (pos_bind[i0], pos_bind[i1], pos_bind[i2]);
+        let c = [
+            (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+            (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+            (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+        ];
+        if c[2] > waist_z + 0.06 {
+            tri_host[ti] = upper_ci;
+        } else if c[2] < waist_z - 0.06 {
+            tri_host[ti] = lower_ci;
+        } else {
+            let n0 = nrm_bind.get(i0).copied().unwrap_or([0.0; 3]);
+            let n1 = nrm_bind.get(i1).copied().unwrap_or([0.0; 3]);
+            let n2 = nrm_bind.get(i2).copied().unwrap_or([0.0; 3]);
+            let nr = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
+            let nl = viper::glb::sqrt_f32(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]);
+            let fnrm = if nl > 1e-4 { [nr[0] / nl, nr[1] / nl, nr[2] / nl] } else { [0.0; 3] };
+            let du = upper_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
+            let dl = lower_grid.nearest_with_normal(c, fnrm).map(|(d2, _)| d2).unwrap_or(f32::MAX);
+            tri_host[ti] = if du <= dl { upper_ci } else { lower_ci };
+        }
+    }
+    tri_host
+}
+
 /// Computes the exact set of ped component indices whose live shader groups should be walked and
 /// kept bound to VaM textures by `tick_swap_textures()`.
 ///
@@ -947,25 +1029,55 @@ pub fn detect_upper_torso_landmarks(
     let z_navel_lo = z_hi - 0.48;
     let z_navel_hi = z_hi - 0.28;
 
+    // Curvature-compensated breast/nipple apex detector: instead of raw global `min(y)` (which
+    // on a smooth vanilla breast without a 3D nipple nub gets pulled ~20 mm inward toward the
+    // sternum by the curved ribcage!), measures local `-Y` protrusion relative to the surrounding
+    // 4.5..8.5 cm chest ring (`ring_avg_y - q[1]`), canceling ribcage slope completely!
     let find_chest_apex = |pts: &[[f32; 3]], x_lo: f32, x_hi: f32| -> Option<[f32; 3]> {
-        let mut cands: Vec<[f32; 3]> = pts
+        let side_front: Vec<[f32; 3]> = pts
             .iter()
             .copied()
             .filter(|p| {
-                p[0] >= x_lo
-                    && p[0] <= x_hi
-                    && p[2] >= z_chest_lo
-                    && p[2] <= z_chest_hi
+                p[0] >= x_lo - 0.07
+                    && p[0] <= x_hi + 0.07
+                    && p[2] >= z_chest_lo - 0.07
+                    && p[2] <= z_chest_hi + 0.07
                     && p[1] < -0.05
             })
             .collect();
-        if cands.len() < 5 {
+        if side_front.len() < 12 {
             return None;
         }
-        cands.sort_by(|a, b| a[1].total_cmp(&b[1]));
-        let k = 5.min(cands.len());
+        let mut scored: Vec<(f32, [f32; 3])> = Vec::new();
+        for &q in &side_front {
+            if q[0] < x_lo || q[0] > x_hi || q[2] < z_chest_lo || q[2] > z_chest_hi {
+                continue;
+            }
+            let mut sum_y = 0.0f32;
+            let mut cnt = 0usize;
+            for &r in &side_front {
+                let dx = r[0] - q[0];
+                let dz = r[2] - q[2];
+                let r2 = dx * dx + dz * dz;
+                if r2 >= 0.045 * 0.045 && r2 <= 0.085 * 0.085 {
+                    sum_y += r[1];
+                    cnt += 1;
+                }
+            }
+            if cnt >= 6 {
+                let protrusion = (sum_y / cnt as f32) - q[1];
+                if protrusion > 0.005 {
+                    scored.push((protrusion, q));
+                }
+            }
+        }
+        if scored.is_empty() {
+            return None;
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let k = 5.min(scored.len());
         let mut avg = [0.0f32; 3];
-        for p in &cands[..k] {
+        for &(_, p) in &scored[..k] {
             avg[0] += p[0];
             avg[1] += p[1];
             avg[2] += p[2];
@@ -1037,16 +1149,18 @@ pub fn detect_upper_torso_landmarks(
             find_chest_apex(&vam_front_pts, x_lo, x_hi),
             find_chest_apex(&van_pts, x_lo, x_hi),
         ) {
+            // Clamp X conservatively (±10mm) while allowing full vertical Z alignment (±35mm)
+            // so curved ribcage differences can never push painted nipples sideways off the 3D tip!
             let delta = [
-                (gp[0] - vp[0]).clamp(-0.045, 0.045),
-                (gp[1] - vp[1]).clamp(-0.08, 0.08),
-                (gp[2] - vp[2]).clamp(-0.055, 0.055),
+                (gp[0] - vp[0]).clamp(-0.010, 0.010),
+                (gp[1] - vp[1]).clamp(-0.045, 0.045),
+                (gp[2] - vp[2]).clamp(-0.035, 0.035),
             ];
             let dlen = viper::glb::sqrt_f32(
                 delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
             );
-            if dlen > 0.001 && dlen < 0.11 {
-                warp.anchors.push((vp, delta, 0.058));
+            if dlen > 0.001 && dlen < 0.08 {
+                warp.anchors.push((vp, delta, 0.055));
                 parts.push(alloc::format!(
                     "{label}=({:+.1},{:+.1},{:+.1})mm",
                     delta[0] * 1000.0,
@@ -2132,5 +2246,52 @@ mod tests {
         // Back-facing vertex (+Y normal) MUST remain completely untouched!
         let back_pt = [0.0, 0.10, 0.20];
         assert_eq!(warp.apply(back_pt, [0.0, 1.0, 0.0]), back_pt);
+    }
+
+    #[test]
+    fn masks_bin_excludes_anterior_upper_pubis_mound_keeping_crotch_internals() {
+        // Two geograft triangles:
+        // Tri 0: crotch floor / labia cleft (z = -0.17, y = -0.06) -> MUST stay detail (true)!
+        // Tri 1: front pubis mound (z = -0.11 = geo_z_min + 6cm, y = -0.11 = geo_y_min) -> MUST be vanilla (false)!
+        // Tri 2: internal vaginal canal (z = -0.12, y = -0.02 = geo_y_min + 9cm) -> MUST stay detail (true)!
+        let pos = [
+            [-0.01, -0.06, -0.17], [0.01, -0.06, -0.17], [0.0, -0.05, -0.16],
+            [-0.01, -0.11, -0.11], [0.01, -0.11, -0.11], [0.0, -0.11, -0.10],
+            [-0.01, -0.02, -0.12], [0.01, -0.02, -0.12], [0.0, -0.01, -0.11],
+        ];
+        let idx = [0u32, 1, 2, 3, 4, 5, 6, 7, 8];
+        let gflags = [true; 9];
+        let mats = [String::from("vam2gta6_skin_pbr")];
+        let (flags, src) = partition_detail_triangles_with_masks(
+            &pos,
+            &idx,
+            &[0, 0, 0],
+            &mats,
+            &[],
+            Some(&gflags),
+            [0.0, 0.0, -0.05],
+        );
+        assert_eq!(src, "masks_bin");
+        assert_eq!(flags, vec![true, false, true], "pubis mound tri 1 must stay vanilla skin");
+    }
+
+    #[test]
+    fn waist_surface_assignment_routes_lower_back_to_lower_host_when_upper_hem_ends_higher() {
+        // Upper host clean back ends at z = +0.02; lower host clean back reaches z = +0.04.
+        let ugrid = VanillaSurfaceGrid::build(vec![
+            VanillaUvSample { pos: [0.0, 0.10, 0.02], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.96], uv1: [0.5, 0.96], uv2: [0.5, 0.96] },
+            VanillaUvSample { pos: [0.0, 0.10, 0.05], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.93], uv1: [0.5, 0.93], uv2: [0.5, 0.93] },
+        ]);
+        let lgrid = VanillaSurfaceGrid::build(vec![
+            VanillaUvSample { pos: [0.0, 0.10, -0.02], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.06], uv1: [0.5, 0.06], uv2: [0.5, 0.06] },
+            VanillaUvSample { pos: [0.0, 0.10, 0.00], nrm: [0.0, 1.0, 0.0], uv: [0.5, 0.04], uv1: [0.5, 0.04], uv2: [0.5, 0.04] },
+        ]);
+        // Lower-back triangle at z = -0.005 (above flat waist_z = -0.03, but BELOW upper hem z=+0.02!):
+        let pos = [[-0.01, 0.10, -0.005], [0.01, 0.10, -0.005], [0.0, 0.10, -0.005]];
+        let nrm = [[0.0, 1.0, 0.0]; 3];
+        let assigned = assign_vanilla_hybrid_waist_surface(
+            &pos, &nrm, &[0, 1, 2], &[false], Some(2), 0, 1, -0.03, &ugrid, &lgrid,
+        );
+        assert_eq!(assigned, vec![1], "lower-back tri below upper hem must route to lower host (1) with zero stretching");
     }
 }
