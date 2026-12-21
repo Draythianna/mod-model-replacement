@@ -247,12 +247,15 @@ pub fn patch_vb_extra_uv_channels(
     (patch_ch(29, uv1s), patch_ch(30, uv2s))
 }
 
-/// Parses `vam2gta6`'s `masks.bin` (`VMSK` v1) and returns a per-vertex `bool` slice where `true`
-/// marks `region_bits::GENITALIA_GEOGRAFT (1 << 13)`. Returns `None` if magic/version/length
-/// mismatches `expected_verts` (e.g. if the mesh was decimated or `masks.bin` is absent).
+/// Parses `vam2gta6`'s `masks.bin` (`VMSK` v1) and returns a per-vertex `bool` slice marking
+/// **internals-only** genitalia vertices (`LABIA_MAJORA | LABIA_MINORA | CLITORIS | VAGINA_CANAL |
+/// ANUS`, bits 6..=10 = `0x07C0`) so the front pubis and lower-back sacrum stay 100% vanilla skin.
+/// Falls back to `GENITALIA_GEOGRAFT (1 << 13)` only if a pack's `masks.bin` has no internal bits.
 pub fn parse_vmsk_genitalia_flags(bytes: &[u8], expected_verts: usize) -> Option<Vec<bool>> {
     const HDR_LEN: usize = 32;
     const REC_LEN: usize = 8;
+    const GENITALIA_INTERNALS_MASK: u16 =
+        (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
     const GENITALIA_GEOGRAFT_BIT: u16 = 1 << 13;
     if bytes.len() < HDR_LEN || &bytes[0..4] != b"VMSK" {
         return None;
@@ -265,16 +268,142 @@ pub fn parse_vmsk_genitalia_flags(bytes: &[u8], expected_verts: usize) -> Option
     if vert_count != expected_verts || bytes.len() < HDR_LEN + vert_count * REC_LEN {
         return None;
     }
-    let mut flags = Vec::with_capacity(vert_count);
-    let mut any = false;
+    let mut internal_flags = Vec::with_capacity(vert_count);
+    let mut geograft_flags = Vec::with_capacity(vert_count);
+    let mut any_internal = false;
+    let mut any_geograft = false;
     for i in 0..vert_count {
         let base = HDR_LEN + i * REC_LEN;
         let region_bits = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
-        let is_gen = (region_bits & GENITALIA_GEOGRAFT_BIT) != 0;
-        any |= is_gen;
-        flags.push(is_gen);
+        let is_int = (region_bits & GENITALIA_INTERNALS_MASK) != 0;
+        let is_geo = (region_bits & GENITALIA_GEOGRAFT_BIT) != 0;
+        any_internal |= is_int;
+        any_geograft |= is_geo;
+        internal_flags.push(is_int);
+        geograft_flags.push(is_geo);
     }
-    any.then_some(flags)
+    if any_internal {
+        Some(internal_flags)
+    } else if any_geograft {
+        Some(geograft_flags)
+    } else {
+        None
+    }
+}
+
+/// Computes `passes` iterations of 1-ring Laplacian-smoothed unit macro normals for UV surface
+/// projection lookup ONLY (preserving crisp original vertex normals for GPU lighting).
+/// Smooths steep side-facing sculpted nipple/detail normals into the surrounding breast contour
+/// so barycentric projection maps vanilla areola/nipples cleanly without mangling.
+pub fn smooth_macro_normals(
+    indices: &[u32],
+    normals: &[[f32; 3]],
+    passes: usize,
+) -> Vec<[f32; 3]> {
+    let n = normals.len();
+    if n == 0 || passes == 0 {
+        return normals.to_vec();
+    }
+    let mut cur = normals.to_vec();
+    let mut acc = vec![[0.0f32; 3]; n];
+    for _ in 0..passes {
+        for i in 0..n {
+            acc[i] = [cur[i][0] * 2.0, cur[i][1] * 2.0, cur[i][2] * 2.0];
+        }
+        for tri in indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let (n0, n1, n2) = (cur[i0], cur[i1], cur[i2]);
+            for k in 0..3 {
+                acc[i0][k] += n1[k] + n2[k];
+                acc[i1][k] += n0[k] + n2[k];
+                acc[i2][k] += n0[k] + n1[k];
+            }
+        }
+        for i in 0..n {
+            let v = acc[i];
+            let l = viper::glb::sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if l > 1e-5 {
+                cur[i] = [v[0] / l, v[1] / l, v[2] / l];
+            }
+        }
+    }
+    cur
+}
+
+/// Exact closest-point-on-triangle (Ericson, *Real-Time Collision Detection* §5.1.5).
+/// Returns `(squared_distance, [w_a, w_b, w_c])` with `w_a + w_b + w_c == 1.0` and all `w >= 0`.
+#[inline]
+pub fn closest_point_barycentric(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> (f32, [f32; 3]) {
+    let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f32; 3], v: [f32; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let dist2 = |u: [f32; 3], v: [f32; 3]| {
+        let d = sub(u, v);
+        dot(d, d)
+    };
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (dist2(p, a), [1.0, 0.0, 0.0]);
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (dist2(p, b), [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let v = if denom.abs() > 1e-12 { d1 / denom } else { 0.0 };
+        let q = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+        return (dist2(p, q), [1.0 - v, v, 0.0]);
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (dist2(p, c), [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let w = if denom.abs() > 1e-12 { d2 / denom } else { 0.0 };
+        let q = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+        return (dist2(p, q), [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        let w = if denom.abs() > 1e-12 { (d4 - d3) / denom } else { 0.0 };
+        let bc = sub(c, b);
+        let q = [b[0] + bc[0] * w, b[1] + bc[1] * w, b[2] + bc[2] * w];
+        return (dist2(p, q), [0.0, 1.0 - w, w]);
+    }
+    let denom = va + vb + vc;
+    if denom.abs() <= 1e-12 {
+        return (dist2(p, a), [1.0, 0.0, 0.0]);
+    }
+    let inv = 1.0 / denom;
+    let v = vb * inv;
+    let w = vc * inv;
+    let u = 1.0 - v - w;
+    let q = [
+        a[0] * u + b[0] * v + c[0] * w,
+        a[1] * u + b[1] * v + c[1] * w,
+        a[2] * u + b[2] * v + c[2] * w,
+    ];
+    (dist2(p, q), [u, v, w])
 }
 
 /// Classifies each triangle of a VaM body mesh as `true` = non-vanilla detail (genitals/nipples,
@@ -389,10 +518,14 @@ pub fn partition_detail_triangles(
     partition_detail_triangles_with_masks(pos_bind, indices, tri_mats, mat_names, &[], None, pelvis_pos).0
 }
 
-/// Fast 3D uniform spatial hash grid (`4 cm` cells) over one vanilla component's `(pos, uv)` cloud.
+/// Fast 3D uniform spatial hash grid (`4 cm` cells) over one vanilla component's `(pos, uv)` cloud
+/// AND optional unpacked meshlet triangles for exact closest-point barycentric surface projection.
 pub struct VanillaSurfaceGrid {
     samples: Vec<VanillaUvSample>,
     cells: BTreeMap<[i32; 3], Vec<u32>>,
+    tris: Vec<[u32; 3]>,
+    tri_nrms: Vec<[f32; 3]>,
+    tri_cells: BTreeMap<[i32; 3], Vec<u32>>,
 }
 
 const GRID_CELL: f32 = 0.04;
@@ -612,6 +745,37 @@ pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) ->
     }
 }
 
+/// Clean waist-seam host assignment when `ClonedHostDrawable` lifts stock buffer caps:
+/// - All detail (genitalia internals) triangles go strictly to `detail_ci` (`comp[5]`), with ZERO
+///   overflow triangles from hips/pubis/lower-back!
+/// - All upper-body triangles (`centroid.z >= waist_z`) go to `upper_ci` (`comp[6]`).
+/// - All lower-body triangles (`centroid.z < waist_z`) go to `lower_ci` (`comp[4]` using `comp[5]`'s
+///   untouched legs SG) — eliminating the `comp[4]`/`comp[8]` ankle split!
+pub fn assign_vanilla_hybrid_waist_split(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    detail_tri_flags: &[bool],
+    detail_ci: Option<usize>,
+    upper_ci: usize,
+    lower_ci: usize,
+    waist_z: f32,
+) -> Vec<usize> {
+    let tri_count = indices.len() / 3;
+    let mut tri_host = vec![upper_ci; tri_count];
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+            if let Some(dci) = detail_ci {
+                tri_host[ti] = dci;
+                continue;
+            }
+        }
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let cz = (pos_bind[i0][2] + pos_bind[i1][2] + pos_bind[i2][2]) * (1.0 / 3.0);
+        tri_host[ti] = if cz >= waist_z { upper_ci } else { lower_ci };
+    }
+    tri_host
+}
+
 /// Computes the exact set of ped component indices whose live shader groups should be walked and
 /// kept bound to VaM textures by `tick_swap_textures()`.
 ///
@@ -671,12 +835,104 @@ pub fn choose_detail_host(host_tri_caps: &[usize], detail_tris: usize) -> Option
 
 impl VanillaSurfaceGrid {
     pub fn build(samples: Vec<VanillaUvSample>) -> Self {
+        Self::build_with_tris(samples, Vec::new(), false)
+    }
+
+    /// Builds a 3D spatial grid over `samples` and optional unpacked vanilla meshlet `raw_tris`
+    /// for exact closest-point barycentric surface projection. When `filter_udim_waistband` is
+    /// true (lower-body legs hosts), skips triangles whose vertices lie on GTA VI's out-of-range
+    /// `u > 1.02 || v > 1.02` waistband/underwear strip so it never bleeds onto the hips!
+    pub fn build_with_tris(
+        samples: Vec<VanillaUvSample>,
+        raw_tris: Vec<[u32; 3]>,
+        filter_udim_waistband: bool,
+    ) -> Self {
         let mut cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         for (i, s) in samples.iter().enumerate() {
+            if filter_udim_waistband
+                && (s.uv[0] > 1.02 || s.uv[1] > 1.02 || s.uv[0] < -0.02 || s.uv[1] < -0.02)
+            {
+                continue;
+            }
             let key = Self::cell_of(s.pos);
             cells.entry(key).or_default().push(i as u32);
         }
-        Self { samples, cells }
+        // Fallback if filtering removed everything (should never happen on real hosts).
+        if cells.is_empty() {
+            for (i, s) in samples.iter().enumerate() {
+                let key = Self::cell_of(s.pos);
+                cells.entry(key).or_default().push(i as u32);
+            }
+        }
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut tri_nrms: Vec<[f32; 3]> = Vec::new();
+        let mut tri_cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
+        let vn = samples.len();
+        for t in raw_tris {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= vn || i1 >= vn || i2 >= vn {
+                continue;
+            }
+            let (s0, s1, s2) = (samples[i0], samples[i1], samples[i2]);
+            if filter_udim_waistband {
+                let oob = |uv: [f32; 2]| uv[0] > 1.02 || uv[1] > 1.02 || uv[0] < -0.02 || uv[1] < -0.02;
+                if oob(s0.uv) || oob(s1.uv) || oob(s2.uv) {
+                    continue;
+                }
+            }
+            // Skip degenerate or seam-straddling vanilla triangles (`|du| > 0.35`).
+            let u_span = s0.uv[0].max(s1.uv[0]).max(s2.uv[0]) - s0.uv[0].min(s1.uv[0]).min(s2.uv[0]);
+            let v_span = s0.uv[1].max(s1.uv[1]).max(s2.uv[1]) - s0.uv[1].min(s1.uv[1]).min(s2.uv[1]);
+            if u_span > 0.35 || v_span > 0.35 {
+                continue;
+            }
+            // Compute average vertex normal (or geometric face normal fallback).
+            let mut fnrm = [
+                s0.nrm[0] + s1.nrm[0] + s2.nrm[0],
+                s0.nrm[1] + s1.nrm[1] + s2.nrm[1],
+                s0.nrm[2] + s1.nrm[2] + s2.nrm[2],
+            ];
+            let mut fl = viper::glb::sqrt_f32(fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]);
+            if fl < 1e-4 {
+                let e1 = [s1.pos[0] - s0.pos[0], s1.pos[1] - s0.pos[1], s1.pos[2] - s0.pos[2]];
+                let e2 = [s2.pos[0] - s0.pos[0], s2.pos[1] - s0.pos[1], s2.pos[2] - s0.pos[2]];
+                fnrm = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                fl = viper::glb::sqrt_f32(fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]);
+            }
+            let nrm = if fl > 1e-5 { [fnrm[0] / fl, fnrm[1] / fl, fnrm[2] / fl] } else { [0.0; 3] };
+            let ti = tris.len() as u32;
+            tris.push(t);
+            tri_nrms.push(nrm);
+            let lo = [
+                s0.pos[0].min(s1.pos[0]).min(s2.pos[0]),
+                s0.pos[1].min(s1.pos[1]).min(s2.pos[1]),
+                s0.pos[2].min(s1.pos[2]).min(s2.pos[2]),
+            ];
+            let hi = [
+                s0.pos[0].max(s1.pos[0]).max(s2.pos[0]),
+                s0.pos[1].max(s1.pos[1]).max(s2.pos[1]),
+                s0.pos[2].max(s1.pos[2]).max(s2.pos[2]),
+            ];
+            let c0 = Self::cell_of(lo);
+            let c1 = Self::cell_of(hi);
+            for gx in c0[0]..=c1[0].min(c0[0] + 4) {
+                for gy in c0[1]..=c1[1].min(c0[1] + 4) {
+                    for gz in c0[2]..=c1[2].min(c0[2] + 4) {
+                        tri_cells.entry([gx, gy, gz]).or_default().push(ti);
+                    }
+                }
+            }
+        }
+        Self { samples, cells, tris, tri_nrms, tri_cells }
+    }
+
+    #[inline]
+    pub fn tri_count(&self) -> usize {
+        self.tris.len()
     }
 
     #[inline]
@@ -713,13 +969,53 @@ impl VanillaSurfaceGrid {
         dot >= min_dot
     }
 
-    /// Returns `(nearest_dist2, nearest_uv)` for `p` (preferring samples whose normal aligns with
-    /// `query_n` so front/back and opposite sides of limbs NEVER bleed UVs across each other!).
+    /// Returns `(nearest_dist2, nearest_uv)` for `p` (preferring samples/triangles whose normal
+    /// aligns with `query_n` so front/back and opposite sides of limbs NEVER bleed UVs across each
+    /// other!). Uses exact closest-point barycentric triangle projection when `tris` are present.
     pub fn nearest_with_normal(&self, p: [f32; 3], query_n: [f32; 3]) -> Option<(f32, [f32; 2])> {
         if self.samples.is_empty() {
             return None;
         }
         let c = Self::cell_of(p);
+        if !self.tris.is_empty() {
+            for min_dot in [0.15f32, -2.0f32] {
+                let mut best_d2 = f32::MAX;
+                let mut best_uv = [0.0f32; 2];
+                for r in [1i32, 3] {
+                    for gx in (c[0] - r)..=(c[0] + r) {
+                        for gy in (c[1] - r)..=(c[1] + r) {
+                            for gz in (c[2] - r)..=(c[2] + r) {
+                                if let Some(list) = self.tri_cells.get(&[gx, gy, gz]) {
+                                    for &ti in list {
+                                        let tu = ti as usize;
+                                        if !Self::normal_ok(query_n, self.tri_nrms[tu], min_dot) {
+                                            continue;
+                                        }
+                                        let t = self.tris[tu];
+                                        let (s0, s1, s2) = (
+                                            self.samples[t[0] as usize],
+                                            self.samples[t[1] as usize],
+                                            self.samples[t[2] as usize],
+                                        );
+                                        let (d2, b) = closest_point_barycentric(p, s0.pos, s1.pos, s2.pos);
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_uv = [
+                                                s0.uv[0] * b[0] + s1.uv[0] * b[1] + s2.uv[0] * b[2],
+                                                s0.uv[1] * b[0] + s1.uv[1] * b[1] + s2.uv[1] * b[2],
+                                            ];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_d2 < f32::MAX {
+                        return Some((best_d2, best_uv));
+                    }
+                }
+            }
+        }
         for min_dot in [0.15f32, -2.0f32] {
             let mut best_d2 = f32::MAX;
             let mut best_uv = [0.0f32; 2];
@@ -769,9 +1065,9 @@ impl VanillaSurfaceGrid {
         self.nearest_with_normal(p, [0.0, 0.0, 0.0])
     }
 
-    /// Computes chart-consistent, normal-aware IDW-interpolated `(uv0, uv1, uv2)` for `p`
-    /// restricted strictly to vanilla samples within `CHART_UV_TOL` of `anchor_uv` (never jumps
-    /// across UV seams or opposite-facing surfaces!).
+    /// Computes chart-consistent, normal-aware exact closest-point barycentric `(uv0, uv1, uv2)`
+    /// for `p` restricted strictly to vanilla triangles/samples within `CHART_UV_TOL` of
+    /// `anchor_uv` (zero Voronoi/nearest-vertex pore & beauty-mark stretching, zero UV seam jump!).
     pub fn project_in_chart_all_uvs(
         &self,
         p: [f32; 3],
@@ -779,6 +1075,60 @@ impl VanillaSurfaceGrid {
         anchor_uv: [f32; 2],
     ) -> ([f32; 2], [f32; 2], [f32; 2]) {
         let c = Self::cell_of(p);
+        if !self.tris.is_empty() {
+            for min_dot in [0.10f32, -2.0f32] {
+                let mut best_d2 = f32::MAX;
+                let mut best_res = (anchor_uv, anchor_uv, anchor_uv);
+                for r in [1i32, 2, 3] {
+                    for gx in (c[0] - r)..=(c[0] + r) {
+                        for gy in (c[1] - r)..=(c[1] + r) {
+                            for gz in (c[2] - r)..=(c[2] + r) {
+                                if let Some(list) = self.tri_cells.get(&[gx, gy, gz]) {
+                                    for &ti in list {
+                                        let tu = ti as usize;
+                                        if !Self::normal_ok(query_n, self.tri_nrms[tu], min_dot) {
+                                            continue;
+                                        }
+                                        let t = self.tris[tu];
+                                        let (s0, s1, s2) = (
+                                            self.samples[t[0] as usize],
+                                            self.samples[t[1] as usize],
+                                            self.samples[t[2] as usize],
+                                        );
+                                        let (d2, b) = closest_point_barycentric(p, s0.pos, s1.pos, s2.pos);
+                                        if d2 >= best_d2 {
+                                            continue;
+                                        }
+                                        let uv0 = [
+                                            s0.uv[0] * b[0] + s1.uv[0] * b[1] + s2.uv[0] * b[2],
+                                            s0.uv[1] * b[0] + s1.uv[1] * b[1] + s2.uv[1] * b[2],
+                                        ];
+                                        if (uv0[0] - anchor_uv[0]).abs() > CHART_UV_TOL
+                                            || (uv0[1] - anchor_uv[1]).abs() > CHART_UV_TOL
+                                        {
+                                            continue;
+                                        }
+                                        let uv1 = [
+                                            s0.uv1[0] * b[0] + s1.uv1[0] * b[1] + s2.uv1[0] * b[2],
+                                            s0.uv1[1] * b[0] + s1.uv1[1] * b[1] + s2.uv1[1] * b[2],
+                                        ];
+                                        let uv2 = [
+                                            s0.uv2[0] * b[0] + s1.uv2[0] * b[1] + s2.uv2[0] * b[2],
+                                            s0.uv2[1] * b[0] + s1.uv2[1] * b[1] + s2.uv2[1] * b[2],
+                                        ];
+                                        best_d2 = d2;
+                                        best_res = (uv0, uv1, uv2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_d2 < f32::MAX {
+                        return best_res;
+                    }
+                }
+            }
+        }
         for min_dot in [0.10f32, -2.0f32] {
             let mut top: [(f32, [f32; 2], [f32; 2], [f32; 2]); 3] =
                 [(f32::MAX, anchor_uv, anchor_uv, anchor_uv); 3];
@@ -1284,5 +1634,77 @@ mod tests {
         let all_vam = [false, false, false, false];
         let own_sgs = [None, None, None, None];
         assert_eq!(collect_vam_tex_hosts(&comps, &all_vam, &own_sgs), vec![6, 4, 5, 8]);
+    }
+
+    #[test]
+    fn barycentric_triangle_projection_eliminates_nearest_vertex_voronoi_collapse() {
+        // Single 10cm x 10cm vanilla quad (2 tris) with linear UV [0..0.1, 0..0.1].
+        let samples = vec![
+            VanillaUvSample { pos: [0.0, 0.0, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.0, 0.0], uv1: [0.1, 0.0], uv2: [0.2, 0.0] },
+            VanillaUvSample { pos: [0.1, 0.0, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.1, 0.0], uv1: [0.2, 0.0], uv2: [0.3, 0.0] },
+            VanillaUvSample { pos: [0.1, 0.0, 0.1], nrm: [0.0, -1.0, 0.0], uv: [0.1, 0.1], uv1: [0.2, 0.1], uv2: [0.3, 0.1] },
+            VanillaUvSample { pos: [0.0, 0.0, 0.1], nrm: [0.0, -1.0, 0.0], uv: [0.0, 0.1], uv1: [0.1, 0.1], uv2: [0.2, 0.1] },
+        ];
+        let grid = VanillaSurfaceGrid::build_with_tris(samples, vec![[0, 1, 2], [0, 2, 3]], false);
+        assert_eq!(grid.tri_count(), 2);
+        // Query interior point (0.03, -0.02, 0.07) — 2cm in front of the vanilla surface!
+        // Exact barycentric projection MUST recover (u=0.03, v=0.07), uv1=(0.13, 0.07), uv2=(0.23, 0.07)!
+        let (uv0, uv1, uv2) = grid.project_in_chart_all_uvs([0.03, -0.02, 0.07], [0.0, -1.0, 0.0], [0.05, 0.05]);
+        assert!((uv0[0] - 0.03).abs() < 1e-4 && (uv0[1] - 0.07).abs() < 1e-4, "uv0={uv0:?}");
+        assert!((uv1[0] - 0.13).abs() < 1e-4 && (uv1[1] - 0.07).abs() < 1e-4, "uv1={uv1:?}");
+        assert!((uv2[0] - 0.23).abs() < 1e-4 && (uv2[1] - 0.07).abs() < 1e-4, "uv2={uv2:?}");
+    }
+
+    #[test]
+    fn vmsk_prefers_internals_only_over_full_geograft_keeping_pubis_and_back_vanilla() {
+        let mut vmsk = Vec::new();
+        vmsk.extend_from_slice(b"VMSK");
+        vmsk.extend_from_slice(&1u16.to_le_bytes());
+        vmsk.extend_from_slice(&0u16.to_le_bytes());
+        vmsk.extend_from_slice(&4u32.to_le_bytes());
+        vmsk.resize(32, 0u8);
+        // vert 0: pubis (GENITALIA_GEOGRAFT only, bit 13) -> MUST stay vanilla (false)!
+        // vert 1: lower back (GENITALIA_GEOGRAFT only, bit 13) -> MUST stay vanilla (false)!
+        // vert 2: LABIA_MINORA (bit 7) + bit 13 -> detail (true)!
+        // vert 3: VAGINA_CANAL (bit 9) + bit 13 -> detail (true)!
+        for bits in [1u16 << 13, 1u16 << 13, (1 << 7) | (1 << 13), (1 << 9) | (1 << 13)] {
+            vmsk.extend_from_slice(&bits.to_le_bytes());
+            vmsk.extend_from_slice(&[0u8; 6]);
+        }
+        let parsed = parse_vmsk_genitalia_flags(&vmsk, 4).expect("valid VMSK");
+        assert_eq!(parsed, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn udim_waistband_filter_drops_out_of_range_strip_triangles() {
+        let samples = vec![
+            VanillaUvSample { pos: [0.0, 0.0, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.2], uv1: [0.5, 0.2], uv2: [0.5, 0.2] },
+            VanillaUvSample { pos: [0.05, 0.0, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.55, 0.2], uv1: [0.55, 0.2], uv2: [0.55, 0.2] },
+            VanillaUvSample { pos: [0.0, 0.0, 0.05], nrm: [0.0, -1.0, 0.0], uv: [0.5, 0.25], uv1: [0.5, 0.25], uv2: [0.5, 0.25] },
+            // Out-of-range u=1.62 waistband strip right on top of the hip!
+            VanillaUvSample { pos: [0.01, -0.001, 0.01], nrm: [0.0, -1.0, 0.0], uv: [1.62, 0.98], uv1: [1.62, 0.98], uv2: [1.62, 0.98] },
+            VanillaUvSample { pos: [0.04, -0.001, 0.01], nrm: [0.0, -1.0, 0.0], uv: [1.65, 0.98], uv1: [1.65, 0.98], uv2: [1.65, 0.98] },
+            VanillaUvSample { pos: [0.01, -0.001, 0.04], nrm: [0.0, -1.0, 0.0], uv: [1.62, 0.99], uv1: [1.62, 0.99], uv2: [1.62, 0.99] },
+        ];
+        let grid = VanillaSurfaceGrid::build_with_tris(samples, vec![[0, 1, 2], [3, 4, 5]], true);
+        assert_eq!(grid.tri_count(), 1, "u > 1.02 waistband tri must be filtered out");
+        let (_, uv) = grid.nearest_with_normal([0.02, -0.005, 0.02], [0.0, -1.0, 0.0]).unwrap();
+        assert!(uv[0] < 1.0, "waistband strip leaked into leg UV: {uv:?}");
+    }
+
+    #[test]
+    fn smooth_macro_normals_aligns_steep_nipple_nub_to_breast_contour() {
+        // Central vertex 0 has a steep sideways normal (+X), surrounded by 4 forward (-Y) breast verts.
+        let normals = [
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1];
+        let smoothed = smooth_macro_normals(&indices, &normals, 2);
+        // Smoothed normal on vert 0 should now face predominantly forward (-Y), matching vanilla chest!
+        assert!(smoothed[0][1] < -0.7, "expected forward -Y macro normal, got {:?}", smoothed[0]);
     }
 }

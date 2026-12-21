@@ -5851,12 +5851,35 @@ fn install_pack_on_ped(
                 }
             }
             if samples.len() >= 16 {
+                // Unpack the live vanilla host's actual meshlet triangles for exact closest-point
+                // barycentric UV projection (eliminating Voronoi/nearest-vertex pore & beauty-mark
+                // stretching and sole/between-toe bleed!).
+                let md_cpu = try_read::<usize>(cand.gd.meshlet_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
+                let md_wcnt = try_read::<u32>(cand.gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
+                let vanilla_tris = if plausible(md_cpu)
+                    && md_wcnt > 0
+                    && md_wcnt <= 4_000_000
+                    && readable(md_cpu, md_wcnt * 4)
+                {
+                    let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_wcnt) };
+                    decode_meshlet_tris(words, samples.len())
+                } else {
+                    Vec::new()
+                };
+                // Filter out out-of-range UDIM waistband strip vertices (`u > 1.02 || v > 1.02`) on
+                // lower-body legs hosts (`z_lo <= -0.40`) so they never bleed a lighter band onto hips!
+                let filter_waistband = z_lo <= -0.40;
+                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris(
+                    samples,
+                    vanilla_tris,
+                    filter_waistband,
+                );
                 host_diag.push(format!(
-                    "c[{}](v={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
-                    cand.idx, samples.len(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
+                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
+                    cand.idx, vn, grid.tri_count(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
                     can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok
                 ));
-                total_samples += samples.len();
+                total_samples += vn;
                 vanilla_host_z_max[ci] = z_hi;
                 vanilla_host_meta[ci] = crate::vanilla_skin::VanillaHostMeta {
                     z_lo,
@@ -5865,7 +5888,7 @@ fn install_pack_on_ped(
                     tri_cap: 0,
                     has_grid: true,
                 };
-                vanilla_grids[ci] = Some(crate::vanilla_skin::VanillaSurfaceGrid::build(samples));
+                vanilla_grids[ci] = Some(grid);
                 grid_count += 1;
             }
         }
@@ -5921,11 +5944,80 @@ fn install_pack_on_ped(
         }
     }
 
+    // Install `ped_tex` render-thread hooks BEFORE packing so `Vanilla Skin (Hybrid)` knows whether
+    // `ClonedHostDrawable` (`sga::CreateBuffer`) can lift artificial stock-buffer caps (allowing
+    // clean 2-host upper/lower waist splitting with zero `comp[5]` overflow and zero `comp[8]` ankle split!).
+    let used_ped_tex_hooks = match ped_tex::install() {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
+            false
+        }
+    };
+    let can_clone_drawable = used_ped_tex_hooks
+        && ped_tex::can_use_cloned_host_drawable(
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    if !can_clone_drawable {
+        viper::log!(
+            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    }
+
+    // 2-ring Laplacian-smoothed macro normals for Vanilla Skin barycentric UV lookup ONLY
+    // (preserving crisp original `nvs` for GPU lighting): prevents steep 3D nipple-nub normals
+    // from mangling vanilla Lucia's painted areola/nipple projection.
+    let macro_nvs: Vec<[f32; 3]> = if vanilla_hybrid_active {
+        crate::vanilla_skin::smooth_macro_normals(&work_indices, &nvs, 2)
+    } else {
+        Vec::new()
+    };
+
+    // When `ClonedHostDrawable` is active in `Vanilla Skin (Hybrid)`, pick the single upper-body
+    // host (`comp[6]`) and single lower-body host (`comp[4]` with `comp[5]`'s untouched legs SG)
+    // and split cleanly at the natural waist seam (`waist_z`), eliminating both `comp[5]` overflow
+    // and the `comp[4]`/`comp[8]` ankle split!
+    let cloned_waist_split: Option<(usize, usize, f32)> = if vanilla_hybrid_active && can_clone_drawable {
+        let upper_ci = (0..cands.len())
+            .filter(|&ci| Some(ci) != detail_ci && host_vanilla_donor[ci].is_some())
+            .max_by(|&a, &b| vanilla_host_z_max[a].total_cmp(&vanilla_host_z_max[b]));
+        let lower_ci = upper_ci.and_then(|uci| {
+            (0..cands.len())
+                .filter(|&ci| Some(ci) != detail_ci && ci != uci && host_vanilla_donor[ci].is_some())
+                .max_by_key(|&ci| vanilla_host_meta[ci].tri_cap)
+        });
+        if let (Some(uci), Some(lci)) = (upper_ci, lower_ci) {
+            let u_zlo = vanilla_host_meta[uci].z_lo;
+            let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+            let l_zhi = vanilla_host_meta[l_donor].z_hi;
+            let waist_z = ((u_zlo + l_zhi) * 0.5).clamp(-0.08, 0.02);
+            Some((uci, lci, waist_z))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let pelvis_anchor = pelvis_bi
         .and_then(|bi| binds.get(bi as usize).copied().flatten())
         .unwrap_or([0.0, 0.0, 0.0]);
 
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
+        if let Some((uci, lci, waist_z)) = cloned_waist_split {
+            return Some(crate::vanilla_skin::assign_vanilla_hybrid_waist_split(
+                &pos_bind,
+                &work_indices,
+                &detail_tri_flags,
+                detail_ci,
+                uci,
+                lci,
+                waist_z,
+            ));
+        }
         crate::vanilla_skin::assign_vanilla_hybrid_contiguous(
             &pos_bind,
             &work_indices,
@@ -5991,8 +6083,9 @@ fn install_pack_on_ped(
             let is_vanilla_part = donor_ci.is_some();
             let (order, projected_uvs, projected_uv1s, projected_uv2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
                 let grid = vanilla_grids[dci].as_ref().unwrap();
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
                 let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_with_tol(
-                    &tris, flip, &pos_bind, &nvs, grid, vanilla_seam_tol,
+                    &tris, flip, &pos_bind, proj_nrms, grid, vanilla_seam_tol,
                 );
                 (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), proj.local_indices, proj.seam_splits)
             } else {
@@ -6172,7 +6265,8 @@ fn install_pack_on_ped(
             };
 
             let (vb_len, md_len, _) = cand.room;
-            if vb.bytes.len() > vb_len || md_words.len() * 4 > md_len {
+            let enforce_stock_room = !(vanilla_hybrid_active && can_clone_drawable);
+            if enforce_stock_room && (vb.bytes.len() > vb_len || md_words.len() * 4 > md_len) {
                 last_overflow_reason = format!(
                     "comp[{}] vb {}/{}B md {}/{}B",
                     cand.idx,
@@ -6265,31 +6359,6 @@ fn install_pack_on_ped(
     } else {
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
-
-    // Install `ped_tex` render-thread hooks BEFORE building `ClonedHostDrawable` so we ONLY take
-    // the isolated cloned-drawable path when BOTH `get_comp_hook` (`0x027A_5C41/6443`) AND
-    // `alt_drw_hook` (`0x027A_5CE1`) are confirmed live! Without `alt_drw_hook` suppressing
-    // `*(entry + 0x50)` per-ped alternate-drawable lists (`cloth=...`), RAGE9 ignores `*out_drw`
-    // and draws the untouched vanilla `orig_drw` with VaM's texture and bone remap!
-    let used_ped_tex_hooks = match ped_tex::install() {
-        Ok(()) => true,
-        Err(e) => {
-            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
-            false
-        }
-    };
-    let can_clone_drawable = used_ped_tex_hooks
-        && ped_tex::can_use_cloned_host_drawable(
-            ped_tex::get_comp_hook_active(),
-            ped_tex::alt_hook_active(),
-        );
-    if !can_clone_drawable {
-        viper::log!(
-            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
-            ped_tex::get_comp_hook_active(),
-            ped_tex::alt_hook_active(),
-        );
-    }
 
     // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
     //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer or hooks fail.
