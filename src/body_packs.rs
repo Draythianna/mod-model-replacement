@@ -6398,14 +6398,10 @@ fn install_pack_on_ped(
                     .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
                     .collect()
             };
-            let p_col: Vec<[u8; 4]> = if let Some(ref c0) = projected_col0s {
-                c0.clone()
-            } else {
-                order
-                    .iter()
-                    .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
-                    .collect()
-            };
+            let p_col: Vec<[u8; 4]> = order
+                .iter()
+                .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
+                .collect();
             let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
             let p_idx: Vec<[u16; 4]> = order
                 .iter()
@@ -6433,23 +6429,32 @@ fn install_pack_on_ped(
                     uv1s,
                     uv2s,
                 );
-                if let (Some(c0), Some(c1), Some(c2)) = (
-                    projected_col0s.as_deref(),
-                    projected_col1s.as_deref(),
-                    projected_col2s.as_deref(),
-                ) {
-                    let _ = crate::vanilla_skin::patch_vb_vanilla_color_and_uv3_channels(
-                        &mut vb.bytes,
-                        &vb.channel_offsets,
-                        &tpl.strides,
-                        &tpl.formats,
-                        uv_scale,
-                        c0,
-                        c1,
-                        c2,
-                        &p_uv,
-                    );
-                }
+                // Patch ch31 (UV3 = UV0) ONLY; intentionally keep ch24/ch25/ch26 neutral white so
+                // vanilla Lucia's clothed waistband AO shadows & discrete ch26 occlusion IDs never
+                // bleed onto the nude body!
+                let _ = crate::vanilla_skin::patch_vb_vanilla_color_and_uv3_channels(
+                    &mut vb.bytes,
+                    &vb.channel_offsets,
+                    &tpl.strides,
+                    &tpl.formats,
+                    uv_scale,
+                    &[],
+                    &[],
+                    &[],
+                    &p_uv,
+                );
+                // Encode real bind-space UV-aligned RAGE9 tangent frames into ch4/ch9/ch10 so
+                // Rockstar's live BumpTex normal maps on comp[6] (uppr) and comp[4] (lowr) shade
+                // seamlessly across BOTH the neck (head <-> uppr) and waist (uppr <-> lowr) seams!
+                let p_pos_bind: Vec<[f32; 3]> = order.iter().map(|i| pos_bind[sub(i)]).collect();
+                crate::avatar_swap::patch_vb_uv_tangents(
+                    &mut vb,
+                    &tpl,
+                    &p_pos_bind,
+                    &p_n,
+                    &p_uv,
+                    &local_idx,
+                );
             }
             let mut packed = asset.clone();
             packed.positions = p_vs;
