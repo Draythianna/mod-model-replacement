@@ -247,10 +247,14 @@ pub fn patch_vb_extra_uv_channels(
     (patch_ch(29, uv1s), patch_ch(30, uv2s))
 }
 
-/// Patches `ch24` (`COLOR0`, baked AO/cavity), `ch25` (`COLOR1`, subsurface/roughness), `ch26`
-/// (`COLOR2`, skin/material tint), and `ch31` (`UV3` = `UV0`) in an already-built RAGE9 SoA
-/// vertex buffer so `ped_standard_skin` matches Rockstar's untouched retail head & waist shading
-/// 1:1 (eliminating the bright/shiny neck & waist shading step!).
+/// Patches `ch24` (`COLOR0`, baked AO/cavity, alpha clamped to `255`), `ch25` (`COLOR1`,
+/// subsurface/roughness, alpha clamped `>= 64`), and `ch31` (`UV3` = `UV0`) in an already-built
+/// RAGE9 SoA vertex buffer.
+///
+/// Intentionally leaves `ch26` (`COLOR2`) untouched at `build_native_vb`'s neutral `[255,255,255,255]`:
+/// live GTA VI VB dumps proved `ch26` stores discrete integer body-part & clothing-occlusion zone
+/// IDs (`r = 1..250`, `g = 1` torso / `59` forearms), NOT a continuous RGB tint — interpolating
+/// `ch26` caused clothing-occlusion waist holes AND phone-view forearm culling!
 pub fn patch_vb_vanilla_color_and_uv3_channels(
     vb_bytes: &mut [u8],
     channel_offsets: &[u32; 52],
@@ -259,10 +263,10 @@ pub fn patch_vb_vanilla_color_and_uv3_channels(
     uv_scale: f32,
     col0s: &[[u8; 4]],
     col1s: &[[u8; 4]],
-    col2s: &[[u8; 4]],
+    _col2s: &[[u8; 4]],
     uv0s: &[[f32; 2]],
 ) -> (usize, usize, usize, usize) {
-    let mut patch_col = |ch: usize, cols: &[[u8; 4]]| -> usize {
+    let mut patch_col = |ch: usize, cols: &[[u8; 4]], min_alpha: u8| -> usize {
         let off = channel_offsets[ch] as usize;
         let st = strides[ch] as usize;
         if off < 128 || st != 4 || cols.is_empty() {
@@ -274,13 +278,13 @@ pub fn patch_vb_vanilla_color_and_uv3_channels(
         }
         for (i, c) in cols.iter().enumerate() {
             let dst = off + i * 4;
-            vb_bytes[dst..dst + 4].copy_from_slice(c);
+            vb_bytes[dst..dst + 4].copy_from_slice(&[c[0], c[1], c[2], c[3].max(min_alpha)]);
         }
         cols.len()
     };
-    let w24 = patch_col(24, col0s);
-    let w25 = patch_col(25, col1s);
-    let w26 = patch_col(26, col2s);
+    let w24 = patch_col(24, col0s, 255);
+    let w25 = patch_col(25, col1s, 64);
+    let w26 = 0usize; // Never overwrite discrete ch26 body-zone/occlusion IDs!
     let w31 = {
         let off = channel_offsets[31] as usize;
         let st = strides[31] as usize;
@@ -3318,6 +3322,7 @@ mod tests {
         assert!((mc[2][0] as i32 - 45).abs() <= 2, "bad ch26 tint: {:?}", mc[2]);
 
         let mut vb = vec![0u8; 256];
+        vb[144..148].copy_from_slice(&[255, 255, 255, 255]); // neutral ch26 must stay untouched!
         let mut offs = [0u32; 52];
         let mut sts = [0u8; 52];
         let mut fmts = [0u8; 52];
@@ -3328,10 +3333,10 @@ mod tests {
         let (w24, w25, w26, w31) = patch_vb_vanilla_color_and_uv3_channels(
             &mut vb, &offs, &sts, &fmts, 4.0, &[mc[0]], &[mc[1]], &[mc[2]], &[[0.25, 0.2]],
         );
-        assert_eq!((w24, w25, w26, w31), (1, 1, 1, 1));
-        assert_eq!(&vb[128..132], &mc[0]);
+        assert_eq!((w24, w25, w26, w31), (1, 1, 0, 1));
+        assert_eq!(&vb[128..132], &[mc[0][0], mc[0][1], mc[0][2], 255]);
         assert_eq!(&vb[136..140], &mc[1]);
-        assert_eq!(&vb[144..148], &mc[2]);
+        assert_eq!(&vb[144..148], &[255, 255, 255, 255], "ch26 discrete body-zone IDs must never be overwritten");
     }
 
     #[test]
