@@ -1831,6 +1831,7 @@ pub struct EnhancedAvatarSwap {
     morph_tracker: crate::morph_targets::FacialBoneTracker,
     morph_last_weights: [f32; crate::morph_targets::NUM_MORPH_CHANNELS],
     morph_last_ms: u64,
+    morph_is_discrete: bool,
     pending_diffuse: Option<RuntimeTexture>,
     pending_bump: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
@@ -3218,8 +3219,10 @@ impl EnhancedAvatarSwap {
                         &p_bind,
                         &p_vs,
                         Some(&p_jaw),
+                        cand.gd.geom,
                         cand.gd.vb,
                         cand.gd.vb_gpu_addr,
+                        vb.bytes.len(),
                         vb.channel_offsets[0] as usize,
                     )
                 });
@@ -4257,6 +4260,7 @@ impl EnhancedAvatarSwap {
             morph_tracker,
             morph_last_weights: [0.0; crate::morph_targets::NUM_MORPH_CHANNELS],
             morph_last_ms: 0,
+            morph_is_discrete: false,
             pending_diffuse,
             pending_bump,
             pending_spec,
@@ -4512,12 +4516,16 @@ impl EnhancedAvatarSwap {
     /// Drives `.glb`/`.vrm` facial morph targets (maw/jaw visemes & eye blinks) from GTA VI's live
     /// `FACIAL_*` bones. Zero-overhead when no morph targets exist or weights are unchanged.
     fn tick_morphs(&mut self, ped: &Ped<'_>) {
+        for pm in &mut self.morph_parts {
+            pm.tick_retire();
+        }
         let manual_jaw = crate::morph_targets::manual_jaw_open();
         if self.morph_parts.is_empty() || (!self.morph_tracker.has_any() && manual_jaw <= 0.0 && self.morph_last_weights[crate::morph_targets::MorphChannel::JawOpen as usize] <= 0.0) {
             return;
         }
         let now_ms = viper_rt::sys::now_ms();
-        if now_ms.saturating_sub(self.morph_last_ms) < 33 {
+        let min_interval = if self.morph_is_discrete { 80 } else { 33 };
+        if now_ms.saturating_sub(self.morph_last_ms) < min_interval {
             return;
         }
         let mut w = if self.morph_tracker.has_any() {
@@ -4538,14 +4546,20 @@ impl EnhancedAvatarSwap {
         for i in 0..crate::morph_targets::NUM_MORPH_CHANNELS {
             max_diff = max_diff.max((w[i] - self.morph_last_weights[i]).abs());
         }
-        if max_diff < 0.025 {
+        let min_diff = if self.morph_is_discrete { 0.04 } else { 0.025 };
+        if max_diff < min_diff {
             return;
         }
         self.morph_last_weights = w;
         self.morph_last_ms = now_ms;
-        for pm in &self.morph_parts {
+        for pm in &mut self.morph_parts {
             if unsafe { pm.write_to_vb(&w) } && plausible(pm.vb_sga) {
-                sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb");
+                if !sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb") {
+                    self.morph_is_discrete = true;
+                    unsafe {
+                        let _ = pm.swap_discrete_vb();
+                    }
+                }
             }
         }
     }
@@ -5004,6 +5018,11 @@ impl EnhancedAvatarSwap {
     /// indices, bone palettes + cached `pmaps`, VB/MD buffers + LODs + visibility mask, flushes
     /// GPU VRAM, and releases custom textures!
     pub fn restore(&mut self, g: &Game<'_>) {
+        // Restore any double-buffered discrete-VRAM morph `grcVertexBuffer` pointers back to the
+        // original stock `vb_sga` before restoring VB bytes!
+        for pm in &mut self.morph_parts {
+            unsafe { pm.restore_geom_vb() };
+        }
         // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
         if self.used_ped_tex_hooks {
             crate::ped_tex::set_alt_suppress(0, &[]);

@@ -896,10 +896,18 @@ fn cell_key(p: [f32; 3]) -> (i32, i32, i32) {
     (q(p[0]), q(p[1]), q(p[2]))
 }
 
+/// Aligned `0x80`-byte `grcVertexBuffer` wrapper for double-buffered discrete-VRAM (`gbuf_pieces`)
+/// morph updates: `[0x00..0x40]` holds the fresh `sga::Buffer` from `sga::CreateBuffer`, and
+/// `[0x40..0x80]` preserves the original `grcVertexBuffer` fields (`+0x40 = VCL*`, etc.).
+#[repr(C, align(16))]
+pub struct MorphGrcVb([u8; 0x80]);
+
 /// Per-`HostPatch` compiled sparse morph data for ultra-fast live VB position updates.
 pub struct PartMorphData {
+    pub geom_addr: usize,
     pub vb_sga: usize,
     pub vb_cpu: usize,
+    pub vb_bytes_len: usize,
     pub pos_off: usize,
     pub vb_lo: [f32; 3],
     pub vb_scale: [f32; 3],
@@ -907,6 +915,11 @@ pub struct PartMorphData {
     pub affected_verts: Vec<(u32, [f32; 3])>,
     /// Per-channel sparse `(affected_idx, delta_bind)` pairs.
     pub channels: [Vec<(u32, [f32; 3])>; NUM_MORPH_CHANNELS],
+    /// Currently bound private `grcVertexBuffer` wrapper + `sga::Buffer` on discrete-VRAM GPUs.
+    active_priv: Option<(alloc::boxed::Box<MorphGrcVb>, usize)>,
+    /// Recently swapped-out `(ticks_remaining, wrapper)` kept alive for >= 8 frames so the GPU
+    /// render thread finishes every in-flight command list before CPU wrapper memory is freed.
+    retired: Vec<(u8, alloc::boxed::Box<MorphGrcVb>)>,
 }
 
 impl PartMorphData {
@@ -922,11 +935,12 @@ impl PartMorphData {
         vb_cpu: usize,
         pos_off: usize,
     ) -> Option<Self> {
-        Self::build_with_jaw_mask(bank, map, part_pos_bind, part_pos_vs, None, vb_sga, vb_cpu, pos_off)
+        Self::build_with_jaw_mask(bank, map, part_pos_bind, part_pos_vs, None, 0, vb_sga, vb_cpu, 0, pos_off)
     }
 
     /// Like [`Self::build`], additionally enforcing `part_jaw_mask` so `jaw_only` samples NEVER
-    /// attach to touching non-jaw vertices (e.g. upper teeth tips resting on lower teeth tips!).
+    /// attach to touching non-jaw vertices (e.g. upper teeth tips resting on lower teeth tips!)
+    /// and recording `(geom_addr, vb_bytes_len)` for zero-scramble discrete-VRAM VB swapping.
     #[allow(clippy::too_many_arguments)]
     pub fn build_with_jaw_mask(
         bank: &MorphBank,
@@ -934,8 +948,10 @@ impl PartMorphData {
         part_pos_bind: &[[f32; 3]],
         part_pos_vs: &[[f32; 3]],
         part_jaw_mask: Option<&[bool]>,
+        geom_addr: usize,
         vb_sga: usize,
         vb_cpu: usize,
+        vb_bytes_len: usize,
         pos_off: usize,
     ) -> Option<Self> {
         if part_pos_bind.is_empty() || part_pos_vs.len() != part_pos_bind.len() || !bank.has_any() {
@@ -1047,13 +1063,17 @@ impl PartMorphData {
             return None;
         }
         Some(Self {
+            geom_addr,
             vb_sga,
             vb_cpu,
+            vb_bytes_len,
             pos_off,
             vb_lo: lo,
             vb_scale,
             affected_verts,
             channels,
+            active_priv: None,
+            retired: Vec::new(),
         })
     }
 
@@ -1097,6 +1117,72 @@ impl PartMorphData {
             }
         }
         true
+    }
+
+    /// Advances the safe-retire countdown on swapped-out discrete-VRAM `grcVertexBuffer` wrappers.
+    pub fn tick_retire(&mut self) {
+        self.retired.retain_mut(|(ttl, _)| {
+            if *ttl > 0 {
+                *ttl -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Double-buffered discrete-VRAM (`gbuf_pieces`) morph upload: allocates a fresh, fully
+    /// uploaded `sga::Buffer` via `sga::CreateBuffer` (`0x140AD0AD0`), wraps it in a `0x80`-byte
+    /// `grcVertexBuffer` preserving `orig_vb[0x40..0x80]` (`VCL*`), atomically swaps
+    /// `*(geom + GEOM_VB)`, and retires the previous private buffer via RAGE9's GPU-fence-synced
+    /// `deferred_delete_sga_buffer` + an 8-frame CPU wrapper delay. Zero in-flight GPU scrambling!
+    pub unsafe fn swap_discrete_vb(&mut self) -> bool {
+        if !plausible(self.geom_addr)
+            || !plausible(self.vb_sga)
+            || !plausible(self.vb_cpu)
+            || self.vb_bytes_len < 128
+        {
+            return false;
+        }
+        if !crate::live_ptrs::is_readable(self.vb_sga, 0x80)
+            || !crate::live_ptrs::is_readable(self.vb_cpu, self.vb_bytes_len)
+        {
+            return false;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(self.vb_cpu as *const u8, self.vb_bytes_len) };
+        let Some(new_sga) = (unsafe { crate::sga_flush::create_sga_buffer_like(self.vb_sga, slice) }) else {
+            return false;
+        };
+        let mut wrapper = alloc::boxed::Box::new(MorphGrcVb([0u8; 0x80]));
+        unsafe {
+            core::ptr::copy_nonoverlapping(new_sga as *const u8, wrapper.0.as_mut_ptr(), 0x40);
+            core::ptr::copy_nonoverlapping((self.vb_sga + 0x40) as *const u8, wrapper.0.as_mut_ptr().add(0x40), 0x40);
+        }
+        let new_ptr = wrapper.0.as_ptr() as usize;
+        let geom_vb_slot = (self.geom_addr + viper_rt::layout::game::native_mesh::GEOM_VB) as *const core::sync::atomic::AtomicUsize;
+        unsafe { (*geom_vb_slot).store(new_ptr, core::sync::atomic::Ordering::Release) };
+        if let Some((old_wrapper, old_sga)) = self.active_priv.replace((wrapper, new_sga)) {
+            unsafe {
+                let _ = crate::sga_flush::deferred_delete_sga_buffer(old_sga);
+            }
+            self.retired.push((8, old_wrapper));
+        }
+        true
+    }
+
+    /// Restores `*(geom + GEOM_VB)` back to the original stock `vb_sga` and defers deletion of
+    /// any private discrete-VRAM morph buffer (called on `EnhancedAvatarSwap::restore`).
+    pub unsafe fn restore_geom_vb(&mut self) {
+        if let Some((old_wrapper, old_sga)) = self.active_priv.take() {
+            if plausible(self.geom_addr) && plausible(self.vb_sga) {
+                let geom_vb_slot = (self.geom_addr + viper_rt::layout::game::native_mesh::GEOM_VB) as *const core::sync::atomic::AtomicUsize;
+                unsafe { (*geom_vb_slot).store(self.vb_sga, core::sync::atomic::Ordering::Release) };
+            }
+            unsafe {
+                let _ = crate::sga_flush::deferred_delete_sga_buffer(old_sga);
+            }
+            self.retired.push((8, old_wrapper));
+        }
     }
 }
 
@@ -1507,9 +1593,21 @@ mod tests {
             0,
             0,
             0,
+            0,
+            0,
         )
         .expect("morph data built");
         assert_eq!(pm.affected_verts.len(), 1, "only lower tooth vertex must be affected");
         assert_eq!(pm.affected_verts[0].0, 1, "upper tooth tip (vi=0) must NEVER receive jaw delta");
+
+        // Verify safe-retire queue holds retired wrappers for the full 8-tick GPU-fence window.
+        let mut pm = pm;
+        pm.retired.push((8, alloc::boxed::Box::new(MorphGrcVb([0u8; 0x80]))));
+        for _ in 0..8 {
+            pm.tick_retire();
+            assert_eq!(pm.retired.len(), 1);
+        }
+        pm.tick_retire();
+        assert!(pm.retired.is_empty());
     }
 }
