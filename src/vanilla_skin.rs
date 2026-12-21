@@ -82,15 +82,61 @@ pub fn cycle_skin_mode() -> SkinMode {
     next
 }
 
+/// RAGE9 `ch0` 64-bit packed position `axis_sel` (`header_u32[27]`) permutation table:
+/// maps quantized lanes `(a, b, c)` -> bind-space `[X, Y, Z]`, matching `mesh_verify.py` and the
+/// live GTA VI RAGE9 vertex shader across all 6 axis permutations.
+pub const RAGE9_AXES: [[usize; 3]; 6] = [
+    [2, 1, 0], // axis_sel = 0: a->Z, b->Y, c->X
+    [2, 0, 1], // axis_sel = 1: a->Z, b->X, c->Y
+    [1, 2, 0], // axis_sel = 2: a->Y, b->Z, c->X
+    [1, 0, 2], // axis_sel = 3: a->Y, b->X, c->Z
+    [0, 2, 1], // axis_sel = 4: a->X, b->Z, c->Y
+    [0, 1, 2], // axis_sel = 5: a->X, b->Y, c->Z
+];
+
+/// Decodes one RAGE9 `ch0` 64-bit quantized vertex directly into bind-space `[X, Y, Z]` using
+/// all 6 `RAGE9_AXES` permutations (`header_u32[27]`).
+#[inline]
+pub fn decode_rage9_position_bind(
+    w0: u32,
+    w1: u32,
+    lo: [f32; 3],
+    scale: [f32; 3],
+    axis_sel: u32,
+) -> [f32; 3] {
+    let a = (w0 >> 8) as f32;
+    let b = ((w0 & 0xFF) | ((w1 & 0xFFFF) << 8)) as f32;
+    let c = (w1 >> 16) as f32;
+    let vals = [
+        lo[0] + a * scale[0],
+        lo[1] + b * scale[1],
+        lo[2] + c * scale[2],
+    ];
+    let perm = RAGE9_AXES[if (axis_sel as usize) < RAGE9_AXES.len() {
+        axis_sel as usize
+    } else {
+        0
+    }];
+    let mut out = [0.0f32; 3];
+    out[perm[0]] = vals[0];
+    out[perm[1]] = vals[1];
+    out[perm[2]] = vals[2];
+    out
+}
+
 /// One sampled vertex from a live vanilla RAGE9 ped body component (`comp[6]`/`comp[4]`/`comp[5]`).
 #[derive(Clone, Copy, Debug)]
 pub struct VanillaUvSample {
-    /// Bind-space position `[x, y, z]` (`[v[2], v[1], v[0]]` from vertex space).
+    /// Bind-space position `[x, y, z]` (`+X = Left`, `-Y = Forward`, `+Z = Up`).
     pub pos: [f32; 3],
     /// Bind-space unit normal `[nx, ny, nz]` (or `[0, 0, 0]` when unavailable).
     pub nrm: [f32; 3],
-    /// Decoded `UV0` (`ch28`) coordinate on that vanilla component's live `DiffuseTex`.
+    /// Decoded `UV0` (`ch28`) coordinate on that vanilla component's live `DiffuseTex`/`BumpTex`/`SpecTex`.
     pub uv: [f32; 2],
+    /// Decoded `UV1` (`ch29`) coordinate (non-overlapping tattoo/overlay UV; defaults to `uv`).
+    pub uv1: [f32; 2],
+    /// Decoded `UV2` (`ch30`) coordinate (uniform skin microdetail/wetness UV; defaults to `uv`).
+    pub uv2: [f32; 2],
 }
 
 /// Decodes one RAGE9 `ch28` (`UV0`) coordinate from raw channel bytes (exact inverse of
@@ -165,18 +211,90 @@ pub fn is_detail_material_name(name: &str) -> bool {
     KEYWORDS.iter().any(|k| low.contains(k))
 }
 
+/// Patches `ch29` (`UV1`, non-overlapping tattoo/overlay UV) and `ch30` (`UV2`, uniform skin
+/// microdetail/wetness UV) in an already-built RAGE9 SoA vertex buffer so `ped_standard_skin`
+/// preserves all 3 distinct UV channels instead of overwriting `ch29`/`ch30` with `ch28`.
+pub fn patch_vb_extra_uv_channels(
+    vb_bytes: &mut [u8],
+    channel_offsets: &[u32; 52],
+    strides: &[u8; 52],
+    formats: &[u8; 52],
+    uv_scale: f32,
+    uv1s: &[[f32; 2]],
+    uv2s: &[[f32; 2]],
+) -> (usize, usize) {
+    let mut patch_ch = |ch: usize, uvs: &[[f32; 2]]| -> usize {
+        let off = channel_offsets[ch] as usize;
+        let st = strides[ch] as usize;
+        let fmt = formats[ch];
+        if off < 128 || (st != 4 && st != 8) || uvs.is_empty() {
+            return 0;
+        }
+        let end = off.saturating_add(uvs.len().saturating_mul(st));
+        if end > vb_bytes.len() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for (i, &uv) in uvs.iter().enumerate() {
+            if let Some(enc) = encode_rage9_uv0_bytes(uv, fmt, st as u8, uv_scale) {
+                let dst = off + i * st;
+                vb_bytes[dst..dst + st].copy_from_slice(&enc[..st]);
+                written += 1;
+            }
+        }
+        written
+    };
+    (patch_ch(29, uv1s), patch_ch(30, uv2s))
+}
+
+/// Parses `vam2gta6`'s `masks.bin` (`VMSK` v1) and returns a per-vertex `bool` slice where `true`
+/// marks `region_bits::GENITALIA_GEOGRAFT (1 << 13)`. Returns `None` if magic/version/length
+/// mismatches `expected_verts` (e.g. if the mesh was decimated or `masks.bin` is absent).
+pub fn parse_vmsk_genitalia_flags(bytes: &[u8], expected_verts: usize) -> Option<Vec<bool>> {
+    const HDR_LEN: usize = 32;
+    const REC_LEN: usize = 8;
+    const GENITALIA_GEOGRAFT_BIT: u16 = 1 << 13;
+    if bytes.len() < HDR_LEN || &bytes[0..4] != b"VMSK" {
+        return None;
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != 1 {
+        return None;
+    }
+    let vert_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if vert_count != expected_verts || bytes.len() < HDR_LEN + vert_count * REC_LEN {
+        return None;
+    }
+    let mut flags = Vec::with_capacity(vert_count);
+    let mut any = false;
+    for i in 0..vert_count {
+        let base = HDR_LEN + i * REC_LEN;
+        let region_bits = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
+        let is_gen = (region_bits & GENITALIA_GEOGRAFT_BIT) != 0;
+        any |= is_gen;
+        flags.push(is_gen);
+    }
+    any.then_some(flags)
+}
+
 /// Classifies each triangle of a VaM body mesh as `true` = non-vanilla detail (genitals/nipples,
 /// stays on VaM texture) or `false` = main body skin (projects onto vanilla ped skin).
 ///
-/// Uses explicit material names first; if a merged single-material pack has no detail material
-/// names, falls back to a tight anatomical pelvic-crotch ellipsoid anchored at `pelvis_pos`.
-pub fn partition_detail_triangles(
+/// Priority:
+/// 1. Explicit detail material names (`genital`, `vulva`, `nipple`, etc.).
+/// 2. Exact `masks.bin` `GENITALIA_GEOGRAFT (1 << 13)` per-vertex flags (when available & matching).
+/// 3. Exact `vam2gta6` 2×2 unified atlas `Q3` UV quadrant (`u > 0.505 && v > 0.505`, exclusively
+///    occupied by the 1,452-vert G2F genitalia geograft; verified against `Q1`/`Q2` presence).
+/// 4. Tight pelvic-crotch anatomical ellipsoid fallback for non-VaM single-material meshes.
+pub fn partition_detail_triangles_with_masks(
     pos_bind: &[[f32; 3]],
     indices: &[u32],
     tri_mats: &[u16],
     mat_names: &[String],
+    uvs: &[[f32; 2]],
+    vmsk_genitalia: Option<&[bool]>,
     pelvis_pos: [f32; 3],
-) -> Vec<bool> {
+) -> (Vec<bool>, &'static str) {
     let tri_count = indices.len() / 3;
     let mut is_detail = vec![false; tri_count];
     let mut by_mat = 0usize;
@@ -191,7 +309,52 @@ pub fn partition_detail_triangles(
         }
     }
     if by_mat > 0 {
-        return is_detail;
+        return (is_detail, "material");
+    }
+    if let Some(gflags) = vmsk_genitalia {
+        if gflags.len() == pos_bind.len() {
+            let mut hits = 0usize;
+            for (ti, tri) in indices.chunks_exact(3).enumerate() {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 < gflags.len()
+                    && i1 < gflags.len()
+                    && i2 < gflags.len()
+                    && (gflags[i0] || gflags[i1] || gflags[i2])
+                {
+                    is_detail[ti] = true;
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                return (is_detail, "masks_bin");
+            }
+        }
+    }
+    if uvs.len() == pos_bind.len() && tri_count > 0 {
+        let mut q1_cnt = 0usize;
+        let mut q2_cnt = 0usize;
+        let mut q3_tris: Vec<usize> = Vec::new();
+        for (ti, tri) in indices.chunks_exact(3).enumerate() {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= uvs.len() || i1 >= uvs.len() || i2 >= uvs.len() {
+                continue;
+            }
+            let cu = (uvs[i0][0] + uvs[i1][0] + uvs[i2][0]) * (1.0 / 3.0);
+            let cv = (uvs[i0][1] + uvs[i1][1] + uvs[i2][1]) * (1.0 / 3.0);
+            if cu > 0.505 && cv > 0.505 {
+                q3_tris.push(ti);
+            } else if cu > 0.5 && cv <= 0.5 {
+                q1_cnt += 1;
+            } else if cu <= 0.5 && cv > 0.5 {
+                q2_cnt += 1;
+            }
+        }
+        if !q3_tris.is_empty() && q1_cnt > 0 && q2_cnt > 0 && q3_tris.len() * 4 < tri_count {
+            for ti in q3_tris {
+                is_detail[ti] = true;
+            }
+            return (is_detail, "vam_q3_uv");
+        }
     }
     // Single-material fallback: tight pelvic-crotch genital zone under `SKEL_Pelvis`.
     for (ti, tri) in indices.chunks_exact(3).enumerate() {
@@ -211,7 +374,18 @@ pub fn partition_detail_triangles(
             is_detail[ti] = true;
         }
     }
-    is_detail
+    (is_detail, "pelvis_ellipsoid")
+}
+
+/// Convenience wrapper for `partition_detail_triangles_with_masks` without `uvs`/`masks.bin`.
+pub fn partition_detail_triangles(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    tri_mats: &[u16],
+    mat_names: &[String],
+    pelvis_pos: [f32; 3],
+) -> Vec<bool> {
+    partition_detail_triangles_with_masks(pos_bind, indices, tri_mats, mat_names, &[], None, pelvis_pos).0
 }
 
 /// Fast 3D uniform spatial hash grid (`4 cm` cells) over one vanilla component's `(pos, uv)` cloud.
@@ -564,13 +738,19 @@ impl VanillaSurfaceGrid {
         self.nearest_with_normal(p, [0.0, 0.0, 0.0])
     }
 
-    /// Computes a chart-consistent, normal-aware IDW-interpolated UV for `p` restricted strictly
-    /// to vanilla samples within `CHART_UV_TOL` of `anchor_uv` (never jumps across UV seams or
-    /// opposite-facing surfaces!).
-    pub fn project_in_chart(&self, p: [f32; 3], query_n: [f32; 3], anchor_uv: [f32; 2]) -> [f32; 2] {
+    /// Computes chart-consistent, normal-aware IDW-interpolated `(uv0, uv1, uv2)` for `p`
+    /// restricted strictly to vanilla samples within `CHART_UV_TOL` of `anchor_uv` (never jumps
+    /// across UV seams or opposite-facing surfaces!).
+    pub fn project_in_chart_all_uvs(
+        &self,
+        p: [f32; 3],
+        query_n: [f32; 3],
+        anchor_uv: [f32; 2],
+    ) -> ([f32; 2], [f32; 2], [f32; 2]) {
         let c = Self::cell_of(p);
         for min_dot in [0.10f32, -2.0f32] {
-            let mut top: [(f32, [f32; 2]); 3] = [(f32::MAX, anchor_uv); 3];
+            let mut top: [(f32, [f32; 2], [f32; 2], [f32; 2]); 3] =
+                [(f32::MAX, anchor_uv, anchor_uv, anchor_uv); 3];
             let mut found = 0usize;
             for r in [1i32, 2] {
                 for gx in (c[0] - r)..=(c[0] + r) {
@@ -589,7 +769,7 @@ impl VanillaSurfaceGrid {
                                     }
                                     let d2 = Self::dist2(p, s.pos);
                                     if d2 < top[2].0 {
-                                        top[2] = (d2, s.uv);
+                                        top[2] = (d2, s.uv, s.uv1, s.uv2);
                                         if top[2].0 < top[1].0 {
                                             top.swap(1, 2);
                                         }
@@ -609,20 +789,30 @@ impl VanillaSurfaceGrid {
             }
             if found > 0 {
                 let mut wsum = 0.0f32;
-                let mut u = 0.0f32;
-                let mut v = 0.0f32;
-                for &(d2, uv) in &top[..found] {
+                let (mut u0, mut v0) = (0.0f32, 0.0f32);
+                let (mut u1, mut v1) = (0.0f32, 0.0f32);
+                let (mut u2, mut v2) = (0.0f32, 0.0f32);
+                for &(d2, uv0, uv1, uv2) in &top[..found] {
                     let w = 1.0 / (d2 + 1e-6);
                     wsum += w;
-                    u += uv[0] * w;
-                    v += uv[1] * w;
+                    u0 += uv0[0] * w;
+                    v0 += uv0[1] * w;
+                    u1 += uv1[0] * w;
+                    v1 += uv1[1] * w;
+                    u2 += uv2[0] * w;
+                    v2 += uv2[1] * w;
                 }
                 if wsum > 0.0 {
-                    return [u / wsum, v / wsum];
+                    return ([u0 / wsum, v0 / wsum], [u1 / wsum, v1 / wsum], [u2 / wsum, v2 / wsum]);
                 }
             }
         }
-        anchor_uv
+        (anchor_uv, anchor_uv, anchor_uv)
+    }
+
+    /// Computes a chart-consistent, normal-aware IDW-interpolated `UV0` for `p`.
+    pub fn project_in_chart(&self, p: [f32; 3], query_n: [f32; 3], anchor_uv: [f32; 2]) -> [f32; 2] {
+        self.project_in_chart_all_uvs(p, query_n, anchor_uv).0
     }
 }
 
@@ -631,8 +821,12 @@ impl VanillaSurfaceGrid {
 pub struct ProjectedPartMesh {
     /// Original mesh vertex index for each emitted local vertex (seam vertices appear >= 2 times).
     pub order: Vec<u32>,
-    /// Projected vanilla `UV0` for each emitted local vertex (1:1 with `order`).
+    /// Projected vanilla `UV0` (`ch28`) for each emitted local vertex (1:1 with `order`).
     pub uvs: Vec<[f32; 2]>,
+    /// Projected vanilla `UV1` (`ch29`, tattoo/overlay) for each emitted local vertex (1:1 with `order`).
+    pub uv1s: Vec<[f32; 2]>,
+    /// Projected vanilla `UV2` (`ch30`, microdetail/wetness) for each emitted local vertex (1:1 with `order`).
+    pub uv2s: Vec<[f32; 2]>,
     /// Triangle index buffer referencing `order` / `uvs`.
     pub local_indices: Vec<u32>,
     /// Number of vertices split cleanly along vanilla UV island seams.
@@ -663,6 +857,8 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
 ) -> ProjectedPartMesh {
     let mut order: Vec<u32> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut uv1s: Vec<[f32; 2]> = Vec::new();
+    let mut uv2s: Vec<[f32; 2]> = Vec::new();
     let mut local_indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
     // Maps `orig_v -> list of (local_id, uv)` so shared interior verts stay merged while verts
     // straddling a vanilla UV seam split cleanly!
@@ -699,7 +895,7 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
         let cnrms = [n0, n1, n2];
         for k in 0..3 {
             let ov = tt[k];
-            let uv = grid.project_in_chart(corners[k], cnrms[k], anchor_uv);
+            let (uv, uv1, uv2) = grid.project_in_chart_all_uvs(corners[k], cnrms[k], anchor_uv);
             let bucket = vert_buckets.entry(ov).or_default();
             let existing = bucket.iter().find(|&&(_, buv)| {
                 (buv[0] - uv[0]).abs() <= seam_tol && (buv[1] - uv[1]).abs() <= seam_tol
@@ -713,6 +909,8 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
                 let id = order.len() as u32;
                 order.push(ov);
                 uvs.push(uv);
+                uv1s.push(uv1);
+                uv2s.push(uv2);
                 bucket.push((id, uv));
                 id
             };
@@ -723,6 +921,8 @@ pub fn project_tris_onto_vanilla_grid_with_tol(
     ProjectedPartMesh {
         order,
         uvs,
+        uv1s,
+        uv2s,
         local_indices,
         seam_splits,
     }
@@ -802,8 +1002,8 @@ mod tests {
     fn normal_aware_projection_separates_front_and_back_surfaces() {
         // Front (+Y) surface at y=+0.005 has u~0.20, Back (-Y) surface at y=-0.005 has u~0.80.
         let samples = vec![
-            VanillaUvSample { pos: [0.0, 0.005, 0.0], nrm: [0.0, 1.0, 0.0], uv: [0.20, 0.50] },
-            VanillaUvSample { pos: [0.0, -0.005, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.80, 0.50] },
+            VanillaUvSample { pos: [0.0, 0.005, 0.0], nrm: [0.0, 1.0, 0.0], uv: [0.20, 0.50], uv1: [0.20, 0.50], uv2: [0.20, 0.50] },
+            VanillaUvSample { pos: [0.0, -0.005, 0.0], nrm: [0.0, -1.0, 0.0], uv: [0.80, 0.50], uv1: [0.80, 0.50], uv2: [0.80, 0.50] },
         ];
         let grid = VanillaSurfaceGrid::build(samples);
         // Query slightly closer to back surface (y=-0.001) but facing FRONT (+Y): MUST pick front UV (0.20)!
@@ -822,10 +1022,10 @@ mod tests {
         let mut samples = Vec::new();
         for iy in 0..5 {
             let y = iy as f32 * 0.02;
-            samples.push(VanillaUvSample { pos: [-0.03, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.05, 0.5] });
-            samples.push(VanillaUvSample { pos: [-0.005, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.09, 0.5] });
-            samples.push(VanillaUvSample { pos: [0.005, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.91, 0.5] });
-            samples.push(VanillaUvSample { pos: [0.03, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.95, 0.5] });
+            samples.push(VanillaUvSample { pos: [-0.03, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.05, 0.5], uv1: [0.15, 0.5], uv2: [0.25, 0.5] });
+            samples.push(VanillaUvSample { pos: [-0.005, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.09, 0.5], uv1: [0.19, 0.5], uv2: [0.29, 0.5] });
+            samples.push(VanillaUvSample { pos: [0.005, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.91, 0.5], uv1: [0.81, 0.5], uv2: [0.71, 0.5] });
+            samples.push(VanillaUvSample { pos: [0.03, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.95, 0.5], uv1: [0.85, 0.5], uv2: [0.75, 0.5] });
         }
         let grid = VanillaSurfaceGrid::build(samples);
         // Two VaM triangles sharing seam vertices v1=(0,0,0) and v2=(0,0.04,0):
@@ -929,5 +1129,94 @@ mod tests {
         assert_eq!(plan.detail_sg_ci, Some(1));
         // comp[5] (ci=0) uses upper donor (0); comp[3] (ci=1) & comp[7] (ci=3) use untouched legs donor (2)!
         assert_eq!(plan.host_vanilla_donor, vec![Some(0), Some(2), None, Some(2)]);
+    }
+
+    #[test]
+    fn decode_rage9_position_bind_handles_all_6_axis_permutations() {
+        let a = 1000u32;
+        let b = 2000u32;
+        let c = 3000u32;
+        let w0 = (a << 8) | (b & 0xFF);
+        let w1 = ((b >> 8) & 0xFFFF) | (c << 16);
+        let lo = [0.1f32, 0.2, 0.3];
+        let sc = [1e-4f32, 2e-4, 3e-4];
+        let v0 = lo[0] + a as f32 * sc[0]; // 0.2
+        let v1 = lo[1] + b as f32 * sc[1]; // 0.6
+        let v2 = lo[2] + c as f32 * sc[2]; // 1.2
+        let expected = [
+            [v2, v1, v0], // 0: (2,1,0)
+            [v1, v2, v0], // 1: (2,0,1)
+            [v2, v0, v1], // 2: (1,2,0)
+            [v1, v0, v2], // 3: (1,0,2)
+            [v0, v2, v1], // 4: (0,2,1)
+            [v0, v1, v2], // 5: (0,1,2)
+        ];
+        for (asel, exp) in expected.iter().enumerate() {
+            let got = decode_rage9_position_bind(w0, w1, lo, sc, asel as u32);
+            for k in 0..3 {
+                assert!((got[k] - exp[k]).abs() < 1e-5, "axis_sel={asel} lane={k}: got={} exp={}", got[k], exp[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn patch_vb_extra_uv_channels_preserves_distinct_ch29_and_ch30() {
+        let mut vb = vec![0u8; 256];
+        let mut offs = [0u32; 52];
+        let mut sts = [0u8; 52];
+        let mut fmts = [0u8; 52];
+        offs[29] = 128; sts[29] = 4; fmts[29] = 38;
+        offs[30] = 144; sts[30] = 4; fmts[30] = 38;
+        let uv1s = [[0.25f32, 0.50], [0.75, 0.25]];
+        let uv2s = [[0.10f32, 0.90], [0.60, 0.40]];
+        let (w29, w30) = patch_vb_extra_uv_channels(&mut vb, &offs, &sts, &fmts, 4.0, &uv1s, &uv2s);
+        assert_eq!((w29, w30), (2, 2));
+        for i in 0..2 {
+            let d29 = decode_rage9_uv0_bytes(&vb[128 + i * 4..132 + i * 4], 38, 4, 4.0).unwrap();
+            let d30 = decode_rage9_uv0_bytes(&vb[144 + i * 4..148 + i * 4], 38, 4, 4.0).unwrap();
+            assert!((d29[0] - uv1s[i][0]).abs() < 1e-3 && (d29[1] - uv1s[i][1]).abs() < 1e-3);
+            assert!((d30[0] - uv2s[i][0]).abs() < 1e-3 && (d30[1] - uv2s[i][1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn partition_uses_vmsk_genitalia_and_q3_uv_without_belly_bleed() {
+        // 6 triangles: 2 in Q1 (torso/belly, even near pelvis!), 3 in Q2 (limbs), 1 in Q3 (genitalia).
+        let pos = [[0.0, 0.0, -0.05]; 18]; // all inside old pelvis ellipsoid!
+        let idx: Vec<u32> = (0..18).collect();
+        let uvs = [
+            // tri 0..1: Q1 (Torso)
+            [0.7, 0.2], [0.75, 0.2], [0.7, 0.25],
+            [0.7, 0.3], [0.75, 0.3], [0.7, 0.35],
+            // tri 2..4: Q2 (Limbs)
+            [0.2, 0.7], [0.25, 0.7], [0.2, 0.75],
+            [0.2, 0.8], [0.25, 0.8], [0.2, 0.85],
+            [0.3, 0.7], [0.35, 0.7], [0.3, 0.75],
+            // tri 5: Q3 (Genitalia geograft)
+            [0.7, 0.7], [0.75, 0.7], [0.7, 0.75],
+        ];
+        let mats = [String::from("vam2gta6_skin_pbr")];
+        let tri_mats = [0u16; 6];
+        // 1. Q3 UV mode (no masks.bin): ONLY tri 5 is detail (zero belly/lower-back bleed!)
+        let (flags_q3, src_q3) = partition_detail_triangles_with_masks(&pos, &idx, &tri_mats, &mats, &uvs, None, [0.0, 0.0, 0.0]);
+        assert_eq!(src_q3, "vam_q3_uv");
+        assert_eq!(flags_q3, vec![false, false, false, false, false, true]);
+
+        // 2. masks.bin VMSK v1 mode: build synthetic VMSK with bit 13 set ONLY on verts 15..18!
+        let mut vmsk = Vec::new();
+        vmsk.extend_from_slice(b"VMSK");
+        vmsk.extend_from_slice(&1u16.to_le_bytes());
+        vmsk.extend_from_slice(&0u16.to_le_bytes());
+        vmsk.extend_from_slice(&18u32.to_le_bytes());
+        vmsk.resize(32, 0u8);
+        for vi in 0..18 {
+            let bits: u16 = if vi >= 15 { 1 << 13 } else { 0 };
+            vmsk.extend_from_slice(&bits.to_le_bytes());
+            vmsk.extend_from_slice(&[0u8; 6]);
+        }
+        let parsed = parse_vmsk_genitalia_flags(&vmsk, 18).expect("valid VMSK");
+        let (flags_m, src_m) = partition_detail_triangles_with_masks(&pos, &idx, &tri_mats, &mats, &uvs, Some(&parsed), [0.0, 0.0, 0.0]);
+        assert_eq!(src_m, "masks_bin");
+        assert_eq!(flags_m, vec![false, false, false, false, false, true]);
     }
 }

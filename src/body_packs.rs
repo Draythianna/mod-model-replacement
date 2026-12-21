@@ -3949,6 +3949,8 @@ fn release_runtime_tex(g: &Game<'_>, rt: RuntimeTexture) {
 struct LoadedPackAssets {
     folder_name: String,
     asset: GlbAsset,
+    /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
+    vmsk_genitalia: Option<Vec<bool>>,
     /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
     /// and re-upload live in-game without restarting.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
@@ -5732,8 +5734,14 @@ fn install_pack_on_ped(
             let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
             let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
             let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
+            let off29 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 29 * 4).unwrap_or(0) as usize;
+            let off30 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 30 * 4).unwrap_or(0) as usize;
             let st4 = tpl.strides[4];
             let fmt4 = tpl.formats[4];
+            let st29 = tpl.strides[29];
+            let fmt29 = tpl.formats[29];
+            let st30 = tpl.strides[30];
+            let fmt30 = tpl.formats[30];
             let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
             let vn = vc.min(32768);
             if vn == 0
@@ -5745,8 +5753,39 @@ fn install_pack_on_ped(
             let can_read_nrm = st4 == 4
                 && (fmt4 == 41 || fmt4 == 24)
                 && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+            let can_read_uv1 = (st29 == 4 || st29 == 8)
+                && off29 >= 128
+                && readable(cand.gd.vb_gpu_addr, off29 + vn * (st29 as usize));
+            let can_read_uv2 = (st30 == 4 || st30 == 8)
+                && off30 >= 128
+                && readable(cand.gd.vb_gpu_addr, off30 + vn * (st30 as usize));
+            let axis_sel = tpl.header_u32[27];
+            let lo = [
+                f32::from_bits(tpl.header_u32[24]),
+                f32::from_bits(tpl.header_u32[25]),
+                f32::from_bits(tpl.header_u32[26]),
+            ];
+            let sc = [
+                f32::from_bits(tpl.header_u32[28]),
+                f32::from_bits(tpl.header_u32[29]),
+                f32::from_bits(tpl.header_u32[30]),
+            ];
             let uv_scale = f32::from_bits(tpl.header_u32[31]);
+            let read_uv_ch = |off_ch: usize, fmt_ch: u8, st_ch: u8, vi: usize| -> Option<[f32; 2]> {
+                let addr = cand.gd.vb_gpu_addr + off_ch + vi * (st_ch as usize);
+                if st_ch == 4 {
+                    try_read::<[u8; 4]>(addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt_ch, st_ch, uv_scale))
+                } else {
+                    try_read::<[u8; 8]>(addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt_ch, st_ch, uv_scale))
+                }
+            };
             let mut samples = Vec::with_capacity(vn);
+            let mut x_lo = f32::MAX;
+            let mut x_hi = f32::MIN;
+            let mut y_lo = f32::MAX;
+            let mut y_hi = f32::MIN;
             let mut z_lo = f32::MAX;
             let mut z_hi = f32::MIN;
             let mut u_lo = f32::MAX;
@@ -5755,44 +5794,57 @@ fn install_pack_on_ped(
             let mut v_hi = f32::MIN;
             let mut nrm_ok = 0usize;
             for vi in 0..vn {
-                let v = viper::native_mesh::decode_position(cand.gd.vb_gpu_addr, off0, vi);
-                if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                let Some(w0) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8) else {
+                    continue;
+                };
+                let Some(w1) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8 + 4) else {
+                    continue;
+                };
+                let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
                     continue;
                 }
-                let bp = [v[2], v[1], v[0]];
-                // `decode_packed_normal_frame` returns vertex-space `[nz, ny, nx]`; swap X and Z
-                // into bind-space `[nx, ny, nz]` so `dot(n_vam_bind, n_vanilla_bind)` aligns 1:1!
+                // `decode_packed_normal_frame` (`ch4` octahedral frame) decodes DIRECTLY into
+                // bind-space `[nx, ny, nz]` (verified on live RAGE9 GPU dump: chest front = -Y,
+                // chest back = +Y, shoulder top = +Z). Never swap X/Z!
                 let nrm = if can_read_nrm {
                     try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
                         .and_then(|w| decode_packed_normal_frame(w, fmt4))
-                        .map(|n| [n[2], n[1], n[0]])
                         .inspect(|_| nrm_ok += 1)
                         .unwrap_or([0.0; 3])
                 } else {
                     [0.0; 3]
                 };
-                let uv_addr = cand.gd.vb_gpu_addr + off28 + vi * (st28 as usize);
-                let uv = if st28 == 4 {
-                    try_read::<[u8; 4]>(uv_addr)
-                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt28, st28, uv_scale))
-                } else {
-                    try_read::<[u8; 8]>(uv_addr)
-                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt28, st28, uv_scale))
-                };
+                let uv = read_uv_ch(off28, fmt28, st28, vi);
                 if let Some(uv) = uv {
+                    let uv1 = if can_read_uv1 {
+                        read_uv_ch(off29, fmt29, st29, vi).unwrap_or(uv)
+                    } else {
+                        uv
+                    };
+                    let uv2 = if can_read_uv2 {
+                        read_uv_ch(off30, fmt30, st30, vi).unwrap_or(uv)
+                    } else {
+                        uv
+                    };
+                    x_lo = x_lo.min(bp[0]);
+                    x_hi = x_hi.max(bp[0]);
+                    y_lo = y_lo.min(bp[1]);
+                    y_hi = y_hi.max(bp[1]);
                     z_lo = z_lo.min(bp[2]);
                     z_hi = z_hi.max(bp[2]);
                     u_lo = u_lo.min(uv[0]);
                     u_hi = u_hi.max(uv[0]);
                     v_lo = v_lo.min(uv[1]);
                     v_hi = v_hi.max(uv[1]);
-                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv });
+                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv, uv1, uv2 });
                 }
             }
             if samples.len() >= 16 {
                 host_diag.push(format!(
-                    "c[{}](v={},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},nrm={})",
-                    cand.idx, samples.len(), z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi, nrm_ok
+                    "c[{}](v={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={})",
+                    cand.idx, samples.len(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
+                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok
                 ));
                 total_samples += samples.len();
                 vanilla_host_z_max[ci] = z_hi;
@@ -5812,13 +5864,19 @@ fn install_pack_on_ped(
             let pelvis_pos = pelvis_bi
                 .and_then(|bi| binds.get(bi as usize).copied().flatten())
                 .unwrap_or([0.0, 0.0, 0.0]);
-            detail_tri_flags = crate::vanilla_skin::partition_detail_triangles(
+            let vmsk_slice = (!was_simplified)
+                .then(|| loaded.vmsk_genitalia.as_deref())
+                .flatten();
+            let (dflags, detail_src) = crate::vanilla_skin::partition_detail_triangles_with_masks(
                 &pos_bind,
                 &work_indices,
                 &asset.triangle_materials,
                 &mat_names,
+                &uvs,
+                vmsk_slice,
                 pelvis_pos,
             );
+            detail_tri_flags = dflags;
             let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
             let est_mpt = md_per_tri(asset);
             let est_vpt = n as f32 / tri_count.max(1) as f32;
@@ -5846,7 +5904,7 @@ fn install_pack_on_ped(
                 })
                 .collect();
             viper::log!(
-                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, plan=[{}] [{}]",
+                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count} (src={detail_src}), plan=[{}] [{}]",
                 plan_str.join(" "),
                 host_diag.join(" "),
             );
@@ -5877,7 +5935,8 @@ fn install_pack_on_ped(
     let mut last_overflow_reason = String::new();
 
     for attempt in 0..8usize {
-        let vanilla_seam_tol = [0.12f32, 0.20, 0.32, 1.0][attempt.min(3)];
+        // Never collapse `vanilla_seam_tol` to 1.0 (which disabled UV seam splitting completely!).
+        let vanilla_seam_tol = [0.12f32, 0.18, 0.26, 0.36][attempt.min(3)];
         let budget = budgets(&cands, mpt, vpt, &scale);
         let assigned = if vanilla_hybrid_active {
             assign_vanilla_hybrid(&budget)
@@ -5920,12 +5979,12 @@ fn install_pack_on_ped(
                 None
             };
             let is_vanilla_part = donor_ci.is_some();
-            let (order, projected_uvs, local_idx, seam_splits) = if let Some(dci) = donor_ci {
+            let (order, projected_uvs, projected_uv1s, projected_uv2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
                 let grid = vanilla_grids[dci].as_ref().unwrap();
                 let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_with_tol(
                     &tris, flip, &pos_bind, &nvs, grid, vanilla_seam_tol,
                 );
-                (proj.order, Some(proj.uvs), proj.local_indices, proj.seam_splits)
+                (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), proj.local_indices, proj.seam_splits)
             } else {
                 let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
                 let mut order: Vec<u32> = Vec::new();
@@ -5940,7 +5999,7 @@ fn install_pack_on_ped(
                         local_idx.push(id);
                     }
                 }
-                (order, None, local_idx, 0usize)
+                (order, None, None, None, local_idx, 0usize)
             };
             if order.len() > 65535 {
                 scale[ci] *= (60000.0 / order.len() as f32).clamp(0.4, 0.85);
@@ -6074,11 +6133,23 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
-            let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+            let Some(mut vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
                 scale[ci] *= 0.75;
                 overflow = true;
                 continue;
             };
+            if let (Some(uv1s), Some(uv2s)) = (projected_uv1s.as_deref(), projected_uv2s.as_deref()) {
+                let uv_scale = f32::from_bits(tpl.header_u32[31]);
+                let _ = crate::vanilla_skin::patch_vb_extra_uv_channels(
+                    &mut vb.bytes,
+                    &vb.channel_offsets,
+                    &tpl.strides,
+                    &tpl.formats,
+                    uv_scale,
+                    uv1s,
+                    uv2s,
+                );
+            }
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
@@ -9325,9 +9396,26 @@ impl BodyPackManager {
             solid(&format!("mr_bp_{}_nz", pack.folder_name), ZERO_MASK_RGBA),
         ];
 
+        let vmsk_genitalia = {
+            let dir_u16 = dir_to_u16_with_slash(&pack.source_dir);
+            let mask_path = WidePath::join(&[&dir_u16], "masks.bin");
+            viper_rt::sys::read_file(&mask_path, 4 * 1024 * 1024).and_then(|bytes| {
+                crate::vanilla_skin::parse_vmsk_genitalia_flags(&bytes, asset.positions.len())
+            })
+        };
+        if let Some(ref gf) = vmsk_genitalia {
+            let cnt = gf.iter().filter(|&&b| b).count();
+            viper::log!(
+                "body_packs: loaded masks.bin VMSK genitalia geograft mask for '{}' ({cnt}/{} verts)",
+                pack.folder_name,
+                gf.len(),
+            );
+        }
+
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
             asset,
+            vmsk_genitalia,
             raw_diffuse_srgb,
             diffuse_gen: 0,
             raw_spec_rgba,
