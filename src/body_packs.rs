@@ -5685,6 +5685,9 @@ fn install_pack_on_ped(
         stock_worst_cost: f32,
         top_bones: Vec<String>,
         is_vanilla_skin: bool,
+        /// Optional shader-group donor candidate index (`ci`) when `Vanilla Skin (Hybrid)` swaps
+        /// shader groups between a legs donor and a redundant garment host via `pack_sg_overrides`.
+        vanilla_sg_donor_ci: Option<usize>,
         seam_splits: usize,
     }
 
@@ -5695,8 +5698,20 @@ fn install_pack_on_ped(
     let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
         (0..cands.len()).map(|_| None).collect();
     let mut vanilla_host_z_max: Vec<f32> = vec![f32::NEG_INFINITY; cands.len()];
+    let mut vanilla_host_meta: Vec<crate::vanilla_skin::VanillaHostMeta> = vec![
+        crate::vanilla_skin::VanillaHostMeta {
+            z_lo: f32::INFINITY,
+            z_hi: f32::NEG_INFINITY,
+            v_hi: 0.0,
+            tri_cap: 0,
+            has_grid: false,
+        };
+        cands.len()
+    ];
     let mut detail_tri_flags: Vec<bool> = Vec::new();
     let mut detail_ci: Option<usize> = None;
+    let mut detail_sg_ci: Option<usize> = None;
+    let mut host_vanilla_donor: Vec<Option<usize>> = vec![None; cands.len()];
     let mut vanilla_hybrid_active = false;
     if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
         let mut grid_count = 0usize;
@@ -5745,9 +5760,12 @@ fn install_pack_on_ped(
                     continue;
                 }
                 let bp = [v[2], v[1], v[0]];
+                // `decode_packed_normal_frame` returns vertex-space `[nz, ny, nx]`; swap X and Z
+                // into bind-space `[nx, ny, nz]` so `dot(n_vam_bind, n_vanilla_bind)` aligns 1:1!
                 let nrm = if can_read_nrm {
                     try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
                         .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                        .map(|n| [n[2], n[1], n[0]])
                         .inspect(|_| nrm_ok += 1)
                         .unwrap_or([0.0; 3])
                 } else {
@@ -5778,6 +5796,13 @@ fn install_pack_on_ped(
                 ));
                 total_samples += samples.len();
                 vanilla_host_z_max[ci] = z_hi;
+                vanilla_host_meta[ci] = crate::vanilla_skin::VanillaHostMeta {
+                    z_lo,
+                    z_hi,
+                    v_hi,
+                    tri_cap: 0,
+                    has_grid: true,
+                };
                 vanilla_grids[ci] = Some(crate::vanilla_skin::VanillaSurfaceGrid::build(samples));
                 grid_count += 1;
             }
@@ -5795,18 +5820,34 @@ fn install_pack_on_ped(
                 pelvis_pos,
             );
             let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
-            if detail_cnt > 0 && cands.len() >= 2 {
-                // Pick the smallest host `ci > 0` whose estimated triangle capacity actually fits
-                // `detail_cnt` (e.g. `comp[5]` ~4500t instead of tiny `comp[8]` ~300t!).
-                let est_mpt = md_per_tri(asset);
-                let est_vpt = n as f32 / tri_count.max(1) as f32;
-                let init_caps = budgets(&cands, est_mpt, est_vpt, &vec![1.0f32; cands.len()]);
-                detail_ci = crate::vanilla_skin::choose_detail_host(&init_caps, detail_cnt);
+            let est_mpt = md_per_tri(asset);
+            let est_vpt = n as f32 / tri_count.max(1) as f32;
+            let init_caps = budgets(&cands, est_mpt, est_vpt, &vec![1.0f32; cands.len()]);
+            for (ci, &cap) in init_caps.iter().enumerate() {
+                if let Some(m) = vanilla_host_meta.get_mut(ci) {
+                    m.tri_cap = cap;
+                }
             }
+            let plan = crate::vanilla_skin::plan_vanilla_skin_hosts(&vanilla_host_meta, detail_cnt);
+            detail_ci = plan.detail_ci;
+            detail_sg_ci = plan.detail_sg_ci;
+            host_vanilla_donor = plan.host_vanilla_donor;
             vanilla_hybrid_active = true;
+            let plan_str: Vec<String> = (0..cands.len())
+                .map(|ci| {
+                    if Some(ci) == detail_ci {
+                        let sg_idx = detail_sg_ci.map(|s| cands[s].idx).unwrap_or(cands[ci].idx);
+                        format!("c[{}]->VaM(sg={sg_idx})", cands[ci].idx)
+                    } else if let Some(d) = host_vanilla_donor[ci] {
+                        format!("c[{}]->vanilla(grid/sg={})", cands[ci].idx, cands[d].idx)
+                    } else {
+                        format!("c[{}]->none", cands[ci].idx)
+                    }
+                })
+                .collect();
             viper::log!(
-                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, detail_host={:?} [{}]",
-                detail_ci.map(|ci| cands[ci].idx),
+                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count}, plan=[{}] [{}]",
+                plan_str.join(" "),
                 host_diag.join(" "),
             );
         }
@@ -5869,11 +5910,18 @@ fn install_pack_on_ped(
             if tris.is_empty() {
                 continue;
             }
-            let is_vanilla_part = vanilla_hybrid_active
-                && Some(ci) != detail_ci
-                && vanilla_grids.get(ci).and_then(|g| g.as_ref()).is_some();
-            let (order, projected_uvs, local_idx, seam_splits) = if is_vanilla_part {
-                let grid = vanilla_grids[ci].as_ref().unwrap();
+            let donor_ci = if vanilla_hybrid_active && Some(ci) != detail_ci {
+                host_vanilla_donor
+                    .get(ci)
+                    .copied()
+                    .flatten()
+                    .filter(|&d| vanilla_grids.get(d).and_then(|g| g.as_ref()).is_some())
+            } else {
+                None
+            };
+            let is_vanilla_part = donor_ci.is_some();
+            let (order, projected_uvs, local_idx, seam_splits) = if let Some(dci) = donor_ci {
+                let grid = vanilla_grids[dci].as_ref().unwrap();
                 let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_with_tol(
                     &tris, flip, &pos_bind, &nvs, grid, vanilla_seam_tol,
                 );
@@ -6083,6 +6131,13 @@ fn install_pack_on_ped(
                 stock_worst_cost: stock_wc,
                 top_bones,
                 is_vanilla_skin: is_vanilla_part,
+                vanilla_sg_donor_ci: if is_vanilla_part {
+                    donor_ci.filter(|&d| d != ci)
+                } else if vanilla_hybrid_active && Some(ci) == detail_ci {
+                    detail_sg_ci.filter(|&s| s != ci)
+                } else {
+                    None
+                },
                 seam_splits,
             });
         }
@@ -6513,7 +6568,8 @@ fn install_pack_on_ped(
         swapped_verts += b.order_len;
         swapped_tris += b.tris;
         if !b.is_vanilla_skin {
-            for &sg in &cand.sgs {
+            let sg_owner = b.vanilla_sg_donor_ci.unwrap_or(b.ci);
+            for &sg in &cands[sg_owner].sgs {
                 if !sgs_all.contains(&sg) {
                     sgs_all.push(sg);
                 }
@@ -6813,10 +6869,27 @@ fn install_pack_on_ped(
         }
         }
         if !borrowed {
-            // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` (target_sg = 0) and clear
-            // global `0x822F6C34` via `mat_hook` without mutating `CPedRenderData`!
-            // Register BOTH `rd_render` and `rd_main` `(hd_drw, hd_sg)` pairs so double-buffered
-            // `CPedRenderData` swaps never miss `get_comp_hook`!
+            // If `Vanilla Skin (Hybrid)` assigned a swapped shader-group donor (`vanilla_sg_donor_ci`,
+            // e.g. lending untouched legs `comp[4]` SG to `comp[3]` and garment `comp[3]` SG to VaM
+            // detail `comp[4]`), substitute `target_sg = donor_hd_sg` directly via `get_comp_hook`!
+            let target_sg = b
+                .vanilla_sg_donor_ci
+                .and_then(|dci| {
+                    let de = entries_ptr + cands[dci].idx * nm::COMP_ENTRY_STRIDE;
+                    let dsg = try_read::<usize>(de + nm::COMP_SG_HD).unwrap_or(0);
+                    if plausible(dsg) {
+                        Some(dsg)
+                    } else {
+                        cands[dci].sgs.first().copied().filter(|&p| plausible(p))
+                    }
+                })
+                .unwrap_or(0);
+            if target_sg != 0 {
+                borrowed_sg_for_comp.push((cand.idx, target_sg));
+            }
+            // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` and clear global `0x822F6C34`
+            // via `mat_hook` without mutating `CPedRenderData`! Register BOTH `rd_render` and
+            // `rd_main` `(hd_drw, hd_sg)` pairs so double-buffered swaps never miss `get_comp_hook`!
             for rdp in render_data_ptrs(dh) {
                 let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                 let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
@@ -6825,7 +6898,7 @@ fn install_pack_on_ped(
                     let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                     let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
                     if plausible(r_drw) && plausible(r_sg) {
-                        let tup = (r_drw, r_sg, 0, cloned_drw_ptr);
+                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr);
                         if !pack_sg_overrides.contains(&tup) {
                             pack_sg_overrides.push(tup);
                         }
@@ -6833,7 +6906,7 @@ fn install_pack_on_ped(
                 }
             }
             if plausible(hd_sg) {
-                let tup = (cand.drw, hd_sg, 0, cloned_drw_ptr);
+                let tup = (cand.drw, hd_sg, target_sg, cloned_drw_ptr);
                 if !pack_sg_overrides.contains(&tup) {
                     pack_sg_overrides.push(tup);
                 }

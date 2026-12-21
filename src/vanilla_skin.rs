@@ -335,6 +335,108 @@ pub fn assign_vanilla_hybrid_contiguous(
     Some(tri_host)
 }
 
+/// Per-host geometry/UV metadata sampled from the live vanilla ped before replacement.
+#[derive(Clone, Copy, Debug)]
+pub struct VanillaHostMeta {
+    pub z_lo: f32,
+    pub z_hi: f32,
+    pub v_hi: f32,
+    pub tri_cap: usize,
+    pub has_grid: bool,
+}
+
+/// Complete universal host -> `(uv_donor, sg_donor)` plan for `Vanilla Skin (Hybrid)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaSkinPlan {
+    /// Host index whose VB/MD holds VaM genital/detail triangles (or `None` if no detail).
+    pub detail_ci: Option<usize>,
+    /// Host index whose `grmShaderGroup` receives VaM's external texture (`mr_bp_*`).
+    /// When `detail_ci` is the ped's ONLY lower-body legs skin donor (e.g. Lucia's `comp[4]`
+    /// `z=-1.01..+0.04`), we swap `detail_sg_ci` onto a redundant/garment host (e.g. `comp[3]`
+    /// `z=-0.08..+0.26, v_hi=1.98`) so `comp[4]`'s untouched vanilla legs shader can be lent to
+    /// `comp[3]` (holding Lucia's legs) via `pack_sg_overrides`!
+    pub detail_sg_ci: Option<usize>,
+    /// For each host `ci`: `Some(donor_ci)` means this host projects onto `vanilla_grids[donor_ci]`
+    /// and renders with `cands[donor_ci]`'s untouched vanilla `grmShaderGroup`; `None` means VaM detail.
+    pub host_vanilla_donor: Vec<Option<usize>>,
+}
+
+/// Plans universal vanilla skin & shader-group ownership across ANY GTA VI ped/outfit.
+pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) -> VanillaSkinPlan {
+    let n = hosts.len();
+    let caps: Vec<usize> = hosts.iter().map(|h| h.tri_cap).collect();
+    let detail_ci = choose_detail_host(&caps, detail_tris);
+
+    // 1. Identify the true upper-body vanilla skin donor (highest `z_hi` with clean `0..1` UVs).
+    let upper_donor = (0..n)
+        .filter(|&ci| hosts[ci].has_grid && hosts[ci].v_hi <= 1.15)
+        .max_by(|&a, &b| {
+            hosts[a]
+                .z_hi
+                .total_cmp(&hosts[b].z_hi)
+                .then_with(|| hosts[a].tri_cap.cmp(&hosts[b].tri_cap))
+        })
+        .or_else(|| (0..n).find(|&ci| hosts[ci].has_grid));
+
+    // 2. Identify the true lower-body / legs vanilla skin donor (lowest `z_lo <= -0.40` with clean `0..1` UVs).
+    let lower_donor = (0..n)
+        .filter(|&ci| Some(ci) != upper_donor && hosts[ci].has_grid && hosts[ci].v_hi <= 1.15 && hosts[ci].z_lo <= -0.40)
+        .min_by(|&a, &b| {
+            hosts[a]
+                .z_lo
+                .total_cmp(&hosts[b].z_lo)
+                .then_with(|| hosts[b].tri_cap.cmp(&hosts[a].tri_cap))
+        });
+
+    // 3. If `detail_ci` happens to be `lower_donor` (e.g. Lucia's `comp[4]` 4103v legs!), pick a
+    //    redundant/garment host (e.g. `comp[3]` `v_hi=1.98`, overlapping torso Z) to donate its
+    //    shader group to VaM detail so `lower_donor`'s untouched legs shader stays 100% intact!
+    let detail_sg_ci = match detail_ci {
+        None => None,
+        Some(dci) if Some(dci) == lower_donor => {
+            let garment_sg = (0..n)
+                .filter(|&ci| Some(ci) != upper_donor && Some(ci) != lower_donor && hosts[ci].has_grid)
+                .max_by(|&a, &b| {
+                    let a_tiled = hosts[a].v_hi > 1.15;
+                    let b_tiled = hosts[b].v_hi > 1.15;
+                    a_tiled
+                        .cmp(&b_tiled)
+                        .then_with(|| hosts[a].tri_cap.cmp(&hosts[b].tri_cap))
+                });
+            Some(garment_sg.unwrap_or(dci))
+        }
+        Some(dci) => Some(dci),
+    };
+
+    // 4. Assign each non-detail host its true vanilla skin UV & shader-group donor!
+    let mut host_vanilla_donor = vec![None; n];
+    for ci in 0..n {
+        if Some(ci) == detail_ci {
+            continue;
+        }
+        if Some(ci) == upper_donor {
+            host_vanilla_donor[ci] = upper_donor;
+        } else if let Some(ld) = lower_donor {
+            // Only lend `lower_donor`'s shader if `lower_donor`'s shader wasn't overwritten by VaM!
+            if detail_sg_ci != Some(ld) {
+                host_vanilla_donor[ci] = Some(ld);
+            } else if hosts[ci].has_grid {
+                host_vanilla_donor[ci] = Some(ci);
+            }
+        } else if hosts[ci].has_grid {
+            host_vanilla_donor[ci] = Some(ci);
+        } else {
+            host_vanilla_donor[ci] = upper_donor;
+        }
+    }
+
+    VanillaSkinPlan {
+        detail_ci,
+        detail_sg_ci,
+        host_vanilla_donor,
+    }
+}
+
 /// Chooses the dedicated VaM-detail host index (`ci > 0`) for `detail_tris` triangles given each
 /// host candidate's estimated triangle capacity `host_tri_caps`.
 ///
@@ -806,5 +908,26 @@ mod tests {
                 assert_eq!(assigned[ti], 2, "detail tri must stay on detail_ci (2)");
             }
         }
+    }
+
+    #[test]
+    fn plan_vanilla_skin_hosts_swaps_garment_sg_to_preserve_lucia_legs_skin() {
+        // Lucia's EXACT real 4 hosts from beta.41 log:
+        // ci=0: comp[5] (upper body, z=-0.10..0.46, v_hi=0.99, cap=13000)
+        // ci=1: comp[3] (garment/overlap, z=-0.08..0.26, v_hi=1.98, cap=11500)
+        // ci=2: comp[4] (actual legs!, z=-1.01..0.04, v_hi=1.00, cap=4500)
+        // ci=3: comp[7] (pelvis band, z=-0.17..-0.10, v_hi=0.22, cap=300)
+        let hosts = [
+            VanillaHostMeta { z_lo: -0.10, z_hi: 0.46, v_hi: 0.99, tri_cap: 13000, has_grid: true },
+            VanillaHostMeta { z_lo: -0.08, z_hi: 0.26, v_hi: 1.98, tri_cap: 11500, has_grid: true },
+            VanillaHostMeta { z_lo: -1.01, z_hi: 0.04, v_hi: 1.00, tri_cap: 4500, has_grid: true },
+            VanillaHostMeta { z_lo: -0.17, z_hi: -0.10, v_hi: 0.22, tri_cap: 300, has_grid: true },
+        ];
+        let plan = plan_vanilla_skin_hosts(&hosts, 2644);
+        // comp[4] (ci=2) holds detail VB, while comp[3] (ci=1, garment v_hi=1.98) donates its SG to VaM detail!
+        assert_eq!(plan.detail_ci, Some(2));
+        assert_eq!(plan.detail_sg_ci, Some(1));
+        // comp[5] (ci=0) uses upper donor (0); comp[3] (ci=1) & comp[7] (ci=3) use untouched legs donor (2)!
+        assert_eq!(plan.host_vanilla_donor, vec![Some(0), Some(2), None, Some(2)]);
     }
 }
