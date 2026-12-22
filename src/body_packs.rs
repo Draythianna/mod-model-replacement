@@ -9977,6 +9977,56 @@ pub struct PackDiagnostics {
     pub primary_detail: String,
 }
 
+pub const STORE_BP_SAVED_KEY: &str = "body_pack.saved";
+pub const STORE_BP_SLOT_PLAYER_KEY: &str = "body_pack.slot.player";
+pub const STORE_BP_SLOT_LUCIA_KEY: &str = "body_pack.slot.lucia";
+pub const STORE_BP_SLOT_JASON_KEY: &str = "body_pack.slot.jason";
+pub const STORE_BP_SKIN_MODE_KEY: &str = "body_pack.skin_mode";
+pub const STORE_BP_WEAR_CLOTHING_KEY: &str = "body_pack.wear_vanilla_clothing";
+pub const STORE_BP_FULL_MODE_KEY: &str = "body_pack.full_mode";
+
+/// Persistent Body Pack assignment + options saved in `g.store()` across save loads & restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedBodyPacks {
+    pub player: Option<String>,
+    pub lucia: Option<String>,
+    pub jason: Option<String>,
+    pub skin_mode: Option<crate::vanilla_skin::SkinMode>,
+    pub wear_vanilla_clothing: Option<bool>,
+    pub full_mode: Option<bool>,
+}
+
+impl SavedBodyPacks {
+    pub fn is_empty(&self) -> bool {
+        self.player.is_none() && self.lucia.is_none() && self.jason.is_none()
+    }
+
+    pub fn format_skin_mode(mode: crate::vanilla_skin::SkinMode) -> &'static str {
+        match mode {
+            crate::vanilla_skin::SkinMode::VanillaHybrid => "vanilla_hybrid",
+            crate::vanilla_skin::SkinMode::Vam => "vam",
+        }
+    }
+
+    pub fn parse_skin_mode(raw: &str) -> Option<crate::vanilla_skin::SkinMode> {
+        crate::vanilla_skin::SkinMode::from_name(raw)
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref f) = self.player {
+            parts.push(format!("player={f}"));
+        }
+        if let Some(ref f) = self.lucia {
+            parts.push(format!("lucia={f}"));
+        }
+        if let Some(ref f) = self.jason {
+            parts.push(format!("jason={f}"));
+        }
+        parts.join(", ")
+    }
+}
+
 pub struct BodyPackManager {
     packs: Vec<DiscoveredPack>,
     cache: Vec<LoadedPackAssets>,
@@ -9988,6 +10038,8 @@ pub struct BodyPackManager {
     scanned_once: bool,
     last_tick_ms: u64,
     pending_bus_events: Vec<(usize, bool)>,
+    pending_startup: Vec<(TargetSlot, String)>,
+    last_startup_poll_ms: u64,
 }
 
 impl BodyPackManager {
@@ -10003,7 +10055,119 @@ impl BodyPackManager {
             scanned_once: false,
             last_tick_ms: 0,
             pending_bus_events: Vec::new(),
+            pending_startup: Vec::new(),
+            last_startup_poll_ms: 0,
         }
+    }
+
+    /// Captures all persistent slots (`CurrentPlayer`, `Lucia`, `Jason`) + Body Pack options for
+    /// saving to `g.store()` (ephemeral `NearestNpc` is intentionally excluded).
+    pub fn snapshot_persistent(&self) -> SavedBodyPacks {
+        let slot_name = |t: TargetSlot| -> Option<String> {
+            self.slots[t.index()]
+                .as_ref()
+                .map(|s| s.pack_folder.clone())
+                .or_else(|| {
+                    self.pending_startup
+                        .iter()
+                        .find(|(pt, _)| *pt == t)
+                        .map(|(_, f)| f.clone())
+                })
+        };
+        SavedBodyPacks {
+            player: slot_name(TargetSlot::CurrentPlayer),
+            lucia: slot_name(TargetSlot::Lucia),
+            jason: slot_name(TargetSlot::Jason),
+            skin_mode: Some(crate::vanilla_skin::current_skin_mode()),
+            wear_vanilla_clothing: Some(crate::clothing_fit::wear_vanilla_clothing()),
+            full_mode: Some(self.full_mode),
+        }
+    }
+
+    /// Queues saved Body Pack slots + options to auto-apply as soon as each target ped streams in
+    /// after game startup or a save load.
+    pub fn queue_startup_restore(&mut self, saved: SavedBodyPacks) {
+        if let Some(sm) = saved.skin_mode {
+            crate::vanilla_skin::set_skin_mode(sm);
+        }
+        if let Some(wc) = saved.wear_vanilla_clothing {
+            crate::clothing_fit::set_wear_vanilla_clothing(wc);
+        }
+        if let Some(fm) = saved.full_mode {
+            self.full_mode = fm;
+        }
+        self.pending_startup.clear();
+        if let Some(f) = saved.player {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::CurrentPlayer, f));
+            }
+        }
+        if let Some(f) = saved.lucia {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::Lucia, f));
+            }
+        }
+        if let Some(f) = saved.jason {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::Jason, f));
+            }
+        }
+    }
+
+    pub fn has_pending_startup(&self) -> bool {
+        !self.pending_startup.is_empty()
+    }
+
+    fn tick_pending_startup(&mut self, g: &Game<'_>, now_ms: u64) {
+        if self.pending_startup.is_empty() {
+            return;
+        }
+        if self.last_startup_poll_ms != 0 && now_ms.saturating_sub(self.last_startup_poll_ms) < 500 {
+            return;
+        }
+        self.last_startup_poll_ms = now_ms;
+        self.ensure_scanned();
+
+        let pending = core::mem::take(&mut self.pending_startup);
+        let mut remaining: Vec<(TargetSlot, String)> = Vec::new();
+        for (target, folder) in pending {
+            let Some(pack_idx) = self
+                .packs
+                .iter()
+                .position(|p| p.folder_name.eq_ignore_ascii_case(&folder))
+            else {
+                viper::log!(
+                    "body_packs: saved pack '{}' for {} not found in mods\\body_packs\\; skipping auto-apply",
+                    folder,
+                    target.label(),
+                );
+                continue;
+            };
+            // Wait until the target ped is live AND has a valid streamed `CPedRenderData`
+            // (avoiding premature installs during the initial loading screen!).
+            let Some(ped) = resolve_target_ped(g, target, 0, false) else {
+                remaining.push((target, folder));
+                continue;
+            };
+            if read_worn_body_signature(&ped) == 0 {
+                remaining.push((target, folder));
+                continue;
+            }
+            match self.apply_pack(g, pack_idx, target) {
+                Ok(msg) => {
+                    viper::log!("body_packs: startup auto-apply succeeded: {msg}");
+                }
+                Err(why) => {
+                    viper::log!(
+                        "body_packs: startup auto-apply for '{}' on {} failed ({why}); will retry",
+                        folder,
+                        target.label(),
+                    );
+                    remaining.push((target, folder));
+                }
+            }
+        }
+        self.pending_startup = remaining;
     }
 
     pub fn cycle_debug_overlay(&mut self) -> DebugOverlayMode {
@@ -10671,6 +10835,7 @@ impl BodyPackManager {
     }
 
     pub fn clear_slot(&mut self, target: TargetSlot) {
+        self.pending_startup.retain(|(t, _)| *t != target);
         if let Some(mut prev) = self.slots[target.index()].take() {
             if let Some(mut sw) = prev.swap.take() {
                 let ped_addr = sw.ped_addr;
@@ -10681,6 +10846,7 @@ impl BodyPackManager {
     }
 
     pub fn clear_all(&mut self) {
+        self.pending_startup.clear();
         for slot in TargetSlot::ALL {
             self.clear_slot(slot);
         }
@@ -10782,6 +10948,7 @@ impl BodyPackManager {
             return;
         }
         self.last_tick_ms = now_ms;
+        self.tick_pending_startup(g, now_ms);
         self.tick_pending_textures(g, now_ms);
         self.update_debug_hud(g);
         if !self.has_active() {
@@ -12481,5 +12648,53 @@ mod tests {
         let mut key_new_pal = key_before_hair.clone();
         key_new_pal.host_sigs[0].stock_pal_hash = fnv1a_u32s(&[1, 2, 3, 99]);
         assert_ne!(key_before_hair, key_new_pal);
+    }
+
+    #[test]
+    fn saved_body_packs_queue_snapshot_and_clear_roundtrip() {
+        let mut mgr = BodyPackManager::new();
+        assert!(mgr.snapshot_persistent().is_empty());
+        assert!(!mgr.has_pending_startup());
+
+        let saved = SavedBodyPacks {
+            player: None,
+            lucia: Some(String::from("lucia")),
+            jason: Some(String::from("jason_pack")),
+            skin_mode: Some(crate::vanilla_skin::SkinMode::VanillaHybrid),
+            wear_vanilla_clothing: Some(true),
+            full_mode: Some(true),
+        };
+        assert_eq!(saved.summary(), "lucia=lucia, jason=jason_pack");
+        assert_eq!(
+            SavedBodyPacks::parse_skin_mode(SavedBodyPacks::format_skin_mode(
+                crate::vanilla_skin::SkinMode::VanillaHybrid
+            )),
+            Some(crate::vanilla_skin::SkinMode::VanillaHybrid)
+        );
+        assert_eq!(
+            SavedBodyPacks::parse_skin_mode(SavedBodyPacks::format_skin_mode(
+                crate::vanilla_skin::SkinMode::Vam
+            )),
+            Some(crate::vanilla_skin::SkinMode::Vam)
+        );
+
+        mgr.queue_startup_restore(saved.clone());
+        assert!(mgr.has_pending_startup());
+        assert!(mgr.full_mode);
+        let snap = mgr.snapshot_persistent();
+        assert_eq!(snap.lucia.as_deref(), Some("lucia"));
+        assert_eq!(snap.jason.as_deref(), Some("jason_pack"));
+        assert_eq!(snap.player, None);
+
+        // Clearing one slot removes only that slot from pending_startup!
+        mgr.clear_slot(TargetSlot::Jason);
+        let snap2 = mgr.snapshot_persistent();
+        assert_eq!(snap2.lucia.as_deref(), Some("lucia"));
+        assert_eq!(snap2.jason, None);
+
+        // Clearing all cancels every pending startup restore cleanly.
+        mgr.clear_all();
+        assert!(!mgr.has_pending_startup());
+        assert!(mgr.snapshot_persistent().is_empty());
     }
 }

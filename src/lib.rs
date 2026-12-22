@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.78";
+pub const MOD_VERSION: &str = "0.4.3-beta.79";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2629,6 +2629,16 @@ pub fn register(m: &mut Mod) {
                         pv.as_str()
                     );
                 }
+                if let Some(bp) = read_saved_body_packs(g) {
+                    viper::log!(
+                        "body_packs: loaded saved body pack rule(s) -> [{}] (skin={:?}, cloth={:?}, full={:?})",
+                        bp.summary(),
+                        bp.skin_mode,
+                        bp.wear_vanilla_clothing,
+                        bp.full_mode,
+                    );
+                    s.body_packs.queue_startup_restore(bp);
+                }
             }
             let rules = s.build_runtime_rules();
             s.replacer.set_rules(g, rules);
@@ -3914,10 +3924,72 @@ fn save_protagonist_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
     }
 }
 
+/// Reads saved Body Pack slot assignments & options from the mod store, if present.
+fn read_saved_body_packs(g: &Game<'_>) -> Option<body_packs::SavedBodyPacks> {
+    let store = g.store();
+    if store.get_bool(body_packs::STORE_BP_SAVED_KEY) != Some(true) {
+        return None;
+    }
+    let clean = |k: &str| store.get(k).filter(|s| !s.trim().is_empty());
+    let saved = body_packs::SavedBodyPacks {
+        player: clean(body_packs::STORE_BP_SLOT_PLAYER_KEY),
+        lucia: clean(body_packs::STORE_BP_SLOT_LUCIA_KEY),
+        jason: clean(body_packs::STORE_BP_SLOT_JASON_KEY),
+        skin_mode: store
+            .get(body_packs::STORE_BP_SKIN_MODE_KEY)
+            .and_then(|v| body_packs::SavedBodyPacks::parse_skin_mode(&v)),
+        wear_vanilla_clothing: store.get_bool(body_packs::STORE_BP_WEAR_CLOTHING_KEY),
+        full_mode: store.get_bool(body_packs::STORE_BP_FULL_MODE_KEY),
+    };
+    if saved.is_empty() { None } else { Some(saved) }
+}
+
+/// Persists active Body Pack slots + options to `g.store()` (or clears `body_pack.saved` if none active).
+fn write_saved_body_packs_to_store(store: &viper::Store<'_>, bp: &body_packs::BodyPackManager) -> Result<bool> {
+    let snap = bp.snapshot_persistent();
+    let set_opt = |k: &str, v: Option<&str>| -> Result<()> {
+        if let Some(val) = v {
+            store.set(k, val)
+        } else {
+            store.remove(k);
+            Ok(())
+        }
+    };
+    set_opt(body_packs::STORE_BP_SLOT_PLAYER_KEY, snap.player.as_deref())?;
+    set_opt(body_packs::STORE_BP_SLOT_LUCIA_KEY, snap.lucia.as_deref())?;
+    set_opt(body_packs::STORE_BP_SLOT_JASON_KEY, snap.jason.as_deref())?;
+    if let Some(sm) = snap.skin_mode {
+        store.set(body_packs::STORE_BP_SKIN_MODE_KEY, body_packs::SavedBodyPacks::format_skin_mode(sm))?;
+    }
+    if let Some(wc) = snap.wear_vanilla_clothing {
+        store.set(body_packs::STORE_BP_WEAR_CLOTHING_KEY, wc)?;
+    }
+    if let Some(fm) = snap.full_mode {
+        store.set(body_packs::STORE_BP_FULL_MODE_KEY, fm)?;
+    }
+    let has_any = !snap.is_empty();
+    store.set(body_packs::STORE_BP_SAVED_KEY, has_any)?;
+    Ok(has_any)
+}
+
+fn save_body_packs_state(g: &Game<'_>, bp: &body_packs::BodyPackManager) {
+    let store = g.store();
+    if let Ok(has_any) = write_saved_body_packs_to_store(&store, bp) {
+        let _ = store.save();
+        if has_any {
+            let snap = bp.snapshot_persistent();
+            viper::log!("body_packs: persisted body pack rule(s) -> [{}]", snap.summary());
+        } else {
+            viper::log!("body_packs: cleared persisted body pack rules");
+        }
+    }
+}
+
 /// Saves the primary rule (target, replacement and forced clothing) to load on startup. `source`
 /// says who saved it ("save", "copy_nearest"); only those two ever save.
 fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()> {
     let store = g.store();
+    let has_bp = write_saved_body_packs_to_store(&store, &s.body_packs)?;
     if let Some(m) = s.protagonist.desired() {
         store.set(protagonist_swap::STORE_SWAP_KEY, format!("0x{:016X}", m.hash()))?;
         store.set(protagonist_swap::STORE_VOICE_KEY, s.protagonist.voice_mode().as_str())?;
@@ -3926,7 +3998,7 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         store.remove(protagonist_swap::STORE_VOICE_KEY);
     }
     let Some(rule) = s.replacer.rules().first() else {
-        if s.protagonist.desired().is_some() {
+        if s.protagonist.desired().is_some() || has_bp {
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -3934,7 +4006,7 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         return Err(Error::InvalidArgument("no replacement rule to save"));
     };
     let Some(from) = serialize_target(&rule.target) else {
-        if s.protagonist.desired().is_some() {
+        if s.protagonist.desired().is_some() || has_bp {
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -3988,6 +4060,13 @@ fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     }
     store.remove(protagonist_swap::STORE_SWAP_KEY);
     store.remove(protagonist_swap::STORE_VOICE_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_PLAYER_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_LUCIA_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_JASON_KEY);
+    store.remove(body_packs::STORE_BP_SKIN_MODE_KEY);
+    store.remove(body_packs::STORE_BP_WEAR_CLOTHING_KEY);
+    store.remove(body_packs::STORE_BP_FULL_MODE_KEY);
+    store.set(body_packs::STORE_BP_SAVED_KEY, false)?;
     store.set("swap.saved", false)?;
     store.save()
 }
@@ -7359,6 +7438,9 @@ impl ReplaceMenu {
                 let mut s = self.shared.borrow_mut();
                 s.protagonist.revert(g);
                 s.body_packs.clear_all();
+                if s.remember {
+                    save_body_packs_state(g, &s.body_packs);
+                }
                 s.restore_native_swap(g);
                 s.restore_entity_swaps(g);
                 fallback_d3d12::clear();
@@ -7410,7 +7492,13 @@ impl ReplaceMenu {
 
             // Body Packs (Hybrid / Full) submenu
             Event::Toggled { page: PAGE_BODY_PACKS, row: 1, on } => {
-                self.shared.borrow_mut().body_packs.full_mode = on;
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.body_packs.full_mode = on;
+                    if s.remember && !s.body_packs.snapshot_persistent().is_empty() {
+                        save_body_packs_state(g, &s.body_packs);
+                    }
+                }
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
                     *p = self.body_packs_page();
@@ -7449,7 +7537,12 @@ impl ReplaceMenu {
                         let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
                     }
                     2 => {
-                        self.shared.borrow_mut().body_packs.clear_all();
+                        let mut s = self.shared.borrow_mut();
+                        s.body_packs.clear_all();
+                        if s.remember {
+                            save_body_packs_state(g, &s.body_packs);
+                        }
+                        drop(s);
                         let _ = g.notify("Restored vanilla meshes for all Body Packs");
                     }
                     3 => {
@@ -7573,7 +7666,7 @@ impl ReplaceMenu {
                 let idx = self.selected_body_pack;
                 let msg = {
                     let mut s = self.shared.borrow_mut();
-                    match row {
+                    let res = match row {
                         0 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::CurrentPlayer),
                         1 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia),
                         2 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Jason),
@@ -7595,7 +7688,11 @@ impl ReplaceMenu {
                             Ok(String::from("Restored Nearest NPC to vanilla"))
                         }
                         _ => Ok(String::new()),
+                    };
+                    if s.remember && matches!(row, 0 | 1 | 2 | 4 | 5 | 6) && res.is_ok() {
+                        save_body_packs_state(g, &s.body_packs);
                     }
+                    res
                 };
                 match msg {
                     Ok(m) if !m.is_empty() => {
