@@ -533,15 +533,16 @@ pub fn partition_detail_triangles_with_raw_masks(
                             continue;
                         }
                         // 2. Internal vaginal canal & inner mucosal labia minora / clitoris:
-                        //    - Deep canal (`cz > geo_z_min + 0.055`, middle Y band `0.045..0.088`)
-                        //    - Explicit `VMSK_VAGINA_CANAL (1 << 9)` wall triangles (`>= 2` verts)
-                        //      inside the introitus (`cz > geo_z_min + 0.025`, `cy ∈ [0.045, 0.092]`,
-                        //      `max_vert_ax <= 0.020`)
-                        //    - Pure mucosal `VMSK_LABIA_MINORA | VMSK_CLITORIS | VMSK_VAGINA_CANAL`
-                        //      triangles (`mucosa_cnt == 3` ONLY, ALL 3 vertices `max_vert_ax <= 0.0065`,
-                        //      `cz >= geo_z_min + 0.018`, `cy ∈ [geo_y_min + 0.046, geo_y_min + 0.088]`)
-                        //      — covers the inner labia minora folds cleanly while NEVER overshooting
-                        //      onto the anterior pubis, bottom exterior labia majora, or side wings!
+                        //    - Full 3D internal vaginal canal (`VMSK_VAGINA_CANAL (1 << 9)`):
+                        //      Because the canal slopes posteriorly (+Y) and upward (+Z) into the
+                        //      pelvis, NEVER apply a posterior `cy` cap to `VMSK_VAGINA_CANAL`!
+                        //      Any `canal_vert_cnt >= 2` (or deep `canal_vert_cnt >= 1 && cz > +35mm`)
+                        //      stays 100% VaM mucosa all the way to the posterior wall & dome.
+                        //    - Inner labia minora (`mucosa_cnt == 3` ONLY):
+                        //      Tight anterior start (`cy >= geo_y_min + 0.056`) & tight lateral width
+                        //      (`max_vert_ax <= 0.0050`) prevent upper labia majora dark bleed, while
+                        //      extending posterior/lower reach (`cy <= geo_y_min + 0.098`,
+                        //      `cz >= geo_z_min + 0.012`) eliminates lower labia minora vanilla bleed!
                         let (canal_vert_cnt, mucosa_cnt) = vmsk_raw.map_or((0usize, 0usize), |raw| {
                             let r0 = raw.get(i0).copied().unwrap_or(0);
                             let r1 = raw.get(i1).copied().unwrap_or(0);
@@ -558,24 +559,23 @@ pub fn partition_detail_triangles_with_raw_masks(
                             .abs()
                             .max((pos_bind[i1][0] - geo_x_mid).abs())
                             .max((pos_bind[i2][0] - geo_x_mid).abs());
-                        let in_explicit_canal = canal_vert_cnt >= 2
-                            && max_vert_ax <= 0.020
-                            && cz > geo_z_min + 0.025
-                            && cy >= geo_y_min + 0.045
-                            && cy <= geo_y_min + 0.092;
+                        let in_explicit_canal = ((canal_vert_cnt >= 2 && cz > geo_z_min + 0.018)
+                            || (canal_vert_cnt >= 1 && cz > geo_z_min + 0.035))
+                            && max_vert_ax <= 0.030
+                            && cy >= geo_y_min + 0.045;
                         let in_explicit_mucosa = mucosa_cnt == 3
-                            && max_vert_ax <= 0.0065
-                            && cz >= geo_z_min + 0.018
-                            && cy >= geo_y_min + 0.046
-                            && cy <= geo_y_min + 0.088;
+                            && max_vert_ax <= 0.0050
+                            && cz >= geo_z_min + 0.012
+                            && cy >= geo_y_min + 0.056
+                            && cy <= geo_y_min + 0.098;
                         let in_internal_canal = in_explicit_canal
                             || in_explicit_mucosa
                             || (cz > geo_z_min + 0.055
                                 && cy >= geo_y_min + 0.045
                                 && cy <= geo_y_min + 0.088);
-                        let in_rear_anus = !in_internal_canal && cy > geo_y_min + 0.088;
+                        let in_rear_anus = !in_internal_canal && cy > geo_y_min + 0.098;
                         if in_internal_canal {
-                            let max_ax = if in_explicit_canal { 0.020 } else { 0.022 };
+                            let max_ax = if in_explicit_canal { 0.030 } else { 0.022 };
                             if ax > max_ax {
                                 continue;
                             }
@@ -3316,47 +3316,47 @@ mod tests {
     fn canal_and_labia_minora_stay_vam_detail_while_outer_majora_and_pubis_stay_vanilla() {
         // Synthetic geograft with geo_z_min = -0.140, geo_y_min = -0.060, geo_x_mid = 0.0:
         // - Tri 0: Pubis/crotch floor bounds anchor -> stays vanilla!
-        // - Tri 1: Vaginal canal introitus wall (x=10mm, y=geo_y_min+0.065, z=geo_z_min+0.040,
-        //          raw=VAGINA_CANAL 1<<9) -> MUST stay VaM detail!
-        // - Tri 2: Inner labia minora fold (max_vert_ax=5.5mm, y=geo_y_min+0.065, z=geo_z_min+0.020,
-        //          raw=LABIA_MINORA 1<<7 on all 3 verts) -> MUST stay VaM detail!
-        // - Tri 3: Wide side-wing triangle (one vert at x=14mm -> exceeds 6.5mm max_vert_ax!) -> MUST stay vanilla!
-        // - Tri 4: Anterior pubis/hood overshoot (y=geo_y_min+0.030 < 0.046) -> MUST stay vanilla!
-        // - Tri 5: Low exterior underside (z=geo_z_min+0.010 < 0.018) -> MUST stay vanilla!
+        // - Tri 1: Posterior/deep vaginal canal wall (x=15mm, y=geo_y_min+0.120, z=geo_z_min+0.050,
+        //          raw=VAGINA_CANAL 1<<9) -> MUST stay VaM detail (NO posterior Y-plane slice!).
+        // - Tri 2: Lower/posterior labia minora fold (max_vert_ax=4.5mm, y=geo_y_min+0.093,
+        //          z=geo_z_min+0.014, raw=LABIA_MINORA 1<<7 on all 3 verts) -> MUST stay VaM detail!
+        // - Tri 3: Wide side-wing triangle (one vert at x=14mm) -> MUST stay vanilla!
+        // - Tri 4: Upper/anterior labia majora bleed (y=geo_y_min+0.050 < 0.056) -> MUST stay vanilla!
+        // - Tri 5: Low exterior underside (z=geo_z_min+0.008 < 0.012) -> MUST stay vanilla!
         let pos = vec![
             // Tri 0: floor/pubis bounds anchor
             [0.015, -0.060, -0.140],
             [0.015, -0.055, -0.080],
             [0.018, -0.055, -0.140],
-            // Tri 1: explicit VAGINA_CANAL wall (x=10mm)
-            [0.009, 0.004, -0.100],
-            [0.011, 0.006, -0.100],
-            [0.010, 0.005, -0.095],
-            // Tri 2: inner LABIA_MINORA fold (max_vert_ax=5.5mm, z=geo_z_min+0.020)
-            [0.003, 0.004, -0.120],
-            [0.0055, 0.006, -0.120],
-            [0.004, 0.005, -0.115],
+            // Tri 1: posterior/deep VAGINA_CANAL wall (y = geo_y_min + 0.120 = +0.060!)
+            [0.012, 0.058, -0.090],
+            [0.015, 0.062, -0.090],
+            [0.014, 0.060, -0.085],
+            // Tri 2: lower/posterior LABIA_MINORA fold (max_vert_ax=4.5mm, y=geo_y_min+0.093=+0.033, z=geo_z_min+0.014=-0.126)
+            [0.002, 0.032, -0.126],
+            [0.0045, 0.034, -0.126],
+            [0.003, 0.033, -0.124],
             // Tri 3: side-wing triangle with 1 vertex poking out to 14mm
-            [0.004, 0.004, -0.120],
-            [0.014, 0.006, -0.120],
-            [0.005, 0.005, -0.115],
-            // Tri 4: anterior overshoot above clitoris (y=geo_y_min+0.030)
-            [0.001, -0.031, -0.115],
-            [0.003, -0.029, -0.115],
-            [0.002, -0.030, -0.112],
-            // Tri 5: low exterior underside (z=geo_z_min+0.010)
-            [0.003, 0.004, -0.130],
-            [0.005, 0.006, -0.130],
-            [0.004, 0.005, -0.129],
+            [0.003, 0.010, -0.120],
+            [0.014, 0.012, -0.120],
+            [0.004, 0.011, -0.115],
+            // Tri 4: upper/anterior bleed (y=geo_y_min+0.050 = -0.010 < geo_y_min+0.056)
+            [0.002, -0.011, -0.115],
+            [0.004, -0.009, -0.115],
+            [0.003, -0.010, -0.112],
+            // Tri 5: low exterior underside (z=geo_z_min+0.008 = -0.132 < geo_z_min+0.012)
+            [0.002, 0.010, -0.132],
+            [0.004, 0.012, -0.132],
+            [0.003, 0.011, -0.131],
         ];
         let idx = vec![0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
         let gflags = vec![true; 18];
         let vmsk_raw = vec![
             1 << 6, 1 << 6, 1 << 6, // Tri 0: LABIA_MAJORA
-            1 << 9, 1 << 9, 1 << 9, // Tri 1: VAGINA_CANAL
-            1 << 7, 1 << 7, 1 << 7, // Tri 2: inner LABIA_MINORA
+            1 << 9, 1 << 9, 1 << 9, // Tri 1: posterior/deep VAGINA_CANAL
+            1 << 7, 1 << 7, 1 << 7, // Tri 2: lower/posterior LABIA_MINORA
             1 << 7, 1 << 7, 1 << 7, // Tri 3: wide side-wing
-            1 << 8, 1 << 8, 1 << 8, // Tri 4: anterior overshoot
+            1 << 8, 1 << 8, 1 << 8, // Tri 4: upper/anterior overshoot
             1 << 7, 1 << 7, 1 << 7, // Tri 5: low exterior underside
         ];
         let (flags, src) = partition_detail_triangles_with_raw_masks(
@@ -3371,10 +3371,10 @@ mod tests {
         );
         assert_eq!(src, "masks_bin");
         assert!(!flags[0], "pubis/floor anchor must stay vanilla");
-        assert!(flags[1], "explicit VAGINA_CANAL introitus wall must stay VaM detail");
-        assert!(flags[2], "inner LABIA_MINORA fold (<=6.5mm) must stay VaM detail");
+        assert!(flags[1], "posterior/deep VAGINA_CANAL wall must stay VaM detail with zero Y-plane cutoff");
+        assert!(flags[2], "lower/posterior LABIA_MINORA fold (<=5mm, y<=+98mm) must stay VaM detail");
         assert!(!flags[3], "side-wing triangle poking out to 14mm must stay vanilla");
-        assert!(!flags[4], "anterior overshoot (y < geo_y_min + 0.046) must stay vanilla");
-        assert!(!flags[5], "low exterior underside (z < geo_z_min + 0.018) must stay vanilla");
+        assert!(!flags[4], "upper/anterior overshoot (y < geo_y_min + 0.056) must stay vanilla");
+        assert!(!flags[5], "low exterior underside (z < geo_z_min + 0.012) must stay vanilla");
     }
 }
