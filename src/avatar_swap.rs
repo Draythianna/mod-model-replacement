@@ -434,34 +434,42 @@ pub(crate) fn absorb_game_skin_rebuild(
     }
     let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
     let cur_a8 = unsafe { rd::<usize>(rdp + RD_SKIN_REMAP_BUF) };
-    let mut rebuilt = false;
+    let mut active_rebuilt = false;
+    let mut remap_rebuilt = false;
     for slot in saved_active.iter_mut().filter(|e| e.0 == rdp) {
         if slot.2 != 0 && slot.2 != cur_b0 {
             // Ours was freed by the game; the original array before ours is orphaned (left).
             *slot = (rdp, 0, 0);
-            rebuilt = true;
+            active_rebuilt = true;
         }
     }
     for slot in saved_remap.iter_mut().filter(|e| e.0 == rdp) {
         if slot.2 != 0 && slot.2 != cur_a8 {
             *slot = (rdp, 0, 0);
-            rebuilt = true;
+            remap_rebuilt = true;
         }
     }
-    if !rebuilt {
+    if !active_rebuilt && !remap_rebuilt {
         return false;
     }
-    // Saved counts are for the old tables; saved remap words pointed into the freed buffer.
-    let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
-    u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
-    let (lo, hi) = if rd_ptr_readable(cur_a8, 0x40) {
-        let cpu = unsafe { rd::<usize>(cur_a8 + nm::SGA_BUF_CPU_PTR) };
-        let n = unsafe { rd::<u32>(cur_a8 + nm::SGA_BUF_ELEM_COUNT) } as usize;
-        (cpu, cpu + n.min(65_536) * 2)
-    } else {
-        (0, 0)
-    };
-    u16_backup.retain(|&(a, _)| a >= lo && a < hi);
+    // CRITICAL: Only discard `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) when `*(rd + 0xB0)` itself
+    // was replaced by the game (`active_rebuilt`). If only `*(rd + 0xA8)` was rebuilt while our
+    // grown `*(rd + 0xB0)` is still live, we MUST keep `u32_backup` so `restore_for_ped` shrinks
+    // `RD_SKIN_ACTIVE_COUNTS` back to `orig_b0`'s capacity before restoring `orig_b0`!
+    if active_rebuilt {
+        let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
+        u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
+    }
+    if remap_rebuilt {
+        let (lo, hi) = if rd_ptr_readable(cur_a8, 0x40) {
+            let cpu = unsafe { rd::<usize>(cur_a8 + nm::SGA_BUF_CPU_PTR) };
+            let n = unsafe { rd::<u32>(cur_a8 + nm::SGA_BUF_ELEM_COUNT) } as usize;
+            (cpu, cpu + n.min(65_536) * 2)
+        } else {
+            (0, 0)
+        };
+        u16_backup.retain(|&(a, _)| a >= lo && a < hi);
+    }
     true
 }
 
@@ -6233,5 +6241,49 @@ mod tests {
         assert_eq!(c.lookup(0x1_000F_FFC1, 64), None); // crosses end
         assert_eq!(c.lookup(0x2_0000_0100, 64), Some(false));
         assert_eq!(c.lookup(0x3_0000_0000, 64), None);
+    }
+
+    #[test]
+    fn absorb_game_skin_rebuild_preserves_active_count_backup_when_only_remap_changed() {
+        // Regression for beta.61 wardrobe-exit crash: when GTA VI rebuilds ONLY `*(rd + 0xA8)`
+        // (`cur_a8` changed) while `*(rd + 0xB0)` (`cur_b0`) is still our grown active-bones
+        // table, `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) MUST be preserved so `restore_for_ped`
+        // shrinks active counts back to `orig_b0`'s capacity before restoring `orig_b0`!
+        use super::{
+            absorb_game_skin_rebuild, RD_SKIN_ACTIVE_BONES, RD_SKIN_ACTIVE_COUNTS,
+            RD_SKIN_REMAP_BUF,
+        };
+        let mut fake_rd = [0u8; 0x100];
+        let rdp = fake_rd.as_mut_ptr() as usize;
+        let orig_b0 = 0x1111_0000usize;
+        let new_b0 = 0x2222_0000usize;
+        let orig_a8 = 0x3333_0000usize;
+        let new_a8 = 0x4444_0000usize;
+        let fake_a8 = [0u8; 0x40];
+        let game_new_a8 = fake_a8.as_ptr() as usize;
+        unsafe {
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *mut usize) = new_b0; // UNCHANGED!
+            *(rdp.wrapping_add(RD_SKIN_REMAP_BUF) as *mut usize) = game_new_a8; // REBUILT!
+        }
+        let mut saved_active = [(rdp, orig_b0, new_b0)];
+        let mut saved_remap = [(rdp, orig_a8, new_a8)];
+        let mut u32_backup = vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 337u32)];
+        let mut u16_backup = vec![(0x9999_0000usize, 12u16)];
+        let rebuilt = absorb_game_skin_rebuild(
+            rdp,
+            &mut saved_active,
+            &mut saved_remap,
+            &mut u32_backup,
+            &mut u16_backup,
+        );
+        assert!(rebuilt);
+        assert_eq!(saved_remap[0], (rdp, 0, 0), "rebuilt remap slot must be cleared");
+        assert_eq!(saved_active[0], (rdp, orig_b0, new_b0), "untouched active-bone slot must stay");
+        assert_eq!(
+            u32_backup,
+            vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 337u32)],
+            "active count backup MUST be preserved when only remap buffer changed!"
+        );
+        assert!(u16_backup.is_empty(), "stale remap u16 backup must be cleared");
     }
 }
