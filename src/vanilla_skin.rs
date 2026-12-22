@@ -416,6 +416,78 @@ pub fn closest_point_barycentric(
 /// 3. Exact `vam2gta6` 2×2 unified atlas `Q3` UV quadrant (`u > 0.505 && v > 0.505`, exclusively
 ///    occupied by the 1,452-vert G2F genitalia geograft; verified against `Q1`/`Q2` presence).
 /// 4. Tight pelvic-crotch anatomical ellipsoid fallback for non-VaM single-material meshes.
+/// Parses a custom `vam_detail_mask.json` exported from the VIper VaM 3D Mask Painter
+/// (`{"format":"viper_vam_detail_mask_v1","vert_count":...,"tri_count":...,"detail_tris":[...]}`).
+///
+/// Pure `#![no_std]` parser (zero external JSON crate). Accepts any mask whose `tri_count` is
+/// `<= expected_tri_count` (since neck-seam bevel only appends collar triangles at the end)
+/// and returns a `Vec<bool>` of length `expected_tri_count` marking every painted VaM detail tri.
+pub fn parse_vam_detail_mask_json(bytes: &[u8], expected_tri_count: usize) -> Option<Vec<bool>> {
+    if expected_tri_count == 0 || bytes.len() < 20 {
+        return None;
+    }
+    let text = core::str::from_utf8(bytes).ok()?;
+    let find_key_pos = |key: &str| -> Option<usize> {
+        let mut pat = String::with_capacity(key.len() + 2);
+        pat.push('"');
+        pat.push_str(key);
+        pat.push('"');
+        let idx = text.find(pat.as_str())?;
+        let after = idx + pat.len();
+        let colon = text[after..].find(':')?;
+        Some(after + colon + 1)
+    };
+    if let Some(tc_pos) = find_key_pos("tri_count") {
+        let s = text[tc_pos..].trim_start();
+        let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let mask_tc: usize = s[..digits_len].parse().ok()?;
+            if mask_tc == 0 || mask_tc > expected_tri_count {
+                return None;
+            }
+        }
+    }
+    let arr_pos = find_key_pos("detail_tris")?;
+    let after_colon = text[arr_pos..].trim_start();
+    if !after_colon.starts_with('[') {
+        return None;
+    }
+    let end_bracket = after_colon.find(']')?;
+    let body = &after_colon[1..end_bracket];
+    let mut out = vec![false; expected_tri_count];
+    let mut cur: Option<usize> = None;
+    for b in body.bytes() {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as usize;
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(ti) = cur.take() {
+            if ti < expected_tri_count {
+                out[ti] = true;
+            }
+        }
+    }
+    if let Some(ti) = cur.take() {
+        if ti < expected_tri_count {
+            out[ti] = true;
+        }
+    }
+    Some(out)
+}
+
+/// Computes a fast 64-bit FNV-1a hash of optional mask bytes so `CachedBodyPackBuild` invalidates
+/// automatically whenever `vam_detail_mask.json` is added, edited, or removed on disk!
+pub fn hash_mask_bytes(bytes: Option<&[u8]>) -> u64 {
+    let Some(b) = bytes else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 pub fn partition_detail_triangles_with_masks(
     pos_bind: &[[f32; 3]],
     indices: &[u32],
@@ -3405,5 +3477,26 @@ mod tests {
         assert!(!flags[3], "side-wing triangle poking out to 14mm must stay vanilla");
         assert!(!flags[4], "upper/anterior overshoot (y < geo_y_min + 0.064) must stay vanilla");
         assert!(!flags[5], "low exterior underside (z < geo_z_min + 0.014) must stay vanilla");
+    }
+
+    #[test]
+    fn parse_vam_detail_mask_json_applies_exact_painted_triangles_and_rejects_oversized() {
+        let json = br#"{"format":"viper_vam_detail_mask_v1","vert_count":20,"tri_count":8,"detail_tris":[1, 3, 7]}"#;
+        // Accepts exact tri_count (8) AND neck-bevel-expanded expected_tri_count (10 >= 8).
+        let flags = parse_vam_detail_mask_json(json, 10).expect("valid custom mask json");
+        assert_eq!(flags.len(), 10);
+        assert_eq!(
+            flags,
+            vec![false, true, false, true, false, false, false, true, false, false]
+        );
+        // Rejects if mask tri_count (8) exceeds mesh tri_count (5).
+        assert!(parse_vam_detail_mask_json(json, 5).is_none());
+        // Empty painted array is valid (all-vanilla override).
+        let empty = br#"{"tri_count":4,"detail_tris":[]}"#;
+        assert_eq!(parse_vam_detail_mask_json(empty, 4), Some(vec![false; 4]));
+        // Hash distinguishes absent vs present vs modified.
+        assert_eq!(hash_mask_bytes(None), 0);
+        assert_ne!(hash_mask_bytes(Some(json)), 0);
+        assert_ne!(hash_mask_bytes(Some(json)), hash_mask_bytes(Some(empty)));
     }
 }

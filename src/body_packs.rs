@@ -4084,11 +4084,14 @@ struct CachedBodyPackBuild {
 
 struct LoadedPackAssets {
     folder_name: String,
+    source_dir: String,
     asset: GlbAsset,
     /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
     vmsk_genitalia: Option<Vec<bool>>,
     /// Optional raw `u16` per-vertex `masks.bin` (`VMSK` v1) region bitmask for soft-tissue classification.
     vmsk_raw_bits: Option<Vec<u16>>,
+    /// FNV-1a hash of `vam_detail_mask.json` used for `cached_build` (live hot-reload on reapply!).
+    custom_mask_hash: u64,
     /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
     /// and re-upload live in-game without restarting.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
@@ -5561,6 +5564,20 @@ fn install_pack_on_ped(
             .collect(),
     };
 
+    let live_custom_mask_bytes = if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
+        let dir_u16 = dir_to_u16_with_slash(&loaded.source_dir);
+        let p = WidePath::join(&[&dir_u16], "vam_detail_mask.json");
+        viper_rt::sys::read_file(&p, 4 * 1024 * 1024)
+    } else {
+        None
+    };
+    let live_custom_mask_hash =
+        crate::vanilla_skin::hash_mask_bytes(live_custom_mask_bytes.as_deref());
+    if live_custom_mask_hash != loaded.custom_mask_hash {
+        loaded.cached_build = None;
+        loaded.custom_mask_hash = live_custom_mask_hash;
+    }
+
     let cached_hit: Option<(
         Vec<BuiltPart>,
         ([f32; 3], [f32; 3]),
@@ -6497,16 +6514,37 @@ fn install_pack_on_ped(
             let vmsk_raw_slice = (!was_simplified)
                 .then(|| loaded.vmsk_raw_bits.as_deref())
                 .flatten();
-            let (dflags, detail_src) = crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
-                &pos_bind,
-                &work_indices,
-                &asset.triangle_materials,
-                &mat_names,
-                &uvs,
-                vmsk_slice,
-                vmsk_raw_slice,
-                pelvis_pos,
-            );
+            let (dflags, detail_src) = if let Some(ref cbytes) = live_custom_mask_bytes {
+                if let Some(parsed) = crate::vanilla_skin::parse_vam_detail_mask_json(cbytes, tri_count) {
+                    (parsed, "custom_mask_json")
+                } else {
+                    viper::log!(
+                        "body_packs: ignored vam_detail_mask.json for '{}' (tri_count mismatch or invalid JSON)",
+                        loaded.folder_name,
+                    );
+                    crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
+                        &pos_bind,
+                        &work_indices,
+                        &asset.triangle_materials,
+                        &mat_names,
+                        &uvs,
+                        vmsk_slice,
+                        vmsk_raw_slice,
+                        pelvis_pos,
+                    )
+                }
+            } else {
+                crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
+                    &pos_bind,
+                    &work_indices,
+                    &asset.triangle_materials,
+                    &mat_names,
+                    &uvs,
+                    vmsk_slice,
+                    vmsk_raw_slice,
+                    pelvis_pos,
+                )
+            };
             detail_tri_flags = dflags;
             let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
             let est_mpt = md_per_tri(asset);
@@ -10495,9 +10533,11 @@ impl BodyPackManager {
 
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
+            source_dir: pack.source_dir,
             asset,
             vmsk_genitalia,
             vmsk_raw_bits,
+            custom_mask_hash: 0,
             raw_diffuse_srgb,
             diffuse_gen: 0,
             raw_spec_rgba,
