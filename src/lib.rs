@@ -79,6 +79,7 @@ mod studio_mouse;
 mod studio_ui;
 mod tex_atlas;
 mod tex_decode;
+mod clothing_fit;
 mod vanilla_skin;
 
 /// Times one step of the frame callback into phase `$i` (`live_ptrs::PHASE_US`).
@@ -104,7 +105,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.62";
+pub const MOD_VERSION: &str = "0.4.3-beta.63";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -5001,6 +5002,11 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             }
         }
     }
+    if let Some(b) = get_bool("bp_vanilla_clothing") {
+        if b != clothing_fit::wear_vanilla_clothing() {
+            s.body_packs.set_wear_vanilla_clothing_and_reapply(b);
+        }
+    }
     if let Some(raw_tone) = get("bp_skin_tone") {
         let raw_tone = raw_tone.trim().trim_matches('"');
         if let Some(preset) = body_packs::SkinTonePreset::from_name(raw_tone) {
@@ -6509,7 +6515,10 @@ impl ReplaceMenu {
                 .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
             Row::action("Skin Source Mode")
                 .detail(vanilla_skin::current_skin_mode().label())
-                .description("Switch between VaM Skin (external VaM textures + calibrated tone, default) and Vanilla Skin (Hybrid) (reuses Lucia's/ped's live vanilla skin + overlays on body, VaM textures on detail zones)."),
+                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
+            Row::action("Vanilla Clothing")
+                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
+                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -7468,8 +7477,16 @@ impl ReplaceMenu {
                         let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
                         let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
                     }
-                    r if r >= 16 => {
-                        let idx = r - 16;
+                    16 => {
+                        let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                        let _ = g.notify(if on {
+                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                        } else {
+                            "Vanilla Clothing: OFF (classic nude mode)"
+                        });
+                    }
+                    r if r >= 17 => {
+                        let idx = r - 17;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -7501,6 +7518,17 @@ impl ReplaceMenu {
                     if let Some(p) = menu.page_mut() {
                         *p = self.body_packs_page();
                         p.select(15);
+                    }
+                } else if sel == 16 {
+                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                    let _ = g.notify(if on {
+                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                    } else {
+                        "Vanilla Clothing: OFF (classic nude mode)"
+                    });
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_packs_page();
+                        p.select(16);
                     }
                 } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
                     let steps = self.studio_side.step(right, g.now_ms(), 1.0);

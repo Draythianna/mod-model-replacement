@@ -3230,10 +3230,27 @@ pub fn compute_keep_indices(
     hosts_used: &[usize],
     mode: PackMode,
 ) -> Vec<usize> {
+    compute_keep_indices_with_clothing(roles, hosts_used, &[], mode)
+}
+
+/// Like [`compute_keep_indices`], plus preserves every visible non-skin vanilla clothing component
+/// in `kept_clothing` (`!has_skin`, `Role != HeadOrHair`) while keeping unused `has_skin` vanilla
+/// body components hidden!
+pub fn compute_keep_indices_with_clothing(
+    roles: &[(usize, ComponentRole)],
+    hosts_used: &[usize],
+    kept_clothing: &[usize],
+    mode: PackMode,
+) -> Vec<usize> {
     let mut keep = Vec::new();
     for &h in hosts_used {
         if !keep.contains(&h) {
             keep.push(h);
+        }
+    }
+    for &c in kept_clothing {
+        if !keep.contains(&c) {
+            keep.push(c);
         }
     }
     if mode == PackMode::Hybrid {
@@ -3959,6 +3976,8 @@ struct BodyPackBuildKey {
     skin_mode: crate::vanilla_skin::SkinMode,
     model_key: u64,
     can_clone_drawable: bool,
+    wear_vanilla_clothing: bool,
+    clothing_sig: u64,
     host_sigs: Vec<HostBuildSig>,
 }
 
@@ -4889,6 +4908,15 @@ fn install_pack_on_ped(
         vpv: f32,
     }
 
+    struct ClothingCompInfo {
+        idx: usize,
+        gd: viper::native_mesh::GeometryDesc,
+        vcl: usize,
+        vert_cap: u32,
+        stock_pal_hash: u64,
+    }
+    let wear_vanilla_clothing = crate::clothing_fit::wear_vanilla_clothing();
+    let mut clothing_comps: Vec<ClothingCompInfo> = Vec::new();
     let mut roles: Vec<(usize, ComponentRole)> = Vec::with_capacity(comp_count);
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
@@ -5134,6 +5162,15 @@ fn install_pack_on_ped(
         }
         let has_cloth = plausible(try_read::<usize>(entry + COMP_ENTRY_CLOTH_PTR).unwrap_or(0));
         let (has_diff, tex_cnt, has_skin) = inspect_sg_summary(&sgs);
+        if wear_vanilla_clothing && visible && !has_skin && role != ComponentRole::HeadOrHair && vert_cap >= 16 {
+            clothing_comps.push(ClothingCompInfo {
+                idx: i,
+                gd,
+                vcl,
+                vert_cap,
+                stock_pal_hash: fnv1a_u32s(&stock_pal),
+            });
+        }
         let vpv = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }
             .map_or(100.0, |t| vb_bytes_per_vertex(&t));
 
@@ -5204,6 +5241,21 @@ fn install_pack_on_ped(
             "no viable {:?} host components on ped={ped_addr:#x} (comp_count={comp_count})",
             mode
         ));
+    }
+
+    // Step 2a (Vanilla Clothing): NEVER hijack a non-skin vanilla clothing component (`!has_skin`)
+    // as a body-pack host when real `ped_standard_skin` body hosts exist!
+    if wear_vanilla_clothing && cands.iter().any(|c| c.has_skin) {
+        let before = cands.len();
+        cands.retain(|c| c.has_skin);
+        if cands.len() < before {
+            let kept_cloth_ids: Vec<usize> = clothing_comps.iter().map(|c| c.idx).collect();
+            viper::log!(
+                "body_packs: clothing_fit: preserved {} vanilla clothing comp(s) {kept_cloth_ids:?} (filtered {} non-skin cand(s) from body hosts)",
+                clothing_comps.len(),
+                before - cands.len(),
+            );
+        }
     }
 
     // Rank cleanest own_palette non-cloth body hosts first (DiffuseTex, st20==4, !has_cloth, visible, !has_skin, largest room).
@@ -5293,11 +5345,29 @@ fn install_pack_on_ped(
     }
 
     let skin_mode = crate::vanilla_skin::current_skin_mode();
+    let clothing_sig: u64 = if wear_vanilla_clothing {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for cc in &clothing_comps {
+            for b in cc.vert_cap.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in cc.stock_pal_hash.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    } else {
+        0
+    };
     let build_key = BodyPackBuildKey {
         mode,
         skin_mode,
         model_key,
         can_clone_drawable,
+        wear_vanilla_clothing,
+        clothing_sig,
         host_sigs: cands
             .iter()
             .map(|c| {
@@ -5810,12 +5880,100 @@ fn install_pack_on_ped(
         }
     }
 
+    // Step 2a: 3D Clothing-Aware Body Tuck — sample live 3D `(pos, nrm)` of every kept visible
+    // vanilla clothing component (`!has_skin`) and compute smooth inward tuck offsets (5 mm
+    // clearance inside garments + 3-pass boundary feathering at necklines/armholes/hems) applied
+    // ONLY to vertex-space `vs` while leaving `pos_bind` untouched for undistorted UV projection!
+    let cloth_grid: Option<crate::clothing_fit::ClothingSurfaceGrid> =
+        if wear_vanilla_clothing && !clothing_comps.is_empty() {
+            let mut cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
+            for cc in &clothing_comps {
+                let Some(tpl) = (unsafe { SoaTemplate::from_live(cc.gd.vdecl, cc.gd.vb) }) else {
+                    continue;
+                };
+                if tpl.strides[0] != 8 || !plausible(cc.gd.vb_gpu_addr) {
+                    continue;
+                }
+                let off0 = try_read::<u32>(cc.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                let off4 = try_read::<u32>(cc.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+                let st4 = tpl.strides[4];
+                let fmt4 = tpl.formats[4];
+                let vn = (cc.vert_cap as usize).min(16384);
+                if vn == 0 || !readable(cc.gd.vb_gpu_addr, off0 + vn * 8) {
+                    continue;
+                }
+                let can_read_nrm = st4 == 4
+                    && (fmt4 == 41 || fmt4 == 24)
+                    && readable(cc.gd.vb_gpu_addr, off4 + vn * 4);
+                if !can_read_nrm {
+                    continue;
+                }
+                let axis_sel = tpl.header_u32[27];
+                let lo = [
+                    f32::from_bits(tpl.header_u32[24]),
+                    f32::from_bits(tpl.header_u32[25]),
+                    f32::from_bits(tpl.header_u32[26]),
+                ];
+                let sc = [
+                    f32::from_bits(tpl.header_u32[28]),
+                    f32::from_bits(tpl.header_u32[29]),
+                    f32::from_bits(tpl.header_u32[30]),
+                ];
+                for vi in 0..vn {
+                    let Some(w0) = try_read::<u32>(cc.gd.vb_gpu_addr + off0 + vi * 8) else {
+                        continue;
+                    };
+                    let Some(w1) = try_read::<u32>(cc.gd.vb_gpu_addr + off0 + vi * 8 + 4) else {
+                        continue;
+                    };
+                    let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                    if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
+                        continue;
+                    }
+                    let Some(nrm) = try_read::<u32>(cc.gd.vb_gpu_addr + off4 + vi * 4)
+                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                    else {
+                        continue;
+                    };
+                    cloth_samples.push(crate::clothing_fit::ClothingSample { pos: bp, nrm });
+                }
+            }
+            if cloth_samples.is_empty() {
+                None
+            } else {
+                Some(crate::clothing_fit::ClothingSurfaceGrid::build(cloth_samples))
+            }
+        } else {
+            None
+        };
+    let tuck_offsets: Vec<[f32; 3]> = if let Some(ref cg) = cloth_grid {
+        let (offs, stats) = crate::clothing_fit::compute_clothing_tuck_offsets(
+            &pos_bind,
+            &norm_bind,
+            &work_indices,
+            cg,
+        );
+        viper::log!(
+            "body_packs: clothing_fit: {} garment(s) ({} cloth verts) -> tucked {} body vert(s) + {} feathered (max {:.1}mm)",
+            clothing_comps.len(),
+            cg.len(),
+            stats.directly_tucked,
+            stats.feathered_verts,
+            stats.max_push_mm,
+        );
+        offs
+    } else {
+        Vec::new()
+    };
+
     let mut vs_lo = [f32::MAX; 3];
     let mut vs_hi = [f32::MIN; 3];
     let mut vs: Vec<[f32; 3]> = pos_bind
         .iter()
-        .map(|&b| {
-            let v = bind_to_vertex_space(b);
+        .enumerate()
+        .map(|(i, &b)| {
+            let off = tuck_offsets.get(i).copied().unwrap_or([0.0; 3]);
+            let v = bind_to_vertex_space([b[0] + off[0], b[1] + off[1], b[2] + off[2]]);
             if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
                 for a in 0..3 {
                     vs_lo[a] = vs_lo[a].min(v[a]);
@@ -6305,8 +6463,18 @@ fn install_pack_on_ped(
                 lgrid,
             );
             // Keep vertex-space `vs` 1:1 in lockstep with newly appended waist-clip split vertices!
-            for &b in &pos_bind[old_n..] {
-                let v = bind_to_vertex_space(b);
+            for (k, &b) in pos_bind[old_n..].iter().enumerate() {
+                let mut tucked = b;
+                if let Some(ref cg) = cloth_grid {
+                    let nrm = nvs.get(old_n + k).copied().unwrap_or([0.0; 3]);
+                    if let Some((pen, cn)) = cg.query_cover(b, nrm) {
+                        if pen > -0.005 {
+                            let push = (pen + 0.005).min(0.065);
+                            tucked = [b[0] - cn[0] * push, b[1] - cn[1] * push, b[2] - cn[2] * push];
+                        }
+                    }
+                }
+                let v = bind_to_vertex_space(tucked);
                 vs.push(if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
                     v
                 } else {
@@ -7487,7 +7655,16 @@ fn install_pack_on_ped(
         );
     }
 
-    let keep = compute_keep_indices(&roles, &hosts_used, mode);
+    let kept_clothing_idxs: Vec<usize> = if wear_vanilla_clothing {
+        clothing_comps
+            .iter()
+            .map(|c| c.idx)
+            .filter(|ci| !hosts_used.contains(ci))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let keep = compute_keep_indices_with_clothing(&roles, &hosts_used, &kept_clothing_idxs, mode);
 
     let mut saved_meta: Vec<(usize, [u8; 16])> = Vec::new();
     let mut saved_hidden_masks: Vec<(usize, [u32; 2])> = Vec::new();
@@ -9425,6 +9602,27 @@ impl BodyPackManager {
     pub fn cycle_skin_mode(&mut self) -> crate::vanilla_skin::SkinMode {
         let next = crate::vanilla_skin::current_skin_mode().next();
         self.set_skin_mode_and_reapply(next);
+        next
+    }
+
+    /// Sets `Wear Vanilla Clothing` (`ON`/`OFF`) and immediately triggers a clean re-apply of any
+    /// active Body Pack so vanilla GTA VI clothes appear or hide live with zero leaks.
+    pub fn set_wear_vanilla_clothing_and_reapply(&mut self, enabled: bool) {
+        crate::clothing_fit::set_wear_vanilla_clothing(enabled);
+        viper::log!("body_packs: wear_vanilla_clothing -> {}", if enabled { "ON" } else { "OFF" });
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(mut swap) = slot.swap.take() {
+                swap.restore_for_ped(None);
+            }
+            slot.watchdog.last_sig = 0;
+            slot.watchdog.consecutive_failures = 0;
+            slot.watchdog.last_failed_sig = 0;
+        }
+    }
+
+    pub fn toggle_wear_vanilla_clothing(&mut self) -> bool {
+        let next = !crate::clothing_fit::wear_vanilla_clothing();
+        self.set_wear_vanilla_clothing_and_reapply(next);
         next
     }
 
@@ -11767,6 +11965,8 @@ mod tests {
             skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
             model_key: 0x6b13b6b43f959856,
             can_clone_drawable: true,
+            wear_vanilla_clothing: true,
+            clothing_sig: 0xdead_beef,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
@@ -11775,9 +11975,29 @@ mod tests {
             skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
             model_key: 0x6b13b6b43f959856,
             can_clone_drawable: true,
+            wear_vanilla_clothing: true,
+            clothing_sig: 0xdead_beef,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         assert_eq!(key_before_hair, key_after_hair);
+
+        // Changing vanilla clothing must invalidate the cache so body tucking updates cleanly:
+        let mut key_new_shirt = key_before_hair.clone();
+        key_new_shirt.clothing_sig = 0x1122_3344;
+        assert_ne!(key_before_hair, key_new_shirt);
+
+        // Verify compute_keep_indices_with_clothing keeps head + hosts + garments, hides unused skin:
+        let roles = [
+            (2, ComponentRole::HeadOrHair),
+            (4, ComponentRole::Body), // host
+            (5, ComponentRole::Body), // host
+            (6, ComponentRole::Body), // host
+            (8, ComponentRole::Body), // unused vanilla skin -> MUST STAY HIDDEN!
+            (11, ComponentRole::Body), // vanilla shirt (!has_skin) -> MUST STAY VISIBLE!
+            (12, ComponentRole::Body), // vanilla pants (!has_skin) -> MUST STAY VISIBLE!
+        ];
+        let keep = compute_keep_indices_with_clothing(&roles, &[4, 5, 6], &[11, 12], PackMode::Hybrid);
+        assert_eq!(keep, vec![2, 4, 5, 6, 11, 12]);
 
         // Switching skin mode or host palette must invalidate the cache:
         let mut key_vam = key_before_hair.clone();
