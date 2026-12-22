@@ -9978,6 +9978,7 @@ pub struct PackDiagnostics {
 }
 
 pub const STORE_BP_SAVED_KEY: &str = "body_pack.saved";
+pub const STORE_BP_PERSIST_KEY: &str = "body_pack.persist";
 pub const STORE_BP_SLOT_PLAYER_KEY: &str = "body_pack.slot.player";
 pub const STORE_BP_SLOT_LUCIA_KEY: &str = "body_pack.slot.lucia";
 pub const STORE_BP_SLOT_JASON_KEY: &str = "body_pack.slot.jason";
@@ -10116,6 +10117,10 @@ impl BodyPackManager {
 
     pub fn has_pending_startup(&self) -> bool {
         !self.pending_startup.is_empty()
+    }
+
+    pub fn clear_pending_startup(&mut self) {
+        self.pending_startup.clear();
     }
 
     fn tick_pending_startup(&mut self, g: &Game<'_>, now_ms: u64) {

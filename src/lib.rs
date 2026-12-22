@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.79";
+pub const MOD_VERSION: &str = "0.4.3-beta.80";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -736,6 +736,10 @@ struct FrontendState {
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
     /// rule saved with Save settings at startup.
     remember: bool,
+    /// Independent Body Pack persistence switch (`body_pack.persist` in `g.store()`, default on):
+    /// automatically remembers & re-applies Body Packs across save loads and game restarts without
+    /// tying them to ped replacement rules.
+    persist_body_packs: bool,
     /// The picked character changed in place ([`FrontendState::tick_entity_swap`]) that still
     /// gets its forced clothes, and when (game ms, after its own outfit has gone on).
     entity_dress: Option<(ScriptHandle, u64)>,
@@ -2586,6 +2590,7 @@ pub fn register(m: &mut Mod) {
         skin_probe: skin_probe::SkinProbe::default(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
+        persist_body_packs: true,
         auto_apply: m.setting_bool(AUTO_APPLY_KEY).unwrap_or(false),
         strip_clothes: m.setting_bool(STRIP_CLOTHES_KEY).unwrap_or(false),
         strip_hide: hide_original::HideOriginal::new(false),
@@ -2629,6 +2634,10 @@ pub fn register(m: &mut Mod) {
                         pv.as_str()
                     );
                 }
+            }
+            // Body Pack persistence is strictly independent of ped replacement `remember`!
+            s.persist_body_packs = read_persist_body_packs(g);
+            if s.persist_body_packs {
                 if let Some(bp) = read_saved_body_packs(g) {
                     viper::log!(
                         "body_packs: loaded saved body pack rule(s) -> [{}] (skin={:?}, cloth={:?}, full={:?})",
@@ -2639,6 +2648,8 @@ pub fn register(m: &mut Mod) {
                     );
                     s.body_packs.queue_startup_restore(bp);
                 }
+            } else {
+                viper::log!("body_packs: Persist Body Packs is OFF; saved body packs not loaded");
             }
             let rules = s.build_runtime_rules();
             s.replacer.set_rules(g, rules);
@@ -3924,6 +3935,31 @@ fn save_protagonist_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
     }
 }
 
+/// Reads the independent `Persist Body Packs` toggle from `g.store()` (default ON).
+fn read_persist_body_packs(g: &Game<'_>) -> bool {
+    g.store().get_bool(body_packs::STORE_BP_PERSIST_KEY).unwrap_or(true)
+}
+
+/// Saves the independent `Persist Body Packs` toggle to `g.store()`.
+fn write_persist_body_packs(g: &Game<'_>, on: bool) {
+    let store = g.store();
+    let _ = store.set(body_packs::STORE_BP_PERSIST_KEY, on);
+    let _ = store.save();
+}
+
+/// Clears ONLY persisted Body Pack slots from `g.store()` (leaves ped replacement rules untouched).
+fn clear_saved_body_packs(g: &Game<'_>) {
+    let store = g.store();
+    store.remove(body_packs::STORE_BP_SLOT_PLAYER_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_LUCIA_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_JASON_KEY);
+    store.remove(body_packs::STORE_BP_SKIN_MODE_KEY);
+    store.remove(body_packs::STORE_BP_WEAR_CLOTHING_KEY);
+    store.remove(body_packs::STORE_BP_FULL_MODE_KEY);
+    let _ = store.set(body_packs::STORE_BP_SAVED_KEY, false);
+    let _ = store.save();
+}
+
 /// Reads saved Body Pack slot assignments & options from the mod store, if present.
 fn read_saved_body_packs(g: &Game<'_>) -> Option<body_packs::SavedBodyPacks> {
     let store = g.store();
@@ -4051,8 +4087,8 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
     store.save()
 }
 
-/// Forgets the saved rule. `swap.saved` stays, as `false`, so Character Swap's old save isn't
-/// picked up instead.
+/// Forgets the saved ped/avatar replacement rule (leaves independent Body Pack persistence intact).
+/// `swap.saved` stays, as `false`, so Character Swap's old save isn't picked up instead.
 fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     let store = g.store();
     for k in SAVED_KEYS {
@@ -4060,13 +4096,6 @@ fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     }
     store.remove(protagonist_swap::STORE_SWAP_KEY);
     store.remove(protagonist_swap::STORE_VOICE_KEY);
-    store.remove(body_packs::STORE_BP_SLOT_PLAYER_KEY);
-    store.remove(body_packs::STORE_BP_SLOT_LUCIA_KEY);
-    store.remove(body_packs::STORE_BP_SLOT_JASON_KEY);
-    store.remove(body_packs::STORE_BP_SKIN_MODE_KEY);
-    store.remove(body_packs::STORE_BP_WEAR_CLOTHING_KEY);
-    store.remove(body_packs::STORE_BP_FULL_MODE_KEY);
-    store.set(body_packs::STORE_BP_SAVED_KEY, false)?;
     store.set("swap.saved", false)?;
     store.save()
 }
@@ -4447,6 +4476,11 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
     }
 
     let explicit_models = m.setting("from").is_some() || m.setting("to").is_some();
+    // Never invent a phantom default `AllPeds -> Mandy` rule when the user hasn't configured
+    // `rules` or `to` in `viper_model_replacement.toml`!
+    let Some(to_raw) = m.setting("to").map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
     let mut target = m
         .setting("from")
         .and_then(parse_target_token)
@@ -4469,7 +4503,6 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
         }
     }
 
-    let to_raw = m.setting("to").map(str::trim).unwrap_or("mandy");
     if let Some(paths) = parse_glb_target(to_raw) {
         return vec![ConfigRule::ExternalGlb {
             target,
@@ -4478,7 +4511,9 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
         }];
     }
 
-    let to = parse_model_token(to_raw).unwrap_or(MANDY);
+    let Some(to) = parse_model_token(to_raw) else {
+        return Vec::new();
+    };
     let clothing = if let Some(items_str) = m.setting("items") {
         let items = parse_items_list(items_str);
         if items.is_empty() {
@@ -5032,62 +5067,63 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         }
     }
     if new_config_rules.is_empty() {
-        let mut target = get("from")
-            .and_then(parse_target_token)
-            .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
-        if let Some(excl_str) = get("exclude") {
-            let extra: Vec<Model> = excl_str
-                .split(',')
-                .filter_map(|p| parse_model_token(p.trim()))
-                .collect();
-            match &mut target {
-                Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
-                    for e in extra {
-                        if !exclude.contains(&e) {
-                            exclude.push(e);
+        // Never invent a phantom default `AllPeds -> Mandy` rule when `rules` and `to` are unset!
+        if let Some(to_raw) = get("to").map(str::trim).filter(|s| !s.is_empty()) {
+            let mut target = get("from")
+                .and_then(parse_target_token)
+                .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
+            if let Some(excl_str) = get("exclude") {
+                let extra: Vec<Model> = excl_str
+                    .split(',')
+                    .filter_map(|p| parse_model_token(p.trim()))
+                    .collect();
+                match &mut target {
+                    Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
+                        for e in extra {
+                            if !exclude.contains(&e) {
+                                exclude.push(e);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let to_raw = get("to").map(str::trim).unwrap_or("mandy");
-        if let Some(paths) = parse_glb_target(to_raw) {
-            new_config_rules.push(ConfigRule::ExternalGlb {
-                target,
-                paths,
-                opts: opts.clone(),
-            });
-        } else {
-            let to = parse_model_token(to_raw).unwrap_or(MANDY);
-            let clothing = if let Some(items_str) = get("items") {
-                let items = parse_items_list(items_str);
-                if items.is_empty() {
-                    ForcedClothing::None
+            if let Some(paths) = parse_glb_target(to_raw) {
+                new_config_rules.push(ConfigRule::ExternalGlb {
+                    target,
+                    paths,
+                    opts: opts.clone(),
+                });
+            } else if let Some(to) = parse_model_token(to_raw) {
+                let clothing = if let Some(items_str) = get("items") {
+                    let items = parse_items_list(items_str);
+                    if items.is_empty() {
+                        ForcedClothing::None
+                    } else {
+                        ForcedClothing::Items(items)
+                    }
+                } else if let Some(mo_str) = get("model_outfit") {
+                    let mo_str = mo_str.trim();
+                    if mo_str.eq_ignore_ascii_case("default") {
+                        ForcedClothing::ModelDefault(to)
+                    } else if mo_str.eq_ignore_ascii_case("preset:jason") {
+                        ForcedClothing::Items(jason_preset_items())
+                    } else if mo_str.eq_ignore_ascii_case("preset:female") {
+                        ForcedClothing::Items(female_preset_items())
+                    } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
+                        ForcedClothing::ModelAsset(to, h as u32)
+                    } else {
+                        ForcedClothing::None
+                    }
                 } else {
-                    ForcedClothing::Items(items)
-                }
-            } else if let Some(mo_str) = get("model_outfit") {
-                let mo_str = mo_str.trim();
-                if mo_str.eq_ignore_ascii_case("default") {
-                    ForcedClothing::ModelDefault(to)
-                } else if mo_str.eq_ignore_ascii_case("preset:jason") {
-                    ForcedClothing::Items(jason_preset_items())
-                } else if mo_str.eq_ignore_ascii_case("preset:female") {
-                    ForcedClothing::Items(female_preset_items())
-                } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
-                    ForcedClothing::ModelAsset(to, h as u32)
-                } else {
                     ForcedClothing::None
-                }
-            } else {
-                ForcedClothing::None
-            };
-            new_config_rules.push(ConfigRule::InGame {
-                target,
-                model: to,
-                clothing,
-            });
+                };
+                new_config_rules.push(ConfigRule::InGame {
+                    target,
+                    model: to,
+                    clothing,
+                });
+            }
         }
     }
 
@@ -6630,6 +6666,11 @@ impl ReplaceMenu {
             Row::action("Vanilla Clothing")
                 .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
                 .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
+            Row::toggle("Persist Body Packs", s.persist_body_packs)
+                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
+            Row::action("Clear Saved Body Packs")
+                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
+                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -7438,7 +7479,7 @@ impl ReplaceMenu {
                 let mut s = self.shared.borrow_mut();
                 s.protagonist.revert(g);
                 s.body_packs.clear_all();
-                if s.remember {
+                if s.persist_body_packs {
                     save_body_packs_state(g, &s.body_packs);
                 }
                 s.restore_native_swap(g);
@@ -7486,7 +7527,11 @@ impl ReplaceMenu {
                 let mut s = self.shared.borrow_mut();
                 s.saved = None;
                 s.saved_protagonist = None;
+                s.config_rules.clear();
+                s.replacer.set_rules(g, Vec::new());
+                s.replacer.set_enabled(g, false);
                 drop(s);
+                self.refresh_main(menu);
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
             }
 
@@ -7495,7 +7540,7 @@ impl ReplaceMenu {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.body_packs.full_mode = on;
-                    if s.remember && !s.body_packs.snapshot_persistent().is_empty() {
+                    if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
                         save_body_packs_state(g, &s.body_packs);
                     }
                 }
@@ -7530,6 +7575,26 @@ impl ReplaceMenu {
                     p.select(sel);
                 }
             }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 17, on } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.persist_body_packs = on;
+                    write_persist_body_packs(g, on);
+                    if on && !s.body_packs.snapshot_persistent().is_empty() {
+                        save_body_packs_state(g, &s.body_packs);
+                    }
+                }
+                let _ = g.notify(if on {
+                    "Persist Body Packs: ON (auto-applies across saves & restarts)"
+                } else {
+                    "Persist Body Packs: OFF (body packs will not auto-apply on load)"
+                });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
             Event::Selected { page: PAGE_BODY_PACKS, row } => {
                 match row {
                     0 => {
@@ -7539,7 +7604,7 @@ impl ReplaceMenu {
                     2 => {
                         let mut s = self.shared.borrow_mut();
                         s.body_packs.clear_all();
-                        if s.remember {
+                        if s.persist_body_packs {
                             save_body_packs_state(g, &s.body_packs);
                         }
                         drop(s);
@@ -7599,19 +7664,38 @@ impl ReplaceMenu {
                         return Ok(());
                     }
                     15 => {
-                        let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                        let next = {
+                            let mut s = self.shared.borrow_mut();
+                            let n = s.body_packs.cycle_skin_mode();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            n
+                        };
                         let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
                     }
                     16 => {
-                        let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                        let on = {
+                            let mut s = self.shared.borrow_mut();
+                            let on = s.body_packs.toggle_wear_vanilla_clothing();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            on
+                        };
                         let _ = g.notify(if on {
                             "Vanilla Clothing: ON (clothes visible + body tuck active)"
                         } else {
                             "Vanilla Clothing: OFF (classic nude mode)"
                         });
                     }
-                    r if r >= 17 => {
-                        let idx = r - 17;
+                    18 => {
+                        clear_saved_body_packs(g);
+                        self.shared.borrow_mut().body_packs.clear_pending_startup();
+                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
+                    }
+                    r if r >= 19 => {
+                        let idx = r - 19;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -7689,7 +7773,7 @@ impl ReplaceMenu {
                         }
                         _ => Ok(String::new()),
                     };
-                    if s.remember && matches!(row, 0 | 1 | 2 | 4 | 5 | 6) && res.is_ok() {
+                    if s.persist_body_packs && matches!(row, 0 | 1 | 2 | 4 | 5 | 6) && res.is_ok() {
                         save_body_packs_state(g, &s.body_packs);
                     }
                     res
