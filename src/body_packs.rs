@@ -6755,6 +6755,7 @@ fn install_pack_on_ped(
         let prev_len = asset_bone_ids.len();
         let res = crate::soft_surface::build_and_skin_genital_rig(
             &pos_bind,
+            &work_indices,
             &full_soft_masks,
             vmsk_raw_opt,
             pelvis_pos_soft,

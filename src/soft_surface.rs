@@ -312,11 +312,19 @@ static GENITAL_RIG_DESC: GenitalRigCell = GenitalRigCell(UnsafeCell::new(MrGenit
 }));
 
 /// Publishes the 18-bone GPU-skinned genital rig descriptor under its seqlock.
+/// Only bumps `generation` when `ped_addr` or any bone slot actually changed.
 pub fn publish_genital_rig(ped_addr: usize, slots: &[MrGenitalBoneSlot]) -> usize {
     let n = slots.len().min(MR_GENITAL_RIG_MAX_BONES);
     unsafe {
         let desc = &mut *GENITAL_RIG_DESC.0.get();
-        let prev = desc.generation.load(Ordering::Relaxed);
+        let prev = desc.generation.load(Ordering::Acquire);
+        if (prev & 1) == 0
+            && desc.ped_addr == ped_addr
+            && desc.bone_count == n as u32
+            && desc.bones[..n] == slots[..n]
+        {
+            return desc as *const MrGenitalRigDesc as usize;
+        }
         let odd = (prev + 1) | 1;
         desc.generation.store(odd, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -389,10 +397,17 @@ pub struct GenitalRigBuildResult {
 
 /// Computes the 18 pelvis-local genital cluster centroids (`MajoraL/R 0..3`, `MinoraL/R 0..3`,
 /// `Clitoris`, `Vagina`), appends `spare_bone_tags` to `asset_bone_ids`, and auto-skins every
-/// `REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL` vertex in `wsorted` with
-/// smooth inverse-distance weights + smooth perimeter falloff into `pelvis_joint_idx`.
+/// `REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL` vertex in `wsorted` using:
+/// 1. **Cross-part spatial welding (`0.8 mm`)** across BOTH `comp[4]` and `comp[5]` (and all UV
+///    seams), broadcasting **100% bit-identical** bone indices & weights to every coincident twin
+///    so moving any of the 18 bones can NEVER open a seam or hole.
+/// 2. **5-pass cleft-aware Laplacian weight diffusion** over the welded triangle adjacency graph,
+///    with exterior body vertices locked as a `SKEL_Pelvis = 1.0` Dirichlet boundary condition and
+///    strict midline-cleft blocking so Left/Right Minora & Majora never cross-bleed.
+#[allow(clippy::too_many_arguments)]
 pub fn build_and_skin_genital_rig(
     pos_bind: &[[f32; 3]],
+    indices: &[u32],
     soft_masks: &[u8],
     vmsk_raw: Option<&[u16]>,
     pelvis_pos: [f32; 3],
@@ -401,13 +416,19 @@ pub fn build_and_skin_genital_rig(
     asset_bone_ids: &mut Vec<u32>,
     wsorted: &mut [([f32; 4], [u16; 4])],
 ) -> GenitalRigBuildResult {
+    use alloc::collections::BTreeMap;
+
     const VMSK_CLITORIS: u16 = 1 << 8;
+    const GEN_ANY: u8 = REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL;
+    const PELVIS_CH: usize = MR_GENITAL_RIG_MAX_BONES; // channel 18 = SKEL_Pelvis
+    const NUM_CH: usize = MR_GENITAL_RIG_MAX_BONES + 1;
+
     let k = spare_bone_tags.len().min(MR_GENITAL_RIG_MAX_BONES);
     if k == 0 || pos_bind.len() != soft_masks.len() || pos_bind.len() != wsorted.len() {
         return GenitalRigBuildResult::default();
     }
 
-    // Collect pelvis-local positions per anatomical region/side.
+    // 1. Collect pelvis-local positions per anatomical region/side for the 18 cluster centroids.
     let mut majora_l: Vec<[f32; 3]> = Vec::new();
     let mut majora_r: Vec<[f32; 3]> = Vec::new();
     let mut minora_l: Vec<[f32; 3]> = Vec::new();
@@ -417,7 +438,7 @@ pub fn build_and_skin_genital_rig(
 
     for (i, &p) in pos_bind.iter().enumerate() {
         let m = soft_masks[i];
-        if (m & (REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL)) == 0 {
+        if (m & GEN_ANY) == 0 {
             continue;
         }
         let rel = [p[0] - pelvis_pos[0], p[1] - pelvis_pos[1], p[2] - pelvis_pos[2]];
@@ -453,7 +474,6 @@ pub fn build_and_skin_genital_rig(
         [s[0] * inv, s[1] * inv, s[2] * inv]
     };
 
-    // Partition a lip point cloud into 4 anterior (-Y) -> posterior (+Y) quartile centroids.
     let quartiles_4 = |pts: &[[f32; 3]], fallback_x: f32| -> [[f32; 3]; 4] {
         if pts.is_empty() {
             return [
@@ -501,7 +521,6 @@ pub fn build_and_skin_genital_rig(
     let min_l_c = quartiles_4(&minora_l, 0.010);
     let min_r_c = quartiles_4(&minora_r, -0.010);
 
-    // Clitoris fallback: anterior midpoint of MinoraL[0] and MinoraR[0].
     let clit_fallback = [
         0.0,
         0.5 * (min_l_c[0][1] + min_r_c[0][1]) - 0.008,
@@ -515,7 +534,6 @@ pub fn build_and_skin_genital_rig(
     ];
     let canal_c = mean_pt(&canal_pts, canal_fallback);
 
-    // Canonical 18-slot specification matching the locked ABI order.
     let spec: [(u8, u8, [f32; 3]); MR_GENITAL_RIG_MAX_BONES] = [
         (GENITAL_ROLE_MAJORA_L, 0, maj_l_c[0]),
         (GENITAL_ROLE_MAJORA_L, 1, maj_l_c[1]),
@@ -552,7 +570,103 @@ pub fn build_and_skin_genital_rig(
         });
     }
 
-    // Measure max lateral half-width of Majora so perimeter falloff into SKEL_Pelvis is seamless.
+    // 2. Spatial weld (`0.8 mm` tolerance) across ALL pelvic-neighborhood vertices (covers both
+    //    `comp[4]` and `comp[5]` plus all UV seams and `comp[4]`<->`comp[5]` boundary twins!).
+    const WELD_EPS: f32 = 0.0008; // 0.8 mm
+    const WELD_EPS2: f32 = WELD_EPS * WELD_EPS;
+    const INV_CELL: f32 = 1.0 / WELD_EPS;
+
+    let mut vert_to_weld: Vec<u32> = vec![u32::MAX; pos_bind.len()];
+    let mut grid: BTreeMap<(i32, i32, i32), Vec<u32>> = BTreeMap::new();
+    let mut weld_rel: Vec<[f32; 3]> = Vec::new();
+    let mut weld_mask: Vec<u8> = Vec::new();
+    let mut weld_clit: Vec<bool> = Vec::new();
+    let mut weld_members: Vec<Vec<usize>> = Vec::new();
+
+    for (vi, &p) in pos_bind.iter().enumerate() {
+        let rel = [p[0] - pelvis_pos[0], p[1] - pelvis_pos[1], p[2] - pelvis_pos[2]];
+        let m = soft_masks[vi];
+        // Include every genital vertex AND a generous 20 cm pelvic collar around it so exterior
+        // boundary rings are welded and act as Dirichlet `SKEL_Pelvis = 1.0` anchors!
+        let in_neighborhood = (m & GEN_ANY) != 0
+            || (rel[0].abs() <= 0.20 && rel[1].abs() <= 0.20 && (-0.25..=0.10).contains(&rel[2]));
+        if !in_neighborhood {
+            continue;
+        }
+        let cx = (rel[0] * INV_CELL) as i32;
+        let cy = (rel[1] * INV_CELL) as i32;
+        let cz = (rel[2] * INV_CELL) as i32;
+        let mut found = u32::MAX;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &wid in bucket {
+                            let wp = weld_rel[wid as usize];
+                            let d2 = (rel[0] - wp[0]) * (rel[0] - wp[0])
+                                + (rel[1] - wp[1]) * (rel[1] - wp[1])
+                                + (rel[2] - wp[2]) * (rel[2] - wp[2]);
+                            if d2 <= WELD_EPS2 {
+                                found = wid;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_clit = vmsk_raw
+            .and_then(|s| s.get(vi).copied())
+            .is_some_and(|b| (b & VMSK_CLITORIS) != 0);
+        if found != u32::MAX {
+            let wi = found as usize;
+            vert_to_weld[vi] = found;
+            weld_mask[wi] |= m;
+            weld_clit[wi] |= is_clit;
+            weld_members[wi].push(vi);
+        } else {
+            let wid = weld_rel.len() as u32;
+            vert_to_weld[vi] = wid;
+            weld_rel.push(rel);
+            weld_mask.push(m);
+            weld_clit.push(is_clit);
+            weld_members.push(vec![vi]);
+            grid.entry((cx, cy, cz)).or_default().push(wid);
+        }
+    }
+
+    let nw = weld_rel.len();
+    if nw == 0 {
+        return GenitalRigBuildResult::default();
+    }
+
+    // 3. Build welded undirected triangle adjacency graph over the neighborhood.
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nw];
+    let mut add_edge = |a: u32, b: u32| {
+        if a == u32::MAX || b == u32::MAX || a == b {
+            return;
+        }
+        let aa = &mut adj[a as usize];
+        if !aa.contains(&b) {
+            aa.push(b);
+        }
+        let bb = &mut adj[b as usize];
+        if !bb.contains(&a) {
+            bb.push(a);
+        }
+    };
+    for tri in indices.chunks_exact(3) {
+        let wa = vert_to_weld.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+        let wb = vert_to_weld.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+        let wc = vert_to_weld.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+        add_edge(wa, wb);
+        add_edge(wb, wc);
+        add_edge(wc, wa);
+    }
+
+    // 4. Assign crisp anatomical seed weights per welded vertex (`0..18` = MP bones, `18` = Pelvis).
+    let mut locked = vec![false; nw];
+    let mut w_cur: Vec<[f32; NUM_CH]> = vec![[0.0f32; NUM_CH]; nw];
     let mut maj_max_x = 0.035f32;
     for p in majora_l.iter().chain(majora_r.iter()) {
         maj_max_x = maj_max_x.max(p[0].abs());
@@ -562,47 +676,45 @@ pub fn build_and_skin_genital_rig(
     let mut minora_v = 0usize;
     let mut canal_v = 0usize;
 
-    for i in 0..pos_bind.len() {
-        let m = soft_masks[i];
-        if (m & (REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL)) == 0 {
+    for wi in 0..nw {
+        let m = weld_mask[wi];
+        if (m & GEN_ANY) == 0 {
+            // Exterior body vertex: strictly locked at SKEL_Pelvis = 1.0 (Dirichlet boundary!).
+            locked[wi] = true;
+            w_cur[wi][PELVIS_CH] = 1.0;
             continue;
         }
-        let rel = [
-            pos_bind[i][0] - pelvis_pos[0],
-            pos_bind[i][1] - pelvis_pos[1],
-            pos_bind[i][2] - pelvis_pos[2],
-        ];
-        let is_clit = vmsk_raw
-            .and_then(|s| s.get(i).copied())
-            .is_some_and(|b| (b & VMSK_CLITORIS) != 0);
+        let rel = weld_rel[wi];
+        let is_clit = weld_clit[wi];
+        let touches_exterior = adj[wi].iter().any(|&nb| (weld_mask[nb as usize] & GEN_ANY) == 0);
 
-        // Determine candidate bone slot indices & perimeter pelvis blend factor.
-        let (cand_roles, pelvis_blend): (&[u8], f32) = if (m & REGION_VAGINA_CANAL) != 0 {
-            canal_v += 1;
+        let (cand_roles, mut pelvis_blend): (&[u8], f32) = if (m & REGION_VAGINA_CANAL) != 0 {
+            canal_v += weld_members[wi].len();
             (&[GENITAL_ROLE_VAGINA][..], 0.0)
         } else if is_clit {
-            minora_v += 1;
-            (&[GENITAL_ROLE_CLITORIS, GENITAL_ROLE_MINORA_L, GENITAL_ROLE_MINORA_R][..], 0.0)
+            minora_v += weld_members[wi].len();
+            (&[GENITAL_ROLE_CLITORIS][..], 0.0)
         } else if (m & REGION_LABIA_MINORA) != 0 {
-            minora_v += 1;
+            minora_v += weld_members[wi].len();
             if rel[0] >= 0.0 {
-                (&[GENITAL_ROLE_MINORA_L][..], 0.05)
+                (&[GENITAL_ROLE_MINORA_L][..], 0.0)
             } else {
-                (&[GENITAL_ROLE_MINORA_R][..], 0.05)
+                (&[GENITAL_ROLE_MINORA_R][..], 0.0)
             }
         } else {
-            majora_v += 1;
-            // Smooth perimeter blend into SKEL_Pelvis as |dx| approaches outer majora margin (zero tearing!).
+            majora_v += weld_members[wi].len();
             let frac = ((rel[0].abs() - 0.015) / (maj_max_x - 0.015).max(0.01)).clamp(0.0, 1.0);
-            let pb = 0.55 * frac * frac;
+            let pb = 0.45 * frac * frac;
             if rel[0] >= 0.0 {
                 (&[GENITAL_ROLE_MAJORA_L][..], pb)
             } else {
                 (&[GENITAL_ROLE_MAJORA_R][..], pb)
             }
         };
+        if touches_exterior {
+            pelvis_blend = pelvis_blend.max(0.55);
+        }
 
-        // Pick top-2 nearest slots matching `cand_roles` (fallback to nearest slot overall if k < 18).
         let mut best: [(usize, f32); 2] = [(usize::MAX, f32::MAX); 2];
         for (si, s) in slots.iter().enumerate() {
             if !cand_roles.contains(&s.role) {
@@ -620,7 +732,6 @@ pub fn build_and_skin_genital_rig(
             }
         }
         if best[0].0 == usize::MAX {
-            // Fallback when k < 18 and this role's slot wasn't available.
             for (si, s) in slots.iter().enumerate() {
                 let dx = rel[0] - s.bind_pos_pelvis[0];
                 let dy = rel[1] - s.bind_pos_pelvis[1];
@@ -632,53 +743,119 @@ pub fn build_and_skin_genital_rig(
             }
         }
         if best[0].0 == usize::MAX {
+            w_cur[wi][PELVIS_CH] = 1.0;
             continue;
         }
 
-        const EPS2: f32 = 0.00015; // ~12 mm smooth Gaussian/IDW kernel
-        let mut w0 = 1.0 / (best[0].1 + EPS2);
-        let mut w1 = if best[1].0 != usize::MAX {
-            1.0 / (best[1].1 + EPS2)
-        } else {
-            0.0
-        };
+        const EPS2: f32 = 0.00015;
+        let w0 = 1.0 / (best[0].1 + EPS2);
+        let w1 = if best[1].0 != usize::MAX { 1.0 / (best[1].1 + EPS2) } else { 0.0 };
         let wsum = (w0 + w1).max(1e-6);
         let gen_scale = (1.0 - pelvis_blend).clamp(0.0, 1.0);
-        w0 = (w0 / wsum) * gen_scale;
-        w1 = (w1 / wsum) * gen_scale;
+        w_cur[wi][best[0].0] += (w0 / wsum) * gen_scale;
+        if best[1].0 != usize::MAX {
+            w_cur[wi][best[1].0] += (w1 / wsum) * gen_scale;
+        }
+        w_cur[wi][PELVIS_CH] += pelvis_blend;
+    }
 
-        let mut ws = [0.0f32; 4];
-        let mut js = [pelvis_joint_idx; 4];
-        let mut idx = 0usize;
-        if w0 > 1e-4 {
-            ws[idx] = w0;
-            js[idx] = (base_ji + best[0].0) as u16;
-            idx += 1;
-        }
-        if w1 > 1e-4 && best[1].0 != usize::MAX {
-            ws[idx] = w1;
-            js[idx] = (base_ji + best[1].0) as u16;
-            idx += 1;
-        }
-        if pelvis_blend > 1e-4 && idx < 4 {
-            ws[idx] = pelvis_blend;
-            js[idx] = pelvis_joint_idx;
-        }
-        // Sort descending by weight & renormalize to 1.0.
-        for a in 0..4 {
-            for b in (a + 1)..4 {
-                if ws[b] > ws[a] {
-                    ws.swap(a, b);
-                    js.swap(a, b);
+    // 5. 5-pass cleft-aware Laplacian weight diffusion over the welded triangle graph.
+    //    - Locked exterior vertices stay at SKEL_Pelvis = 1.0 (zero perimeter tearing!).
+    //    - Midline cleft guard: NEVER diffuse across an edge crossing `x = 0` between Left & Right
+    //      labia (unless one side is midline Clitoris or Vagina Canal) so left & right lips part
+    //      cleanly with zero cross-midline contamination!
+    let mut w_next = w_cur.clone();
+    for _pass in 0..5usize {
+        for wi in 0..nw {
+            if locked[wi] || adj[wi].is_empty() {
+                w_next[wi] = w_cur[wi];
+                continue;
+            }
+            let x_i = weld_rel[wi][0];
+            let m_i = weld_mask[wi];
+            let is_midline_i = weld_clit[wi] || (m_i & REGION_VAGINA_CANAL) != 0;
+            let mut sum = [0.0f32; NUM_CH];
+            let mut cnt = 0u32;
+            for &nb in &adj[wi] {
+                let ni = nb as usize;
+                let x_n = weld_rel[ni][0];
+                let m_n = weld_mask[ni];
+                let is_midline_n = weld_clit[ni] || (m_n & REGION_VAGINA_CANAL) != 0;
+                // Block cross-midline diffusion between Left and Right labia lips!
+                if !is_midline_i
+                    && !is_midline_n
+                    && (m_i & (REGION_LABIA_MINORA | REGION_LABIA_MAJORA)) != 0
+                    && (m_n & (REGION_LABIA_MINORA | REGION_LABIA_MAJORA)) != 0
+                    && ((x_i > 0.0 && x_n < 0.0) || (x_i < 0.0 && x_n > 0.0))
+                {
+                    continue;
+                }
+                for c in 0..NUM_CH {
+                    sum[c] += w_cur[ni][c];
+                }
+                cnt += 1;
+            }
+            if cnt == 0 {
+                w_next[wi] = w_cur[wi];
+                continue;
+            }
+            let inv = 1.0 / cnt as f32;
+            let mut total = 0.0f32;
+            for c in 0..NUM_CH {
+                let v = 0.55 * w_cur[wi][c] + 0.45 * (sum[c] * inv);
+                w_next[wi][c] = v;
+                total += v;
+            }
+            if total > 1e-6 {
+                let inv_t = 1.0 / total;
+                for c in 0..NUM_CH {
+                    w_next[wi][c] *= inv_t;
                 }
             }
         }
-        let norm: f32 = ws.iter().sum();
-        if norm > 1e-6 {
-            for w in &mut ws {
-                *w /= norm;
+        core::mem::swap(&mut w_cur, &mut w_next);
+    }
+
+    // 6. Broadcast EXACT bit-identical top-4 normalized `(weights, joints)` to EVERY welded twin!
+    for wi in 0..nw {
+        if locked[wi] {
+            continue;
+        }
+        let mut pairs: [(usize, f32); NUM_CH] = core::array::from_fn(|c| (c, w_cur[wi][c]));
+        // Partial selection sort for top 4 weights.
+        for a in 0..4 {
+            let mut best_b = a;
+            for b in (a + 1)..NUM_CH {
+                if pairs[b].1 > pairs[best_b].1 {
+                    best_b = b;
+                }
             }
-            wsorted[i] = (ws, js);
+            pairs.swap(a, best_b);
+        }
+        let mut ws = [0.0f32; 4];
+        let mut js = [pelvis_joint_idx; 4];
+        let mut norm = 0.0f32;
+        for slot in 0..4 {
+            let (ch, w) = pairs[slot];
+            if w > 1e-4 {
+                ws[slot] = w;
+                js[slot] = if ch == PELVIS_CH {
+                    pelvis_joint_idx
+                } else {
+                    (base_ji + ch) as u16
+                };
+                norm += w;
+            }
+        }
+        if norm <= 1e-6 {
+            continue;
+        }
+        for w in &mut ws {
+            *w /= norm;
+        }
+        let canonical = (ws, js);
+        for &vi in &weld_members[wi] {
+            wsorted[vi] = canonical;
         }
     }
 
@@ -1088,8 +1265,15 @@ mod tests {
         let mut wsorted = vec![([1.0, 0.0, 0.0, 0.0], [0u16; 4]); pos_bind.len()];
         let spare_tags: Vec<u32> = (0x9001u32..0x9001 + 18).collect();
 
+        let indices = vec![
+            0u32, 3, 5, // left majora -> left minora -> clit
+            2, 4, 5,    // right majora -> right minora -> clit
+            3, 4, 6,    // cross-cleft triangle (minoraL <-> minoraR must NOT cross-bleed!)
+            0, 1, 3,
+        ];
         let res = build_and_skin_genital_rig(
             &pos_bind,
+            &indices,
             &soft_masks,
             Some(&vmsk_raw),
             pelvis,
@@ -1114,9 +1298,14 @@ mod tests {
             assert!((sum - 1.0).abs() < 1e-4, "vert {vi} weights must sum to 1.0, got {sum}");
         }
 
-        // Publish & query via seqlock.
+        // Publish & query via seqlock, and verify idempotent re-publish does NOT bump generation.
         let ptr = publish_genital_rig(ped, &res.slots);
         assert_ne!(ptr, 0);
+        let gen_after_first = unsafe { (*(ptr as *const MrGenitalRigDesc)).generation.load(Ordering::Acquire) };
+        let _ = publish_genital_rig(ped, &res.slots);
+        let gen_after_same = unsafe { (*(ptr as *const MrGenitalRigDesc)).generation.load(Ordering::Acquire) };
+        assert_eq!(gen_after_first, gen_after_same, "idempotent publish must not bump generation");
+
         assert_eq!(get_genital_rig_for_ped(0x1234), (MR_GENITAL_RIG_ABI_VER, 0));
         let (abi, got) = get_genital_rig_for_ped(ped as i64);
         assert_eq!(abi, MR_GENITAL_RIG_ABI_VER);
@@ -1131,5 +1320,80 @@ mod tests {
         }
         clear_genital_rig(ped);
         assert_eq!(get_genital_rig_for_ped(ped as i64), (MR_GENITAL_RIG_ABI_VER, 0));
+    }
+
+    #[test]
+    fn welded_seam_twins_get_bit_identical_weights_and_no_left_right_minora_bleed() {
+        let pelvis = [0.0, 0.0, 0.0];
+        // Vert 0 (comp[4] outer seam) and Vert 1 (comp[5] inner seam) are coincident (0.2 mm apart!)
+        // with different masks — welding MUST force bit-identical bone indices & weights!
+        // Vert 2 (MinoraL) and Vert 3 (MinoraR) share a triangle edge across x=0 — midline cleft
+        // guard MUST prevent Left Minora from pulling Right Minora bones!
+        let pos_bind = vec![
+            [0.014, -0.02, -0.10],   // 0: comp[4] seam twin A (MajoraL)
+            [0.0142, -0.02, -0.10],  // 1: comp[5] seam twin B (MinoraL, 0.2mm from vert 0!)
+            [0.008, -0.02, -0.11],   // 2: MinoraL
+            [-0.008, -0.02, -0.11],  // 3: MinoraR
+            [-0.024, -0.02, -0.10],  // 4: MajoraR
+            [0.060, -0.02, -0.10],   // 5: Exterior anchor (SKEL_Pelvis locked)
+        ];
+        let indices = vec![
+            0u32, 2, 5,
+            1, 2, 3, // crosses midline x=0 between MinoraL (2) and MinoraR (3)
+            3, 4, 5,
+        ];
+        let soft_masks = vec![
+            REGION_LABIA_MAJORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MAJORA,
+            0,
+        ];
+        let mut asset_bone_ids = vec![0x2E28u32];
+        let mut wsorted = vec![([1.0, 0.0, 0.0, 0.0], [0u16; 4]); pos_bind.len()];
+        let spare_tags: Vec<u32> = (0x9100u32..0x9100 + 18).collect();
+
+        let _res = build_and_skin_genital_rig(
+            &pos_bind,
+            &indices,
+            &soft_masks,
+            None,
+            pelvis,
+            0,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+
+        // Coincident comp[4]/comp[5] seam twins MUST be 100% bit-identical!
+        assert_eq!(wsorted[0], wsorted[1], "coincident seam twins must have bit-identical weights & joints");
+
+        // MinoraL (vert 2) must NEVER carry any Right-side bone (slots 4..8 = MajoraR, 12..16 = MinoraR -> joint 5..9 or 13..17)!
+        for k in 0..4 {
+            if wsorted[2].0[k] > 0.0 {
+                let ji = wsorted[2].1[k] as usize;
+                if ji >= 1 {
+                    let slot = ji - 1;
+                    assert!(
+                        !(4..8).contains(&slot) && !(12..16).contains(&slot),
+                        "MinoraL leaked onto right-side bone slot {slot}!"
+                    );
+                }
+            }
+        }
+        // MinoraR (vert 3) must NEVER carry any Left-side bone (slots 0..4 = MajoraL, 8..12 = MinoraL)!
+        for k in 0..4 {
+            if wsorted[3].0[k] > 0.0 {
+                let ji = wsorted[3].1[k] as usize;
+                if ji >= 1 {
+                    let slot = ji - 1;
+                    assert!(
+                        !(0..4).contains(&slot) && !(8..12).contains(&slot),
+                        "MinoraR leaked onto left-side bone slot {slot}!"
+                    );
+                }
+            }
+        }
     }
 }
