@@ -6494,13 +6494,17 @@ fn install_pack_on_ped(
             let vmsk_slice = (!was_simplified)
                 .then(|| loaded.vmsk_genitalia.as_deref())
                 .flatten();
-            let (dflags, detail_src) = crate::vanilla_skin::partition_detail_triangles_with_masks(
+            let vmsk_raw_slice = (!was_simplified)
+                .then(|| loaded.vmsk_raw_bits.as_deref())
+                .flatten();
+            let (dflags, detail_src) = crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
                 &pos_bind,
                 &work_indices,
                 &asset.triangle_materials,
                 &mat_names,
                 &uvs,
                 vmsk_slice,
+                vmsk_raw_slice,
                 pelvis_pos,
             );
             detail_tri_flags = dflags;
@@ -6985,7 +6989,16 @@ fn install_pack_on_ped(
                     .collect();
                 (m, 0.0f32)
             } else {
-                (cand.map.clone(), stock_wc)
+                let pelvis_slot = asset_bone_ids
+                    .iter()
+                    .position(|&b| b == nm::BONE_PELVIS)
+                    .and_then(|ji| cand.map.get(ji).copied())
+                    .unwrap_or(0);
+                let mut m = cand.map.clone();
+                if m.len() < asset_bone_ids.len() {
+                    m.resize(asset_bone_ids.len(), pelvis_slot);
+                }
+                (m, stock_wc)
             };
 
             let eff_pal: &[u32] = part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);

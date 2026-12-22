@@ -673,7 +673,52 @@ pub fn build_and_skin_genital_rig(
         add_edge(wc, wa);
     }
 
-    // 4. Assign crisp anatomical seed weights per welded vertex (`0..18` = MP bones, `18` = Pelvis).
+    // 4. Compute welded original base-body weights (`orig_welded[wi]`) and non-pelvis weight
+    //    fraction (`orig_non_pelvis[wi]`) so genital bone skinning NEVER destroys `SKEL_L_Thigh`,
+    //    `SKEL_R_Thigh`, or `MH_L/R_Butt` weights on boundary/thigh/glute vertices!
+    let mut orig_welded: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(nw);
+    let mut orig_non_pelvis: Vec<f32> = Vec::with_capacity(nw);
+    for wi in 0..nw {
+        let mut accum: Vec<(u16, f32)> = Vec::new();
+        let members = &weld_members[wi];
+        let inv_m = 1.0 / members.len().max(1) as f32;
+        for &vi in members {
+            let (ws, js) = wsorted[vi];
+            for s in 0..4 {
+                if ws[s] > 1e-6 {
+                    if let Some(e) = accum.iter_mut().find(|(j, _)| *j == js[s]) {
+                        e.1 += ws[s] * inv_m;
+                    } else {
+                        accum.push((js[s], ws[s] * inv_m));
+                    }
+                }
+            }
+        }
+        accum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        let mut ow = [0.0f32; 4];
+        let mut oj = [pelvis_joint_idx; 4];
+        let mut sum = 0.0f32;
+        for (slot, &(j, w)) in accum.iter().take(4).enumerate() {
+            ow[slot] = w;
+            oj[slot] = j;
+            sum += w;
+        }
+        let mut non_pel = 0.0f32;
+        if sum > 1e-6 {
+            for s in 0..4 {
+                ow[s] /= sum;
+                if oj[s] != pelvis_joint_idx {
+                    non_pel += ow[s];
+                }
+            }
+        } else {
+            ow[0] = 1.0;
+        }
+        orig_welded.push((ow, oj));
+        orig_non_pelvis.push(non_pel);
+    }
+
+    // 4b. Assign crisp anatomical seed weights per welded vertex (`0..18` = MP bones, `18` = Base body).
     let mut locked = vec![false; nw];
     let mut w_cur: Vec<[f32; NUM_CH]> = vec![[0.0f32; NUM_CH]; nw];
     let mut maj_max_x = 0.035f32;
@@ -688,7 +733,16 @@ pub fn build_and_skin_genital_rig(
     for wi in 0..nw {
         let m = weld_mask[wi];
         if (m & GEN_ANY) == 0 {
-            // Exterior body vertex: strictly locked at SKEL_Pelvis = 1.0 (Dirichlet boundary!).
+            // Exterior body vertex: strictly locked at base-body = 1.0 (Dirichlet boundary!).
+            locked[wi] = true;
+            w_cur[wi][PELVIS_CH] = 1.0;
+            continue;
+        }
+        // Thigh/glute dominance guard: if an outer `REGION_LABIA_MAJORA` vertex (NOT inner minora
+        // or canal) is already weighted >= 40% to non-pelvis bones (e.g. `SKEL_L/R_Thigh` or
+        // `MH_L/R_Butt`), lock it to its untouched VaM base-body weights so leg-spread / kneeling /
+        // riding poses NEVER spike at the geograft boundary even when soft physics is OFF!
+        if (m & (REGION_LABIA_MINORA | REGION_VAGINA_CANAL)) == 0 && orig_non_pelvis[wi] >= 0.40 {
             locked[wi] = true;
             w_cur[wi][PELVIS_CH] = 1.0;
             continue;
@@ -972,34 +1026,64 @@ pub fn build_and_skin_genital_rig(
         }
     }
 
-    // 6. Broadcast EXACT bit-identical top-4 normalized `(weights, joints)` to EVERY welded twin!
+    // 6. Broadcast EXACT bit-identical top-4 normalized `(weights, joints)` to EVERY welded twin,
+    //    blending `w_base = w_cur[wi][PELVIS_CH]` against the vertex's own welded original VaM
+    //    base-body weights (`orig_welded[wi]`) instead of overwriting them with pure `SKEL_Pelvis`!
+    //    This guarantees exact `C⁰` continuity with adjacent thigh/glute/pubis vertices in EVERY
+    //    pose (standing, kneeling, leg-spread, riding) even when Soft-Body Physics is OFF!
     for wi in 0..nw {
         if locked[wi] {
             continue;
         }
-        let mut pairs: [(usize, f32); NUM_CH] = core::array::from_fn(|c| (c, w_cur[wi][c]));
+        let w_base = w_cur[wi][PELVIS_CH].clamp(0.0, 1.0);
+        let (ow, oj) = orig_welded[wi];
+        let mut combined: [(u16, f32); MR_GENITAL_RIG_MAX_BONES + 4] = [(pelvis_joint_idx, 0.0); MR_GENITAL_RIG_MAX_BONES + 4];
+        let mut clen = 0usize;
+        let mut add_joint = |ji: u16, w: f32| {
+            if w <= 1e-5 {
+                return;
+            }
+            for e in &mut combined[..clen] {
+                if e.0 == ji {
+                    e.1 += w;
+                    return;
+                }
+            }
+            if clen < combined.len() {
+                combined[clen] = (ji, w);
+                clen += 1;
+            }
+        };
+        for c in 0..k {
+            add_joint((base_ji + c) as u16, w_cur[wi][c]);
+        }
+        if w_base > 1e-5 {
+            for s in 0..4 {
+                add_joint(oj[s], w_base * ow[s]);
+            }
+        }
+        if clen == 0 {
+            continue;
+        }
         // Partial selection sort for top 4 weights.
-        for a in 0..4 {
+        let top = clen.min(4);
+        for a in 0..top {
             let mut best_b = a;
-            for b in (a + 1)..NUM_CH {
-                if pairs[b].1 > pairs[best_b].1 {
+            for b in (a + 1)..clen {
+                if combined[b].1 > combined[best_b].1 {
                     best_b = b;
                 }
             }
-            pairs.swap(a, best_b);
+            combined.swap(a, best_b);
         }
         let mut ws = [0.0f32; 4];
         let mut js = [pelvis_joint_idx; 4];
         let mut norm = 0.0f32;
-        for slot in 0..4 {
-            let (ch, w) = pairs[slot];
+        for slot in 0..top {
+            let (ji, w) = combined[slot];
             if w > 1e-4 {
                 ws[slot] = w;
-                js[slot] = if ch == PELVIS_CH {
-                    pelvis_joint_idx
-                } else {
-                    (base_ji + ch) as u16
-                };
+                js[slot] = ji;
                 norm += w;
             }
         }
@@ -1161,8 +1245,17 @@ pub fn classify_soft_regions(
     let mut out = vec![0u8; n];
     for i in 0..n {
         let mut m = 0u8;
+        let p = pos_bind[i];
+        let dx = p[0] - pelvis_pos[0];
+        let dy = p[1] - pelvis_pos[1];
+        let dz = p[2] - pelvis_pos[2];
 
         // 1. Optional `masks.bin` (`VMSK` v1) exact genitalia/anus flags.
+        //    CRITICAL: `vam2gta6` sets `VMSK_LABIA_MAJORA (1 << 6)` as the catch-all for EVERY
+        //    remaining G2F geograft vertex — including the front pubis mound, inner thighs, and
+        //    lower buttocks/glute fold! Gate `VMSK_LABIA_MAJORA` to the true anatomical labia
+        //    majora lips (`|dx| <= 4.2 cm`, `dy ∈ [-5.5, +4.8] cm`, `dz ∈ [-14.5, -4.5] cm`) so
+        //    glute/thigh/pubis vertices NEVER get overwritten by genital bones!
         if let Some(raw) = vmsk_raw.and_then(|s| s.get(i).copied()) {
             if (raw & VMSK_VAGINA_CANAL) != 0 {
                 m |= REGION_VAGINA_CANAL;
@@ -1170,7 +1263,11 @@ pub fn classify_soft_regions(
             if (raw & (VMSK_LABIA_MINORA | VMSK_CLITORIS)) != 0 {
                 m |= REGION_LABIA_MINORA;
             }
-            if (raw & VMSK_LABIA_MAJORA) != 0 {
+            if (raw & VMSK_LABIA_MAJORA) != 0
+                && dx.abs() <= 0.042
+                && (-0.055..=0.048).contains(&dy)
+                && (-0.145..=-0.045).contains(&dz)
+            {
                 m |= REGION_LABIA_MAJORA;
             }
             if (raw & VMSK_ANUS) != 0 {
@@ -1190,10 +1287,6 @@ pub fn classify_soft_regions(
         }
 
         // 3. Pelvis-local AABB classification in GTA bind space (`X`=L+/R-, `Y`=Back+/Front-, `Z`=Up+).
-        let p = pos_bind[i];
-        let dx = p[0] - pelvis_pos[0];
-        let dy = p[1] - pelvis_pos[1];
-        let dz = p[2] - pelvis_pos[2];
 
         // Breasts (anterior chest, if not already tagged by breast bones).
         if (m & (REGION_BREAST_L | REGION_BREAST_R)) == 0
@@ -1629,6 +1722,78 @@ mod tests {
         assert!(
             pelvis_w5 >= 0.75,
             "isolated 1-vert island must be damped by neighbor clamp (got pelvis_w={pelvis_w5})"
+        );
+    }
+
+    #[test]
+    fn vmsk_labia_majora_spatial_gate_excludes_glutes_thighs_and_pubis() {
+        let pelvis = [0.0, 0.0, 0.0];
+        let pos_bind = vec![
+            [0.022, -0.020, -0.100], // 0: True MajoraL lip -> MUST keep REGION_LABIA_MAJORA
+            [0.060,  0.075, -0.110], // 1: Lower left glute (geograft bit 6) -> MUST NOT get LABIA_MAJORA!
+            [-0.060, 0.075, -0.110], // 2: Lower right glute (geograft bit 6) -> MUST NOT get LABIA_MAJORA!
+            [0.055, -0.020, -0.100], // 3: Inner thigh (|dx|=5.5cm, bit 6) -> MUST NOT get LABIA_MAJORA!
+            [0.010, -0.070, -0.020], // 4: Front pubis mound (bit 6) -> MUST NOT get LABIA_MAJORA!
+        ];
+        let wsorted = vec![([1.0, 0.0, 0.0, 0.0], [0u16; 4]); pos_bind.len()];
+        let joint_names = vec!["SKEL_Pelvis".to_string()];
+        let vmsk_raw = vec![1u16 << 6; pos_bind.len()];
+        let masks = classify_soft_regions(&pos_bind, &wsorted, &joint_names, Some(&vmsk_raw), pelvis);
+        assert_ne!(masks[0] & REGION_LABIA_MAJORA, 0, "true labia majora lip must be tagged");
+        assert_eq!(masks[1] & REGION_LABIA_MAJORA, 0, "lower left glute must NOT get LABIA_MAJORA");
+        assert_ne!(masks[1] & REGION_GLUTE_L, 0, "lower left glute should still classify as GLUTE_L");
+        assert_eq!(masks[2] & REGION_LABIA_MAJORA, 0, "lower right glute must NOT get LABIA_MAJORA");
+        assert_ne!(masks[2] & REGION_GLUTE_R, 0, "lower right glute should still classify as GLUTE_R");
+        assert_eq!(masks[3] & REGION_LABIA_MAJORA, 0, "inner thigh must NOT get LABIA_MAJORA");
+        assert_eq!(masks[4] & REGION_LABIA_MAJORA, 0, "front pubis mound must NOT get LABIA_MAJORA");
+    }
+
+    #[test]
+    fn genital_rig_preserves_original_thigh_glute_weights_at_boundary() {
+        let pelvis = [0.0, 0.0, 0.0];
+        // Joint 0 = SKEL_Pelvis, Joint 1 = SKEL_L_Thigh
+        let pos_bind = vec![
+            [0.010, -0.02, -0.11], // 0: MinoraL (100% pelvis)
+            [0.032, -0.02, -0.10], // 1: Outer MajoraL boundary (70% Pelvis + 30% Thigh)
+            [0.040, -0.02, -0.10], // 2: Thigh-dominant MajoraL (50% Pelvis + 50% Thigh -> MUST lock!)
+            [0.060, -0.02, -0.10], // 3: Exterior inner thigh (20% Pelvis + 80% Thigh)
+        ];
+        let indices = vec![0u32, 1, 2, 1, 2, 3];
+        let soft_masks = vec![
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MAJORA,
+            REGION_LABIA_MAJORA,
+            0,
+        ];
+        let mut asset_bone_ids = vec![0x2E28u32, 0xE39F_0001u32];
+        let mut wsorted = vec![
+            ([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
+            ([0.70, 0.30, 0.0, 0.0], [0, 1, 0, 0]),
+            ([0.50, 0.50, 0.0, 0.0], [0, 1, 0, 0]),
+            ([0.20, 0.80, 0.0, 0.0], [0, 1, 0, 0]),
+        ];
+        let spare_tags: Vec<u32> = (0x9300u32..0x9300 + 18).collect();
+        let _res = build_and_skin_genital_rig(
+            &pos_bind,
+            &indices,
+            &soft_masks,
+            None,
+            pelvis,
+            0,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+        // Vert 2 (orig_non_pelvis = 0.50 >= 0.40) MUST stay locked at its original 50/50 Pelvis/Thigh weights!
+        assert_eq!(wsorted[2], ([0.50, 0.50, 0.0, 0.0], [0, 1, 0, 0]));
+        // Vert 1 (outer MajoraL boundary, orig 30% Thigh) MUST retain nonzero SKEL_L_Thigh (joint 1) weight!
+        let thigh_w1: f32 = (0..4)
+            .filter(|&s| wsorted[1].1[s] == 1)
+            .map(|s| wsorted[1].0[s])
+            .sum();
+        assert!(
+            thigh_w1 > 0.05,
+            "outer MajoraL boundary must preserve original thigh weight for C0 continuity (got {thigh_w1})"
         );
     }
 }

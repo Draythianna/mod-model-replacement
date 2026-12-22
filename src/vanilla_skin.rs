@@ -425,6 +425,34 @@ pub fn partition_detail_triangles_with_masks(
     vmsk_genitalia: Option<&[bool]>,
     pelvis_pos: [f32; 3],
 ) -> (Vec<bool>, &'static str) {
+    partition_detail_triangles_with_raw_masks(
+        pos_bind,
+        indices,
+        tri_mats,
+        mat_names,
+        uvs,
+        vmsk_genitalia,
+        None,
+        pelvis_pos,
+    )
+}
+
+/// Like [`partition_detail_triangles_with_masks`], plus optional raw `VMSK` `u16` per-vertex bits
+/// so true internal vaginal canal wall triangles (`>= 2` vertices carrying `VMSK_VAGINA_CANAL = 1 << 9`,
+/// strictly inside the introitus) stay cleanly on VaM detail without the `1.2 mm` exterior-lip
+/// zigzag or vanilla-skin bleedthrough inside the canal!
+#[allow(clippy::too_many_arguments)]
+pub fn partition_detail_triangles_with_raw_masks(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    tri_mats: &[u16],
+    mat_names: &[String],
+    uvs: &[[f32; 2]],
+    vmsk_genitalia: Option<&[bool]>,
+    vmsk_raw: Option<&[u16]>,
+    pelvis_pos: [f32; 3],
+) -> (Vec<bool>, &'static str) {
+    const VMSK_VAGINA_CANAL: u16 = 1 << 9;
     let tri_count = indices.len() / 3;
     let mut is_detail = vec![false; tri_count];
     let mut by_mat = 0usize;
@@ -501,15 +529,31 @@ pub fn partition_detail_triangles_with_masks(
                         if cz > geo_z_min + 0.032 && cy < geo_y_min + 0.045 {
                             continue;
                         }
-                        // 2. Deep internal vaginal canal ONLY inside the pelvis (`cz > geo_z_min + 0.055`
-                        //    AND middle Y band `geo_y_min + 0.045..0.088`) — NEVER at the rear anus/glute
-                        //    crack (`cy > geo_y_min + 0.088`) and NEVER on the exterior labia lips!
-                        let in_internal_canal = cz > geo_z_min + 0.055
+                        // 2. Internal vaginal canal:
+                        //    - Deep canal (`cz > geo_z_min + 0.055`, middle Y band `0.045..0.088`)
+                        //    - OR explicit `VMSK_VAGINA_CANAL (1 << 9)` wall triangles (`>= 2` verts)
+                        //      inside the introitus (`cz > geo_z_min + 0.025`, `cy ∈ [0.045, 0.092]`,
+                        //      `ax <= 0.020`) — completely hidden when closed, and gives a smooth
+                        //      continuous mucosa canal wall with ZERO vanilla-skin bleedthrough when
+                        //      the labia spread open!
+                        let canal_vert_cnt = vmsk_raw.map_or(0usize, |raw| {
+                            let c0 = raw.get(i0).copied().is_some_and(|b| (b & VMSK_VAGINA_CANAL) != 0) as usize;
+                            let c1 = raw.get(i1).copied().is_some_and(|b| (b & VMSK_VAGINA_CANAL) != 0) as usize;
+                            let c2 = raw.get(i2).copied().is_some_and(|b| (b & VMSK_VAGINA_CANAL) != 0) as usize;
+                            c0 + c1 + c2
+                        });
+                        let in_explicit_canal = canal_vert_cnt >= 2
+                            && cz > geo_z_min + 0.025
                             && cy >= geo_y_min + 0.045
-                            && cy <= geo_y_min + 0.088;
+                            && cy <= geo_y_min + 0.092;
+                        let in_internal_canal = in_explicit_canal
+                            || (cz > geo_z_min + 0.055
+                                && cy >= geo_y_min + 0.045
+                                && cy <= geo_y_min + 0.088);
                         let in_rear_anus = !in_internal_canal && cy > geo_y_min + 0.088;
                         if in_internal_canal {
-                            if ax > 0.022 {
+                            let max_ax = if in_explicit_canal { 0.020 } else { 0.022 };
+                            if ax > max_ax {
                                 continue;
                             }
                         } else {
@@ -3248,5 +3292,50 @@ mod tests {
             uv[0] < 0.50 && uv[1] < 0.10,
             "query on waist must hit clean skin (u~0.41, v~0.03), NOT zone=10 skirt UV {uv:?}"
         );
+    }
+
+    #[test]
+    fn canal_wall_triangles_stay_vam_detail_while_outer_labia_stays_vanilla() {
+        // Synthetic geograft with geo_z_min = -0.140, geo_y_min = -0.060, geo_x_mid = 0.0:
+        // - Tri 0: Bounds anchor (pubis/crotch floor, flag=true, raw=LABIA_MINORA) -> exterior, stays vanilla!
+        // - Tri 1: Vaginal canal introitus wall at x=+10mm, y=+0.005 (geo_y_min+0.065), z=-0.100 (geo_z_min+0.040),
+        //          raw=VAGINA_CANAL (1<<9) -> MUST stay VaM detail (eliminates vanilla bleedthrough in canal!).
+        // - Tri 2: Outer labia minora lip at x=+8mm, y=+0.005, z=-0.100, raw=LABIA_MINORA (1<<7)
+        //          -> exceeds 1.2mm exterior gate, MUST stay vanilla!
+        let pos = vec![
+            // Tri 0: floor/pubis bounds anchor
+            [0.015, -0.060, -0.140],
+            [0.015, -0.055, -0.080],
+            [0.018, -0.055, -0.140],
+            // Tri 1: explicit VAGINA_CANAL wall (x=10mm, z=-0.100 = geo_z_min + 0.040)
+            [0.009, 0.004, -0.100],
+            [0.011, 0.006, -0.100],
+            [0.010, 0.005, -0.095],
+            // Tri 2: outer LABIA_MINORA at x=8mm (not canal!)
+            [0.007, 0.004, -0.100],
+            [0.009, 0.006, -0.100],
+            [0.008, 0.005, -0.095],
+        ];
+        let idx = vec![0u32, 1, 2, 3, 4, 5, 6, 7, 8];
+        let gflags = vec![true; 9];
+        let vmsk_raw = vec![
+            1 << 7, 1 << 7, 1 << 7, // Tri 0: LABIA_MINORA
+            1 << 9, 1 << 9, 1 << 9, // Tri 1: VAGINA_CANAL
+            1 << 7, 1 << 7, 1 << 7, // Tri 2: LABIA_MINORA
+        ];
+        let (flags, src) = partition_detail_triangles_with_raw_masks(
+            &pos,
+            &idx,
+            &[],
+            &[],
+            &[],
+            Some(&gflags),
+            Some(&vmsk_raw),
+            [0.0, 0.0, 0.0],
+        );
+        assert_eq!(src, "masks_bin");
+        assert!(!flags[0], "pubis/floor anchor must stay vanilla");
+        assert!(flags[1], "explicit VAGINA_CANAL introitus wall must stay VaM detail");
+        assert!(!flags[2], "outer LABIA_MINORA lip at 8mm must stay vanilla");
     }
 }
