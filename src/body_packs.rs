@@ -3839,6 +3839,7 @@ struct HostPatch {
     model: usize,
     orig_geom_count: u16,
     installed_header: u64,
+    vb_fingerprint_off: usize,
     installed_vb_head: [u8; 64],
 }
 
@@ -3850,7 +3851,8 @@ impl HostPatch {
         if hdr != self.installed_header {
             return false;
         }
-        let Some(head) = try_read::<[u8; 64]>(self.vb_cpu) else {
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
+        let Some(head) = try_read::<[u8; 64]>(fp_addr) else {
             return false;
         };
         head == self.installed_vb_head
@@ -3859,11 +3861,12 @@ impl HostPatch {
     /// [`Self::live`] with plain reads, for while the outfit is unchanged (the drawables holding
     /// these buffers are the ones the ped wears).
     fn live_plain(&self) -> bool {
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
         plausible(self.meshlet_data)
             && plausible(self.vb_cpu)
             && unsafe {
                 core::ptr::read_unaligned((self.meshlet_data + nm::MD_HEADER) as *const u64) == self.installed_header
-                    && core::ptr::read_unaligned(self.vb_cpu as *const [u8; 64]) == self.installed_vb_head
+                    && core::ptr::read_unaligned(fp_addr as *const [u8; 64]) == self.installed_vb_head
             }
     }
 
@@ -4029,6 +4032,12 @@ struct BuiltPart {
     /// shader groups between a legs donor and a redundant garment host via `pack_sg_overrides`.
     vanilla_sg_donor_ci: Option<usize>,
     seam_splits: usize,
+    /// Bind-pose reference positions/normals, soft-tissue region bitmasks, and triangle indices
+    /// exposed via the VIper Bus `mr_get_body_surface` contract (`MrBodySurfaceDesc`).
+    soft_pos_bind: Vec<[f32; 3]>,
+    soft_nrm_bind: Vec<[f32; 3]>,
+    soft_region_mask: Vec<u8>,
+    soft_tri_indices: Vec<u32>,
 }
 
 impl BuiltPart {
@@ -4052,6 +4061,10 @@ impl BuiltPart {
             is_vanilla_skin: self.is_vanilla_skin,
             vanilla_sg_donor_ci: self.vanilla_sg_donor_ci,
             seam_splits: self.seam_splits,
+            soft_pos_bind: self.soft_pos_bind.clone(),
+            soft_nrm_bind: self.soft_nrm_bind.clone(),
+            soft_region_mask: self.soft_region_mask.clone(),
+            soft_tri_indices: self.soft_tri_indices.clone(),
         }
     }
 }
@@ -4072,6 +4085,8 @@ struct LoadedPackAssets {
     asset: GlbAsset,
     /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
     vmsk_genitalia: Option<Vec<bool>>,
+    /// Optional raw `u16` per-vertex `masks.bin` (`VMSK` v1) region bitmask for soft-tissue classification.
+    vmsk_raw_bits: Option<Vec<u16>>,
     /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
     /// and re-upload live in-game without restarting.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
@@ -4502,6 +4517,8 @@ impl PedPackSwap {
     /// reverts the NEW `CPedRenderData`'s cached `pmaps` from `merged_u16` back to `orig_u16` so
     /// the subsequent reapply finds `pmaps=1/1`!
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
+        // Clear published soft-body surface under the seqlock FIRST before freeing any GPU buffers!
+        crate::soft_surface::clear_surface(self.ped_addr);
         let was_live = self.is_live();
         if self.used_ped_tex_hooks {
             ped_tex::set_alt_suppress(0, &[]);
@@ -6855,6 +6872,31 @@ fn install_pack_on_ped(
                 continue;
             }
             let order_len = order.len();
+            let pelvis_pos = pelvis_bi
+                .and_then(|bi| binds.get(bi as usize).copied().flatten())
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let full_soft_masks = crate::soft_surface::classify_soft_regions(
+                &pos_bind,
+                &wsorted,
+                &asset.joint_names,
+                (!was_simplified)
+                    .then(|| loaded.vmsk_raw_bits.as_deref())
+                    .flatten(),
+                pelvis_pos,
+            );
+            let soft_pos_bind: Vec<[f32; 3]> = order
+                .iter()
+                .map(|i| pos_bind.get(*i as usize).copied().unwrap_or([0.0; 3]))
+                .collect();
+            let soft_nrm_bind: Vec<[f32; 3]> = order
+                .iter()
+                .map(|i| nvs.get(*i as usize).copied().unwrap_or([0.0, 0.0, 1.0]))
+                .collect();
+            let soft_region_mask: Vec<u8> = order
+                .iter()
+                .map(|i| full_soft_masks.get(*i as usize).copied().unwrap_or(0))
+                .collect();
+            let soft_tri_indices = packed.indices;
             built_parts.push(BuiltPart {
                 ci,
                 order_len,
@@ -6876,6 +6918,10 @@ fn install_pack_on_ped(
                     None
                 },
                 seam_splits,
+                soft_pos_bind,
+                soft_nrm_bind,
+                soft_region_mask,
+                soft_tri_indices,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -6988,9 +7034,12 @@ fn install_pack_on_ped(
         }
         let vcl_count = try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0);
         let orig_geom_count = try_read::<u16>(cand.model + nm::MODEL_GEOM_COUNT).unwrap_or(0);
+        let vb_fingerprint_off =
+            crate::soft_surface::choose_vb_fingerprint_offset(&b.vb.channel_offsets, b.vb.bytes.len());
         let mut installed_vb_head = [0u8; 64];
-        let head_n = b.vb.bytes.len().min(64);
-        installed_vb_head[..head_n].copy_from_slice(&b.vb.bytes[..head_n]);
+        let head_n = b.vb.bytes.len().saturating_sub(vb_fingerprint_off).min(64);
+        installed_vb_head[..head_n]
+            .copy_from_slice(&b.vb.bytes[vb_fingerprint_off..vb_fingerprint_off + head_n]);
 
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
@@ -7057,6 +7106,7 @@ fn install_pack_on_ped(
                 model: cand.model,
                 orig_geom_count,
                 installed_header: b.md_hdr,
+                vb_fingerprint_off,
                 installed_vb_head,
             };
             unsafe {
@@ -7927,6 +7977,44 @@ fn install_pack_on_ped(
         flush.pieces_remade,
         split_diag.join(", "),
     );
+
+    // Publish per-part soft-body surface descriptors via the seqlock-protected VIper Bus contract.
+    {
+        let is_discrete = if flush.primary_path == sga_flush::FlushPath::UnifiedMemory { 0u8 } else { 1u8 };
+        let mut soft_parts: Vec<crate::soft_surface::SoftPartBacking> =
+            Vec::with_capacity(built_parts.len());
+        for b in &built_parts {
+            let cand = &cands[b.ci];
+            let (vb_sga, vb_cpu, geom_addr) = if let Some(cloned) =
+                cloned_drws.iter().find(|c| c.comp_idx == cand.idx)
+            {
+                let cpu = try_read::<usize>(cloned.new_vb_sga + nm::VB_GPU_ADDR).unwrap_or(0);
+                (cloned.new_vb_sga, cpu, cloned._geom.as_ptr())
+            } else {
+                (cand.gd.vb, cand.gd.vb_gpu_addr, cand.gd.geom)
+            };
+            let (vb_lo, vb_scale) = crate::soft_surface::extract_vb_quantization(&b.vb.bytes);
+            soft_parts.push(crate::soft_surface::SoftPartBacking {
+                comp_idx: cand.idx as u32,
+                vb_sga,
+                vb_cpu,
+                vb_bytes_len: b.vb.bytes.len(),
+                geom_addr,
+                pos_off: b.vb.channel_offsets[0] as usize,
+                nrm_off: b.vb.channel_offsets[4] as usize,
+                vert_count: b.vb.vert_count,
+                axes: [2, 1, 0],
+                vb_lo,
+                vb_scale,
+                is_discrete,
+                pos_bind: b.soft_pos_bind.clone(),
+                nrm_bind: b.soft_nrm_bind.clone(),
+                region_mask: b.soft_region_mask.clone(),
+                tri_indices: b.soft_tri_indices.clone(),
+            });
+        }
+        let _ = crate::soft_surface::publish_surface(ped_addr, soft_parts);
+    }
 
     if reused_sga_count > 0 || was_fast_cache_hit {
         viper::log!(
@@ -9615,6 +9703,7 @@ pub struct BodyPackManager {
     debug_hud_shown: bool,
     scanned_once: bool,
     last_tick_ms: u64,
+    pending_bus_events: Vec<(usize, bool)>,
 }
 
 impl BodyPackManager {
@@ -9629,6 +9718,7 @@ impl BodyPackManager {
             debug_hud_shown: false,
             scanned_once: false,
             last_tick_ms: 0,
+            pending_bus_events: Vec::new(),
         }
     }
 
@@ -9646,7 +9736,9 @@ impl BodyPackManager {
         viper::log!("body_packs: skin_mode -> {}", mode.label());
         for slot in self.slots.iter_mut().flatten() {
             if let Some(mut swap) = slot.swap.take() {
+                let ped_addr = swap.ped_addr;
                 swap.restore_for_ped(None);
+                self.pending_bus_events.push((ped_addr, false));
             }
             slot.watchdog.last_sig = 0;
             slot.watchdog.consecutive_failures = 0;
@@ -9669,7 +9761,9 @@ impl BodyPackManager {
         viper::log!("body_packs: wear_vanilla_clothing -> {}", if enabled { "ON" } else { "OFF" });
         for slot in self.slots.iter_mut().flatten() {
             if let Some(mut swap) = slot.swap.take() {
+                let ped_addr = swap.ped_addr;
                 swap.restore_for_ped(None);
+                self.pending_bus_events.push((ped_addr, false));
             }
             slot.watchdog.last_sig = 0;
             slot.watchdog.consecutive_failures = 0;
@@ -10137,12 +10231,17 @@ impl BodyPackManager {
             solid(&format!("mr_bp_{}_nz", pack.folder_name), ZERO_MASK_RGBA),
         ];
 
-        let vmsk_genitalia = {
+        let (vmsk_genitalia, vmsk_raw_bits) = {
             let dir_u16 = dir_to_u16_with_slash(&pack.source_dir);
             let mask_path = WidePath::join(&[&dir_u16], "masks.bin");
-            viper_rt::sys::read_file(&mask_path, 4 * 1024 * 1024).and_then(|bytes| {
-                crate::vanilla_skin::parse_vmsk_genitalia_flags(&bytes, asset.positions.len())
-            })
+            if let Some(bytes) = viper_rt::sys::read_file(&mask_path, 4 * 1024 * 1024) {
+                (
+                    crate::vanilla_skin::parse_vmsk_genitalia_flags(&bytes, asset.positions.len()),
+                    crate::soft_surface::parse_vmsk_raw_bits(&bytes, asset.positions.len()),
+                )
+            } else {
+                (None, None)
+            }
         };
         if let Some(ref gf) = vmsk_genitalia {
             let cnt = gf.iter().filter(|&&b| b).count();
@@ -10157,6 +10256,7 @@ impl BodyPackManager {
             folder_name: pack.folder_name,
             asset,
             vmsk_genitalia,
+            vmsk_raw_bits,
             raw_diffuse_srgb,
             diffuse_gen: 0,
             raw_spec_rgba,
@@ -10234,6 +10334,10 @@ impl BodyPackManager {
                     // reapply 100 ms later!
                     let post_sig = read_worn_body_signature(&ped);
                     slot_rec.watchdog.note_success(post_sig, false);
+                    let _ = g.emit(
+                        "mr:body_pack_changed",
+                        viper::Args::new().with(sw.ped_addr as i64).with(true),
+                    );
                     slot_rec.swap = Some(sw);
                 }
                 Err(why) => {
@@ -10282,7 +10386,9 @@ impl BodyPackManager {
     pub fn clear_slot(&mut self, target: TargetSlot) {
         if let Some(mut prev) = self.slots[target.index()].take() {
             if let Some(mut sw) = prev.swap.take() {
+                let ped_addr = sw.ped_addr;
                 sw.restore_if_live();
+                self.pending_bus_events.push((ped_addr, false));
             }
         }
     }
@@ -10354,6 +10460,12 @@ impl BodyPackManager {
 
     /// Per-frame 100 ms throttled texture/watchdog + native crash-free debug HUD tick.
     pub fn tick(&mut self, g: &Game<'_>) {
+        for (ped_addr, active) in self.pending_bus_events.drain(..) {
+            let _ = g.emit(
+                "mr:body_pack_changed",
+                viper::Args::new().with(ped_addr as i64).with(active),
+            );
+        }
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
@@ -10428,8 +10540,13 @@ impl BodyPackManager {
                     let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
                     let was_reapply = swap_present || slot.watchdog.last_sig != 0;
                     let reusable_sga = if let Some(mut old) = slot.swap.take() {
+                        let old_ped = old.ped_addr;
                         let pool = old.take_reusable_sga();
                         old.restore_for_ped(Some(&ped));
+                        let _ = g.emit(
+                            "mr:body_pack_changed",
+                            viper::Args::new().with(old_ped as i64).with(false),
+                        );
                         pool
                     } else {
                         None
@@ -10439,6 +10556,10 @@ impl BodyPackManager {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
                             slot.watchdog.note_success(post_sig, was_reapply);
+                            let _ = g.emit(
+                                "mr:body_pack_changed",
+                                viper::Args::new().with(fresh.ped_addr as i64).with(true),
+                            );
                             slot.swap = Some(fresh);
                             if was_reapply {
                                 viper::log!(

@@ -72,6 +72,7 @@ mod sga_flush;
 mod shader_dump;
 mod shader_restore;
 mod skin_probe;
+pub mod soft_surface;
 mod soldiers;
 #[allow(dead_code)]
 mod studio_mouse;
@@ -105,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.65";
+pub const MOD_VERSION: &str = "0.4.3-beta.66";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2906,6 +2907,27 @@ pub fn register(m: &mut Mod) {
         viper::native_mesh::probe_ped(g, &me);
         g.notify(&TR.t("notify.probe_written"))
     });
+
+    m.export(
+        "mr_get_body_surface",
+        "ped_addr -> (abi_ver, desc_ptr): live MrBodySurfaceDesc seqlock pointer for soft-body physics",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let (abi_ver, desc_ptr) = soft_surface::get_surface_for_ped(ped_addr);
+            Ok(viper::Args::new().with(abi_ver).with(desc_ptr))
+        },
+    );
+
+    m.export(
+        "mr_flush_soft_surface",
+        "ped_addr, part_mask -> (ok): in-place GPU vertex buffer refresh after soft-body vertex writes",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let part_mask = args.int(1).unwrap_or(0);
+            let ok = soft_surface::flush_soft_surface(ped_addr, part_mask);
+            Ok(viper::Args::new().with(ok))
+        },
+    );
 
     register_character_swap_actions(m, &shared);
 }

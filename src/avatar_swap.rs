@@ -1032,6 +1032,7 @@ struct HostPatch {
     model: usize,
     orig_geom_count: u16,
     installed_header: u64,
+    vb_fingerprint_off: usize,
     installed_vb_head: [u8; 64],
     /// Meshlet headers `(meshlet_data, original header)` of the host LOD-0's other models
     /// (`models[1..]`), whose meshlet count we zeroed so the original garment's leftover pieces
@@ -1041,8 +1042,9 @@ struct HostPatch {
 
 impl HostPatch {
     fn live(&self) -> bool {
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
         if !crate::live_ptrs::is_readable(self.meshlet_data + nm::MD_HEADER, 8)
-            || !crate::live_ptrs::is_readable(self.vb_cpu, 64)
+            || !crate::live_ptrs::is_readable(fp_addr, 64)
         {
             return false;
         }
@@ -1050,7 +1052,7 @@ impl HostPatch {
         if hdr != self.installed_header {
             return false;
         }
-        let head = unsafe { rd::<[u8; 64]>(self.vb_cpu) };
+        let head = unsafe { rd::<[u8; 64]>(fp_addr) };
         head == self.installed_vb_head
     }
 
@@ -1060,7 +1062,8 @@ impl HostPatch {
         if !plausible(self.meshlet_data) || !plausible(self.vb_cpu) {
             return false;
         }
-        unsafe { rd::<u64>(self.meshlet_data + nm::MD_HEADER) == self.installed_header && rd::<[u8; 64]>(self.vb_cpu) == self.installed_vb_head }
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
+        unsafe { rd::<u64>(self.meshlet_data + nm::MD_HEADER) == self.installed_header && rd::<[u8; 64]>(fp_addr) == self.installed_vb_head }
     }
 
     fn restore(&self) {
@@ -3588,9 +3591,12 @@ impl EnhancedAvatarSwap {
             } else {
                 0
             };
+            let vb_fingerprint_off =
+                crate::soft_surface::choose_vb_fingerprint_offset(&b.vb.channel_offsets, b.vb.bytes.len());
             let mut installed_vb_head = [0u8; 64];
-            let head_n = b.vb.bytes.len().min(64);
-            installed_vb_head[..head_n].copy_from_slice(&b.vb.bytes[..head_n]);
+            let head_n = b.vb.bytes.len().saturating_sub(vb_fingerprint_off).min(64);
+            installed_vb_head[..head_n]
+                .copy_from_slice(&b.vb.bytes[vb_fingerprint_off..vb_fingerprint_off + head_n]);
 
             let patch = HostPatch {
                 vb_cpu: cand.gd.vb_gpu_addr,
@@ -3608,6 +3614,7 @@ impl EnhancedAvatarSwap {
                 model: cand.model,
                 orig_geom_count,
                 installed_header: b.md_hdr,
+                vb_fingerprint_off,
                 installed_vb_head,
                 extra_md_kills: Vec::new(),
             };
