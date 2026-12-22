@@ -137,6 +137,33 @@ unsafe impl Sync for BackingCell {}
 
 static SURFACE_BACKING: BackingCell = BackingCell(UnsafeCell::new(Vec::new()));
 
+/// Formats a compact per-part region-mask summary for diagnostics logging on install.
+pub fn summarize_regions(parts: &[SoftPartBacking]) -> String {
+    use alloc::format;
+    let mut segs: Vec<String> = Vec::with_capacity(parts.len());
+    for p in parts {
+        let mut canal = 0usize;
+        let mut minora = 0usize;
+        let mut majora = 0usize;
+        let mut anus = 0usize;
+        let mut breast = 0usize;
+        let mut glute = 0usize;
+        for &m in &p.region_mask {
+            if (m & REGION_VAGINA_CANAL) != 0 { canal += 1; }
+            if (m & REGION_LABIA_MINORA) != 0 { minora += 1; }
+            if (m & REGION_LABIA_MAJORA) != 0 { majora += 1; }
+            if (m & REGION_ANUS) != 0 { anus += 1; }
+            if (m & (REGION_BREAST_L | REGION_BREAST_R)) != 0 { breast += 1; }
+            if (m & (REGION_GLUTE_L | REGION_GLUTE_R)) != 0 { glute += 1; }
+        }
+        segs.push(format!(
+            "comp[{}](v={},disc={},canal={},minora={},majora={},anus={},breast={},glute={})",
+            p.comp_idx, p.vert_count, p.is_discrete, canal, minora, majora, anus, breast, glute
+        ));
+    }
+    segs.join(" ")
+}
+
 /// Publishes a live body pack's per-part soft-body surface descriptors under the seqlock.
 /// Returns the stable pointer to `MrBodySurfaceDesc`.
 pub fn publish_surface(ped_addr: usize, mut parts: Vec<SoftPartBacking>) -> usize {

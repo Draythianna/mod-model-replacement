@@ -1833,12 +1833,18 @@ mod win64 {
         out
     }
 
-    /// In-place-only SGA range refresh (Layer 1 / Layer 2) for live per-frame facial morph updates:
-    /// NEVER reallocates the GPU buffer or rewrites bindless SRVs (Layer 3 `gbuf_create_resource`).
-    /// Returns `true` if in-place refresh succeeded (UnifiedMemory/LARP), or `false` on discrete
-    /// VRAM (`gbuf_pieces`) GPUs where the caller should use double-buffered `create_sga_buffer_like`
-    /// + atomic `GEOM_VB` swap + `deferred_delete_sga_buffer`.
-    pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize) -> bool {
+    /// In-place / staging-copy SGA flush (Layer 1 / Layer 2 / Layer 4 `SGA_IMAGE_MAP`) for live
+    /// per-frame facial morph & soft-body updates: NEVER reallocates the GPU buffer or rewrites
+    /// bindless SRVs (Layer 3 `gbuf_create_resource`).
+    ///
+    /// For `d3d_res != 0` buffers (such as custom `sga::CreateBuffer` VBs in `ClonedHostDrawable`),
+    /// always invokes `SGA_IMAGE_MAP` (`0x145121690`) -> Case-0 (in-place) / Case-1 (staging
+    /// `memcpy(mapped_ptr, cpu_ptr, copy_len)`) -> `SGA_IMAGE_UNMAP` (`0x144E8ABE0`) as proven
+    /// required by `charedit.asi` (`n129` at `0x18010f2d0`) so CPU writes reach D3D12 VRAM!
+    pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize, label: &str) -> bool {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static FIRST_SOFT_FLUSH_LOGGED: AtomicBool = AtomicBool::new(false);
+
         if !plausible(sga_buf) || !crate::live_ptrs::is_readable(sga_buf, 0x40) {
             return false;
         }
@@ -1849,10 +1855,46 @@ mod win64 {
         let cpu_ptr = core::ptr::read_unaligned((sga_buf + SGA_BUF_CPU_PTR) as *const usize);
         let d3d_res = core::ptr::read_unaligned((sga_buf + SGA_BUF_D3D_RES) as *const usize);
         let total_bytes = (elem_count as u64).saturating_mul(eff_stride as u64);
-        if plausible(cpu_ptr) && total_bytes > 0 {
-            return try_host_range_refresh(cpu_ptr, total_bytes as usize, d3d_res).is_some();
+        if !plausible(cpu_ptr) || total_bytes == 0 {
+            return false;
         }
-        false
+
+        let range_ok = try_host_range_refresh(cpu_ptr, total_bytes as usize, d3d_res).is_some();
+        let base = hooks::game_base();
+        let win_a = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_A).unwrap_or(0) } else { 0 };
+        let win_size = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_SIZE).unwrap_or(0) } else { 0 };
+        let need_sga_map = plausible(base)
+            && (d3d_res != 0
+                || (!range_ok && should_use_sga_map_lock(d3d_res, cpu_ptr, total_bytes, win_a, win_size)));
+
+        let mut map_ok = false;
+        let mut map_ptr = 0usize;
+        let mut map_copied = 0u32;
+        if need_sga_map {
+            let mut arg = CallSgaMapArg {
+                map_addr: base + SGA_IMAGE_MAP_RVA,
+                unmap_addr: base + SGA_IMAGE_UNMAP_RVA,
+                sga_buf,
+                cpu_ptr,
+                total_bytes: total_bytes as usize,
+                out_mapped_ptr: 0,
+                out_copied: 0,
+            };
+            if call_guarded(thunk_sga_map_unlock, &mut arg as *mut _ as *mut c_void) == Some(1) {
+                map_ok = true;
+                map_ptr = arg.out_mapped_ptr;
+                map_copied = arg.out_copied;
+            }
+        }
+
+        if label == "mr_soft_surface_flush"
+            && !FIRST_SOFT_FLUSH_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            viper::log!(
+                "soft_surface: first flush buf={sga_buf:#x} cpu={cpu_ptr:#x} d3d={d3d_res:#x} len={total_bytes} range={range_ok} sga_map={map_ok}(ptr={map_ptr:#x},cp={map_copied})"
+            );
+        }
+        map_ok || range_ok
     }
 }
 
@@ -1868,8 +1910,8 @@ pub unsafe fn flush_sga_buffer(sga_buf: usize, label: &str) -> FlushOutcome {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize) -> bool {
-    win64::flush_sga_buffer_inplace_only(sga_buf)
+pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize, label: &str) -> bool {
+    win64::flush_sga_buffer_inplace_only(sga_buf, label)
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -1878,7 +1920,7 @@ pub unsafe fn flush_sga_buffer(_sga_buf: usize, _label: &str) -> FlushOutcome {
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-pub unsafe fn flush_sga_buffer_inplace_only(_sga_buf: usize) -> bool {
+pub unsafe fn flush_sga_buffer_inplace_only(_sga_buf: usize, _label: &str) -> bool {
     true
 }
 
@@ -2153,11 +2195,10 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
     out
 }
 
-/// Flushes every `(sga_buf, kind)` in `bufs` and returns a [`FlushSummary`].
-/// Flushes one SGA buffer in-place without reallocation or log spam (used by live facial morph updates).
-/// Returns `true` if in-place refresh succeeded (UnifiedMemory/LARP), `false` on discrete VRAM (`gbuf_pieces`).
-pub fn flush_buffer_quiet(buf: usize, _label: &str) -> bool {
-    unsafe { flush_sga_buffer_inplace_only(buf) }
+/// Flushes one SGA buffer in-place or via `SGA_IMAGE_MAP` staging copy without reallocation
+/// (used by live facial morph & soft-body updates).
+pub fn flush_buffer_quiet(buf: usize, label: &str) -> bool {
+    unsafe { flush_sga_buffer_inplace_only(buf, label) }
 }
 
 pub fn flush_buffers(bufs: &[(usize, &str)], phase: &str) -> FlushSummary {

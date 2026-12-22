@@ -7980,7 +7980,6 @@ fn install_pack_on_ped(
 
     // Publish per-part soft-body surface descriptors via the seqlock-protected VIper Bus contract.
     {
-        let is_discrete = if flush.primary_path == sga_flush::FlushPath::UnifiedMemory { 0u8 } else { 1u8 };
         let mut soft_parts: Vec<crate::soft_surface::SoftPartBacking> =
             Vec::with_capacity(built_parts.len());
         for b in &built_parts {
@@ -7992,6 +7991,18 @@ fn install_pack_on_ped(
                 (cloned.new_vb_sga, cpu, cloned._geom.as_ptr())
             } else {
                 (cand.gd.vb, cand.gd.vb_gpu_addr, cand.gd.geom)
+            };
+            let d3d_res = if plausible(vb_sga) {
+                try_read::<usize>(vb_sga + nm::SGA_BUF_D3D_RES).unwrap_or(0)
+            } else {
+                0
+            };
+            let is_discrete = if d3d_res != 0
+                || flush.primary_path != sga_flush::FlushPath::UnifiedMemory
+            {
+                1u8
+            } else {
+                0u8
             };
             let (vb_lo, vb_scale) = crate::soft_surface::extract_vb_quantization(&b.vb.bytes);
             soft_parts.push(crate::soft_surface::SoftPartBacking {
@@ -8013,6 +8024,8 @@ fn install_pack_on_ped(
                 tri_indices: b.soft_tri_indices.clone(),
             });
         }
+        let region_summary = crate::soft_surface::summarize_regions(&soft_parts);
+        viper::log!("soft_surface: published ped={ped_addr:#x} {region_summary}");
         let _ = crate::soft_surface::publish_surface(ped_addr, soft_parts);
     }
 
