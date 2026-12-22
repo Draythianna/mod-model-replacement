@@ -4608,7 +4608,13 @@ impl PedPackSwap {
                     reverted.0,
                     reverted.1,
                 );
-                let _ = sga_flush::flush_buffers(&revert_flush, "body_pack_restore_remap_revert");
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Mutating its internal `gbuf_pieces` resource
+                // in-place causes RAGE9's deferred-delete worker (`+0x53faebf -> +0x866e36 -> +0x3bf4`)
+                // to assert (`0x80000003`) when the buffer is later replaced or destroyed!
+                for &(buf, _) in &revert_flush {
+                    let _ = sga_flush::flush_buffer_quiet(buf, "body_pack_restore_remap_revert");
+                }
             }
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
@@ -9390,7 +9396,27 @@ fn tick_swap_textures(
         }
         if !remap_flush.is_empty() {
             swap.skin_sync_wrote = true;
-            let _ = sga_flush::flush_buffers(&remap_flush, "body_pack_remap_resync");
+            // Use native `sga::CreateBuffer` replacement (or in-place-only quiet refresh) — NEVER
+            // Layer 3 `gbuf_create_resource` (`remade=true`) on a game-owned `RD_SKIN_REMAP_BUF`!
+            for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+                let replaced = unsafe {
+                    install_native_skin_remap_buffer(
+                        dh,
+                        rdp,
+                        &mut swap.gpu_skin_u16_backup,
+                        &mut swap.saved_skin_remap_bufs,
+                    )
+                };
+                if let Some((orig_a8, new_a8, byte_len)) = replaced {
+                    viper::log!(
+                        "sga_flush[body_pack_remap_resync_native] rd={rdp:#x} orig={orig_a8:#x} -> new={new_a8:#x} len={byte_len}"
+                    );
+                } else {
+                    for &(buf, _) in &remap_flush {
+                        let _ = sga_flush::flush_buffer_quiet(buf, "body_pack_remap_resync");
+                    }
+                }
+            }
         }
     }
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);

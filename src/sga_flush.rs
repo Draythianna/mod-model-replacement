@@ -286,6 +286,53 @@ pub const fn should_use_direct_fill0(d3d_res: usize) -> bool {
 /// Unlike Layer 1 (`larp_refresh`, which returns a boolean indicating whether a tracked VRAM piece
 /// matched), Layer 2 (`0x009B_1CC0`) returns `void` — so on Vodka it silently reports success even
 /// if the dynamic `u16` `RD_SKIN_REMAP_BUF` (~4 KiB) is not in `vertexCopy`'s streamed piece table.
+/// 128-entry lock-free dedup ring for `deferred_delete_sga_buffer` so our mod can mathematically
+/// NEVER queue the same `sgaBuffer*` into RAGE9's deferred-delete ring (`0x1400F9E50`) twice
+/// (which triggers `0x80000003` at `+0x3bf4 <- +0x866e36/+0x866ea7 <- +0x53fb3f7 <- +0x53faebf`).
+/// Recycled addresses returned by `create_sga_buffer_like` / `create_skin_remap_sga_buffer` clear
+/// their old slot via [`unmark_deferred_deleted_sga`] so freshly allocated buffers can be freed later.
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const DEL_DEDUP_CAP: usize = 128;
+static DEL_DEDUP_RING: [AtomicUsize; DEL_DEDUP_CAP] =
+    [const { AtomicUsize::new(0) }; DEL_DEDUP_CAP];
+static DEL_DEDUP_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn claim_deferred_delete_once(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    for slot in &DEL_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            return false;
+        }
+    }
+    let idx = DEL_DEDUP_NEXT.fetch_add(1, Ordering::Relaxed) % DEL_DEDUP_CAP;
+    DEL_DEDUP_RING[idx].store(ptr, Ordering::Release);
+    true
+}
+
+#[inline]
+pub(crate) fn unmark_deferred_deleted_sga(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    for slot in &DEL_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            let _ = slot.compare_exchange(ptr, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_deferred_delete_dedup() {
+    for slot in &DEL_DEDUP_RING {
+        slot.store(0, Ordering::Relaxed);
+    }
+    DEL_DEDUP_NEXT.store(0, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn needs_authoritative_skin_remap_flush(label: &str, path: FlushPath) -> bool {
     label.contains("skin_remap") && path == FlushPath::DirectFill0
@@ -1445,6 +1492,7 @@ mod win64 {
             let _ = deferred_delete_sga_buffer(buf);
             return None;
         }
+        super::unmark_deferred_deleted_sga(buf);
         Some(buf)
     }
 
@@ -1479,6 +1527,7 @@ mod win64 {
             );
             return None;
         }
+        super::unmark_deferred_deleted_sga(buf);
         Some(buf)
     }
 
@@ -1617,6 +1666,9 @@ mod win64 {
 
     pub unsafe fn deferred_delete_sga_buffer(sga_buf: usize) -> bool {
         if !plausible(sga_buf) {
+            return false;
+        }
+        if !super::claim_deferred_delete_once(sga_buf) {
             return false;
         }
         let base = hooks::game_base();
@@ -2372,6 +2424,13 @@ mod tests {
         };
         assert_eq!(del.ptr, 0x1234_5678);
         assert_eq!(del.kind, 1);
+
+        reset_deferred_delete_dedup();
+        assert!(claim_deferred_delete_once(0x1381_8ce50));
+        assert!(!claim_deferred_delete_once(0x1381_8ce50), "double-delete must be blocked");
+        unmark_deferred_deleted_sga(0x1381_8ce50);
+        assert!(claim_deferred_delete_once(0x1381_8ce50), "recycled address must be deletable again");
+        reset_deferred_delete_dedup();
     }
 
     #[test]
