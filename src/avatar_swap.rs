@@ -784,6 +784,108 @@ pub(crate) unsafe fn patch_rd_gpu_skin_remap(
     stats
 }
 
+/// `CPedRenderData` offset for `m_hairLists` (`cc * 16` bytes, freed in `CPedRenderData_CleanupHair`).
+const RD_HAIR_LISTS: usize = 0xE0;
+/// `CPedRenderData` offset for `m_hairAssetNames` (`cc * 16` bytes, freed in `CPedRenderData_CleanupHair`).
+const RD_HAIR_ASSET_NAMES: usize = 0xF8;
+
+/// Returns `true` iff `[addr, addr + len)` lies completely within at least one `(lo, hi)` range.
+#[inline]
+pub(crate) fn addr_in_ranges(addr: usize, len: usize, ranges: &[(usize, usize)]) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    ranges.iter().any(|&(lo, hi)| addr >= lo && end <= hi)
+}
+
+/// Returns `true` iff `[addr, addr + len)` lies completely within at least one `(lo, hi)` range
+/// AND `(addr - lo) % stride == 0`.
+#[inline]
+pub(crate) fn addr_in_aligned_ranges(
+    addr: usize,
+    len: usize,
+    stride: usize,
+    ranges: &[(usize, usize)],
+) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if stride == 0 {
+        return false;
+    }
+    ranges
+        .iter()
+        .any(|&(lo, hi)| addr >= lo && end <= hi && (addr - lo) % stride == 0)
+}
+
+/// Collects the currently live `RD_META_ARRAY` (`*(rdp + 0x10)`) byte ranges `[ma, ma + cc * 16)`
+/// across all live `CPedRenderData` pointers in `live_rds`, excluding any pointer that aliases
+/// `m_hairLists` (`+0xE0`) or `m_hairAssetNames` (`+0xF8`).
+///
+/// Prevents `saved_meta` restore from writing saved 16-byte metadata into a freed `RD_META_ARRAY`
+/// block that `Game_Alloc` has already recycled into the same `cc * 16`-byte size class for
+/// `rd->m_hairLists` or `rd->m_hairAssetNames` (which caused `CPedRenderData_CleanupHair` ->
+/// `Game_Free` `0x80000003` at `+0x3bf4` on `r14=0x40` / `comp[4]`!).
+pub(crate) fn live_rd_meta_ranges(live_rds: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(live_rds.len());
+    for &rdp in live_rds {
+        if !plausible(rdp) || !crate::live_ptrs::is_readable(rdp + nm::RD_META_ARRAY, 8) {
+            continue;
+        }
+        let ma = unsafe { rd::<usize>(rdp + nm::RD_META_ARRAY) };
+        let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+        if cc == 0 || !plausible(ma) {
+            continue;
+        }
+        let hl = if crate::live_ptrs::is_readable(rdp + RD_HAIR_LISTS, 8) {
+            unsafe { rd::<usize>(rdp + RD_HAIR_LISTS) }
+        } else {
+            0
+        };
+        let han = if crate::live_ptrs::is_readable(rdp + RD_HAIR_ASSET_NAMES, 8) {
+            unsafe { rd::<usize>(rdp + RD_HAIR_ASSET_NAMES) }
+        } else {
+            0
+        };
+        if ma == hl || ma == han {
+            continue;
+        }
+        let byte_len = cc * 16;
+        if let Some(end) = ma.checked_add(byte_len) {
+            if crate::live_ptrs::is_readable(ma, byte_len) {
+                out.push((ma, end));
+            }
+        }
+    }
+    out
+}
+
+/// Collects the currently live `RD_COMP_ENTRIES_MAIN` (`+0x30`) and `RD_COMP_ENTRIES` (`+0x48`)
+/// byte ranges across all live `CPedRenderData` pointers in `live_rds`.
+pub(crate) fn live_rd_comp_table_ranges(live_rds: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(live_rds.len() * 2);
+    for &rdp in live_rds {
+        if !plausible(rdp) {
+            continue;
+        }
+        for (table_off, count_off, stride) in [
+            (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
+            (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
+        ] {
+            if crate::live_ptrs::is_readable(rdp + table_off, 8) {
+                let ep = unsafe { rd::<usize>(rdp + table_off) };
+                let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(MAX_PED_COMPONENTS);
+                if n > 0 && plausible(ep) {
+                    if let Some(end) = ep.checked_add(n * stride) {
+                        out.push((ep, end));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Restores all recorded first-touch `u16` writes from [`patch_rd_gpu_skin_remap`] in reverse order.
 pub(crate) unsafe fn restore_gpu_skin_u16_backup(backup: &mut Vec<(usize, u16)>) {
     for (addr, orig_val) in backup.drain(..).rev() {
@@ -5325,38 +5427,30 @@ impl EnhancedAvatarSwap {
                 p.restore();
             }
             if same_rd {
+                let live_rds = render_data_ptrs(self.dh);
+                let meta_ranges = live_rd_meta_ranges(&live_rds);
+                let tables = live_rd_comp_table_ranges(&live_rds);
                 for (dst, orig) in self.saved_meta.drain(..) {
-                    if crate::live_ptrs::is_readable(dst, 16) {
+                    if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges)
+                        && crate::live_ptrs::is_readable(dst, 16)
+                    {
                         unsafe {
                             wr::<[u8; 16]>(dst, orig);
                         }
                     }
                 }
-                // Only into the component tables the render data holds NOW (a table the game grew
-                // since was reallocated; its old copy is freed).
-                let mut tables: Vec<(usize, usize)> = Vec::new();
-                for rdp in render_data_ptrs(self.dh) {
-                    for (table_off, count_off, stride) in [
-                        (RD_COMP_ENTRIES_MAIN, 0x2Cusize, COMP_MAIN_STRIDE),
-                        (nm::RD_COMP_ENTRIES, 0x44usize, nm::COMP_ENTRY_STRIDE),
-                    ] {
-                        if crate::live_ptrs::is_readable(rdp + table_off, 8) {
-                            let ep = unsafe { rd::<usize>(rdp + table_off) };
-                            let n = (unsafe { rd::<u32>(rdp + count_off) } as usize).min(MAX_PED_COMPONENTS);
-                            if plausible(ep) {
-                                tables.push((ep, ep + n * stride));
-                            }
-                        }
-                    }
-                }
                 for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    let in_table = tables.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
-                    if in_table && valid_user_addr(addr) && crate::live_ptrs::is_readable(addr, 1) {
+                    if addr_in_ranges(addr, 1, &tables)
+                        && valid_user_addr(addr)
+                        && crate::live_ptrs::is_readable(addr, 1)
+                    {
                         unsafe { wr::<u8>(addr, orig_f) };
                     }
                 }
                 for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    if crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8) {
+                    if live_rds.contains(&rdp)
+                        && crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8)
+                    {
                         unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
                     }
                 }
@@ -6285,5 +6379,39 @@ mod tests {
             "active count backup MUST be preserved when only remap buffer changed!"
         );
         assert!(u16_backup.is_empty(), "stale remap u16 backup must be cleared");
+    }
+
+    #[test]
+    fn saved_meta_range_guard_blocks_stale_freed_meta_recycled_as_hair_tables() {
+        // Regression for beta.61 / beta.63 / beta.64 `CPedRenderData_CleanupHair` -> `Game_Free`
+        // `0x80000003` at `+0x3bf4` (`+0x866e36` / `+0x866ea7`, `r14=0x40` = `comp[4]`):
+        // When `RD_META_ARRAY` (`cc * 16` bytes) is freed and recycled by `Game_Alloc` into
+        // `rd->m_hairLists` or `rd->m_hairAssetNames` (the exact same `cc * 16`-byte slab),
+        // `saved_meta` restore MUST NOT write `orig` into the old address!
+        use super::{addr_in_aligned_ranges, addr_in_ranges};
+
+        let old_meta_now_hair_asset_names = 0x1_3682_0000usize;
+        let new_live_meta = 0x1_3900_0000usize;
+        let cc = 22usize;
+        let live_meta_ranges = [(new_live_meta, new_live_meta + cc * 16)];
+
+        // Stale `comp[4]` entry from the freed `RD_META_ARRAY` (now `m_hairAssetNames[4]`).
+        let stale_comp4 = old_meta_now_hair_asset_names + 4 * 16;
+        assert!(!addr_in_aligned_ranges(stale_comp4, 16, 16, &live_meta_ranges));
+        assert!(!addr_in_ranges(stale_comp4, 16, &live_meta_ranges));
+
+        // Live `comp[4]` entry inside the current `RD_META_ARRAY` is allowed.
+        let live_comp4 = new_live_meta + 4 * 16;
+        assert!(addr_in_aligned_ranges(live_comp4, 16, 16, &live_meta_ranges));
+
+        // Misaligned pointer or past-end entry inside/adjacent to live `RD_META_ARRAY` is rejected.
+        assert!(!addr_in_aligned_ranges(live_comp4 + 8, 16, 16, &live_meta_ranges));
+        assert!(!addr_in_aligned_ranges(
+            new_live_meta + cc * 16,
+            16,
+            16,
+            &live_meta_ranges
+        ));
+        assert!(!addr_in_aligned_ranges(usize::MAX - 4, 16, 16, &live_meta_ranges));
     }
 }

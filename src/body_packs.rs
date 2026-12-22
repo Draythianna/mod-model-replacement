@@ -36,15 +36,16 @@ use viper_rt::sys::WidePath;
 use crate::avatar_swap::{
     COMP_ENTRY_CLOTH_PTR, COMP_MAIN_STRIDE, DRAWABLE_BOX_MAX, DRAWABLE_BOX_MIN,
     DRAWABLE_CULL_SPHERE, GpuSkinSpec, LenderCandidate, MODEL_AABBS, RD_COMP_ENTRIES_MAIN,
-    RD_HAIR_ACTIVE_MASK, build_glb_fallback_parents, can_apply_own_palette,
-    collect_sg_texture_hashes, compute_expanded_drawable_bounds, compute_expanded_model_aabb,
-    find_exact_palette_maps, force_opaque_rgba8_alpha, grow_rd_active_bones_for_specs,
-    host_buffer_room, inspect_sg_summary, install_native_skin_remap_buffer,
-    is_uncovered_head_palette, layout_compatible, pal_mem_writable_unaligned,
-    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents, revert_rebuilt_rd_palette,
+    RD_HAIR_ACTIVE_MASK, addr_in_aligned_ranges, addr_in_ranges, build_glb_fallback_parents,
+    can_apply_own_palette, collect_sg_texture_hashes, compute_expanded_drawable_bounds,
+    compute_expanded_model_aabb, find_exact_palette_maps, force_opaque_rgba8_alpha,
+    grow_rd_active_bones_for_specs, host_buffer_room, inspect_sg_summary,
+    install_native_skin_remap_buffer, is_uncovered_head_palette, layout_compatible,
+    live_rd_comp_table_ranges, live_rd_meta_ranges, pal_mem_writable_unaligned,
+    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents,
     restore_active_bone_buffers, restore_gpu_skin_u16_backup, restore_gpu_skin_u32_backup,
-    restore_native_skin_remap_buffers, sanitize_ped_meta_entry, select_shader_lender,
-    should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
+    restore_native_skin_remap_buffers, revert_rebuilt_rd_palette, sanitize_ped_meta_entry,
+    select_shader_lender, should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
 };
 use crate::ped_tex;
 use crate::rest_pose::{patch_host_palette_in_place, retarget_limbs_to_gta_bind};
@@ -4522,10 +4523,17 @@ impl PedPackSwap {
             }
         }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
+        let live_rds = if plausible(cur_dh) {
+            render_data_ptrs(cur_dh)
+        } else {
+            Vec::new()
+        };
         let same_rd = self.is_same_render_data(cur_dh);
         if same_rd {
             for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
-                let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+                if live_rds.contains(&rdp) {
+                    let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+                }
             }
         } else {
             self.saved_hair_masks.clear();
@@ -4554,8 +4562,15 @@ impl PedPackSwap {
                 if same_rd {
                     for (pm, orig) in sp.pmaps {
                         if readable(pm, orig.len() * 2) {
-                            for (k, &bi) in orig.iter().enumerate() {
-                                let _ = try_write(pm + k * 2, bi);
+                            let ok_to_revert = sp.merged_u16.is_empty()
+                                || (orig.len() == sp.merged_u16.len()
+                                    && (0..orig.len()).all(|k| {
+                                        try_read::<u16>(pm + k * 2) == Some(sp.merged_u16[k])
+                                    }));
+                            if ok_to_revert {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    let _ = try_write(pm + k * 2, bi);
+                                }
                             }
                         }
                     }
@@ -4639,14 +4654,30 @@ impl PedPackSwap {
                 p.restore();
             }
             if same_rd {
+                // CRITICAL: ONLY restore `saved_meta` / `saved_comp_flags` / `saved_hidden_masks`
+                // into addresses that belong to a CURRENTLY LIVE `CPedRenderData` table!
+                // When RAGE9 resizes or swaps `RD_META_ARRAY` (`cc * 16` bytes) during rapid
+                // clothing previews, `Game_Alloc` immediately recycles the freed `cc * 16` slab
+                // for `rd->m_hairLists` (`+0xE0`) or `rd->m_hairAssetNames` (`+0xF8`). Writing
+                // saved metadata into that stale pointer overwrote `m_hairLists[4].m_handles` /
+                // `m_hairAssetNames[4].m_items` with `comp[4]`'s 16-byte metadata, crashing
+                // `CPedRenderData_CleanupHair` -> `Game_Free` (`0x80000003` at `+0x3bf4`)!
+                let meta_ranges = live_rd_meta_ranges(&live_rds);
+                let table_ranges = live_rd_comp_table_ranges(&live_rds);
                 for (dst, orig) in self.saved_meta.drain(..) {
-                    let _ = try_write(dst, orig);
+                    if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges) {
+                        let _ = try_write(dst, orig);
+                    }
                 }
                 for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    let _ = try_write(addr, orig_f);
+                    if addr_in_ranges(addr, 1, &table_ranges) {
+                        let _ = try_write(addr, orig_f);
+                    }
                 }
                 for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    let _ = try_write(rdp + nm::RD_HIDDEN_MASK, orig_hm);
+                    if live_rds.contains(&rdp) {
+                        let _ = try_write(rdp + nm::RD_HIDDEN_MASK, orig_hm);
+                    }
                 }
             }
             if !self.sga_bufs.is_empty() {
