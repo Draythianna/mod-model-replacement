@@ -416,6 +416,56 @@ pub fn closest_point_barycentric(
 /// 3. Exact `vam2gta6` 2×2 unified atlas `Q3` UV quadrant (`u > 0.505 && v > 0.505`, exclusively
 ///    occupied by the 1,452-vert G2F genitalia geograft; verified against `Q1`/`Q2` presence).
 /// 4. Tight pelvic-crotch anatomical ellipsoid fallback for non-VaM single-material meshes.
+/// Baked default VaM-vs-Vanilla detail mask for standard Genesis 2 Female (`G2F`) `vam2gta6`
+/// body packs (`15311` raw vertices, `27718` raw triangles), hand-painted and verified in-game
+/// via `vam_mask_painter.html` (`1881` mucosal labia minora / clitoris / full vaginal canal
+/// triangles encoded as 88 compact `(start_tri, len)` RLE runs = 352 bytes).
+pub const BAKED_G2F_VAM_VERT_COUNT: usize = 15311;
+pub const BAKED_G2F_VAM_TRI_COUNT: usize = 27718;
+
+const BAKED_G2F_VAM_DETAIL_RUNS: &[(u16, u16)] = &[
+    (25058, 48), (25108, 2), (25112, 2), (25128, 4), (25141, 1), (25172, 6),
+    (25179, 3), (25200, 4), (25214, 1), (25217, 3), (25226, 16), (25244, 2),
+    (25252, 1), (25254, 21), (25277, 74), (25354, 9), (25364, 138), (25503, 1),
+    (25506, 1), (25508, 2), (25512, 2), (25515, 2), (25518, 4), (25523, 19),
+    (25543, 5), (25550, 4), (25555, 3), (25559, 2), (25562, 2), (25566, 1),
+    (25572, 212), (25822, 31), (25854, 38), (25894, 1), (25896, 4), (25902, 40),
+    (25944, 6), (25952, 2), (25955, 3), (25962, 2), (25966, 2), (25970, 1),
+    (25972, 6), (25996, 4), (26002, 11), (26014, 1), (26016, 1), (26020, 21),
+    (26042, 2), (26156, 34), (26191, 1), (26193, 13), (26208, 2), (26212, 2),
+    (26221, 32), (26254, 7), (26262, 1), (26268, 1), (26282, 2), (26286, 2),
+    (26290, 36), (26327, 25), (26353, 16), (26384, 7), (26392, 2), (26396, 1),
+    (26404, 6), (26418, 18), (26438, 3), (26442, 2), (26446, 2), (26452, 14),
+    (26467, 2), (26472, 1), (26474, 34), (26509, 1), (26511, 427), (26974, 134),
+    (27124, 5), (27133, 9), (27144, 2), (27176, 158), (27458, 2), (27473, 3),
+    (27518, 2), (27534, 1), (27536, 2), (27544, 98),
+];
+
+/// Returns the baked default VaM detail triangle mask when the un-simplified raw pack mesh
+/// matches the standard Genesis 2 Female `vam2gta6` topology (`15311` verts, `27718` tris).
+/// Accepts `expected_tri_count >= 27718` because neck-seam bevel appends collar triangles at the end.
+pub fn builtin_vam_detail_mask(
+    raw_vert_count: usize,
+    raw_tri_count: usize,
+    expected_tri_count: usize,
+) -> Option<Vec<bool>> {
+    if raw_vert_count != BAKED_G2F_VAM_VERT_COUNT
+        || raw_tri_count != BAKED_G2F_VAM_TRI_COUNT
+        || expected_tri_count < BAKED_G2F_VAM_TRI_COUNT
+    {
+        return None;
+    }
+    let mut out = vec![false; expected_tri_count];
+    for &(start, len) in BAKED_G2F_VAM_DETAIL_RUNS {
+        let s = start as usize;
+        let e = (s + len as usize).min(expected_tri_count);
+        for slot in &mut out[s..e] {
+            *slot = true;
+        }
+    }
+    Some(out)
+}
+
 /// Parses a custom `vam_detail_mask.json` exported from the VIper VaM 3D Mask Painter
 /// (`{"format":"viper_vam_detail_mask_v1","vert_count":...,"tri_count":...,"detail_tris":[...]}`).
 ///
@@ -3498,5 +3548,21 @@ mod tests {
         assert_eq!(hash_mask_bytes(None), 0);
         assert_ne!(hash_mask_bytes(Some(json)), 0);
         assert_ne!(hash_mask_bytes(Some(json)), hash_mask_bytes(Some(empty)));
+    }
+
+    #[test]
+    fn builtin_g2f_vam_detail_mask_expands_1881_exact_tris_and_ignores_other_topologies() {
+        // Exact G2F topology (15311v / 27718t) with +104 neck-bevel tris appended at the end.
+        let mask = builtin_vam_detail_mask(15311, 27718, 27822).expect("baked G2F mask");
+        assert_eq!(mask.len(), 27822);
+        let cnt = mask.iter().filter(|&&b| b).count();
+        assert_eq!(cnt, 1881, "baked G2F mask must mark all 1881 painted VaM triangles");
+        assert!(mask[25058]);
+        assert!(mask[27641]);
+        assert!(!mask[0]);
+        assert!(!mask[27718]); // appended neck-bevel collar tri stays vanilla
+        // Non-matching topologies fall back cleanly to heuristic.
+        assert!(builtin_vam_detail_mask(12000, 20000, 20000).is_none());
+        assert!(builtin_vam_detail_mask(15311, 27718, 20000).is_none());
     }
 }

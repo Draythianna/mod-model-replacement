@@ -6514,26 +6514,18 @@ fn install_pack_on_ped(
             let vmsk_raw_slice = (!was_simplified)
                 .then(|| loaded.vmsk_raw_bits.as_deref())
                 .flatten();
-            let (dflags, detail_src) = if let Some(ref cbytes) = live_custom_mask_bytes {
-                if let Some(parsed) = crate::vanilla_skin::parse_vam_detail_mask_json(cbytes, tri_count) {
-                    (parsed, "custom_mask_json")
-                } else {
-                    viper::log!(
-                        "body_packs: ignored vam_detail_mask.json for '{}' (tri_count mismatch or invalid JSON)",
-                        loaded.folder_name,
-                    );
-                    crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
-                        &pos_bind,
-                        &work_indices,
-                        &asset.triangle_materials,
-                        &mat_names,
-                        &uvs,
-                        vmsk_slice,
-                        vmsk_raw_slice,
-                        pelvis_pos,
-                    )
+            let raw_vert_count = asset.positions.len();
+            let raw_tri_count = asset.indices.len() / 3;
+            let fallback_partition = || {
+                if !was_simplified {
+                    if let Some(baked) = crate::vanilla_skin::builtin_vam_detail_mask(
+                        raw_vert_count,
+                        raw_tri_count,
+                        tri_count,
+                    ) {
+                        return (baked, "baked_g2f_mask");
+                    }
                 }
-            } else {
                 crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
                     &pos_bind,
                     &work_indices,
@@ -6544,6 +6536,19 @@ fn install_pack_on_ped(
                     vmsk_raw_slice,
                     pelvis_pos,
                 )
+            };
+            let (dflags, detail_src) = if let Some(ref cbytes) = live_custom_mask_bytes {
+                if let Some(parsed) = crate::vanilla_skin::parse_vam_detail_mask_json(cbytes, tri_count) {
+                    (parsed, "custom_mask_json")
+                } else {
+                    viper::log!(
+                        "body_packs: ignored vam_detail_mask.json for '{}' (tri_count mismatch or invalid JSON)",
+                        loaded.folder_name,
+                    );
+                    fallback_partition()
+                }
+            } else {
+                fallback_partition()
             };
             detail_tri_flags = dflags;
             let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
