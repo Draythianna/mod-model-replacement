@@ -886,6 +886,38 @@ pub(crate) fn live_rd_comp_table_ranges(live_rds: &[usize]) -> Vec<(usize, usize
     out
 }
 
+/// Compare-and-restores every `(slot_addr, orig_sh)` in `saved_sg_shaders` whose live slot still
+/// holds `expected_em_sh` (even when `!same_rd`, static `DwdStore` `grmShaderGroup`s remain live
+/// while `all_live == true` and MUST have their custom emissive shader slot reverted BEFORE custom
+/// `RuntimeTexture`s are dropped!).
+pub(crate) unsafe fn restore_emissive_sg_slots<F>(
+    saved_sg_shaders: &mut Vec<(usize, usize)>,
+    expected_em_sh: Option<usize>,
+    same_rd: bool,
+    all_live: bool,
+    is_writable: F,
+) -> usize
+where
+    F: Fn(usize, usize) -> bool,
+{
+    let mut restored = 0usize;
+    if all_live {
+        for (slot_addr, orig_sh) in saved_sg_shaders.drain(..) {
+            if !is_writable(slot_addr, 8) {
+                continue;
+            }
+            let cur = rd::<usize>(slot_addr);
+            if same_rd || expected_em_sh.is_some_and(|em| cur == em) {
+                wr::<usize>(slot_addr, orig_sh);
+                restored += 1;
+            }
+        }
+    } else {
+        saved_sg_shaders.clear();
+    }
+    restored
+}
+
 /// Restores all recorded first-touch `u16` writes from [`patch_rd_gpu_skin_remap`] in reverse order.
 pub(crate) unsafe fn restore_gpu_skin_u16_backup(backup: &mut Vec<(usize, u16)>) {
     for (addr, orig_val) in backup.drain(..).rev() {
@@ -5314,15 +5346,23 @@ impl EnhancedAvatarSwap {
         // (crash right after a clothing change). Only restore into drawables still holding our
         // parts.
         let all_live = self.is_live();
+        // CRITICAL: `grmShaderGroup`s live inside static `DwdStore` drawables, NOT `CPedRenderData`!
+        // When an outfit changes (`!same_rd`) while host drawables are still streamed in (`all_live`),
+        // we MUST compare-and-restore every live `grmShaderGroup` slot still pointing to our owned
+        // `ped_standard_emissive_layer` shader BEFORE releasing custom `RuntimeTexture`s — otherwise
+        // the render thread draws a live shader group referencing freed textures (CrAcKy beta.69 crash!).
+        unsafe {
+            let _ = restore_emissive_sg_slots(
+                &mut self.saved_sg_shaders,
+                self.custom_emissive_shader,
+                same_rd,
+                all_live,
+                pal_mem_writable,
+            );
+        }
         if same_rd && all_live {
-            for (slot_addr, orig_sh) in self.saved_sg_shaders.drain(..) {
-                if pal_mem_writable(slot_addr, 8) {
-                    unsafe { wr::<usize>(slot_addr, orig_sh) };
-                }
-            }
             self.shader_guard.restore();
         } else {
-            self.saved_sg_shaders.clear();
             self.shader_guard.discard();
         }
         self.custom_emissive_shader = None;
@@ -5408,7 +5448,11 @@ impl EnhancedAvatarSwap {
                     reverted.0,
                     reverted.1,
                 );
-                let _ = sga_flush::flush_buffers(&revert_flush, "avatar_restore_remap_revert");
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Use in-place/staging `flush_buffer_quiet` only.
+                for &(buf, _) in &revert_flush {
+                    let _ = sga_flush::flush_buffer_quiet(buf, "avatar_restore_remap_revert");
+                }
             }
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
@@ -6420,5 +6464,34 @@ mod tests {
             &live_meta_ranges
         ));
         assert!(!addr_in_aligned_ranges(usize::MAX - 4, 16, 16, &live_meta_ranges));
+    }
+
+    #[test]
+    fn restore_emissive_sg_slots_reverts_live_dwd_slots_even_when_rd_rebuilt() {
+        // Regression for CrAcKy's beta.69 outfit-change crash on emissive VRM (`NardoV13,5.vrm`):
+        // When `!same_rd && all_live`, static `DwdStore` `grmShaderGroup` slots still holding
+        // `em_sh` MUST be restored back to `orig_sh` before custom textures are dropped, while
+        // any slot whose value was already replaced by the game (`!= em_sh`) MUST stay untouched!
+        use super::restore_emissive_sg_slots;
+
+        let em_sh = 0x1_39cb_3380usize;
+        let orig_a = 0x1_34cf_1000usize;
+        let orig_b = 0x1_34cf_2000usize;
+        let game_new = 0x1_3500_9999usize;
+
+        let mut slot_a = em_sh; // Still holds our custom emissive shader -> MUST revert to orig_a!
+        let mut slot_b = game_new; // Already overwritten by game -> MUST NOT be clobbered!
+        let mut saved = vec![
+            (&mut slot_a as *mut usize as usize, orig_a),
+            (&mut slot_b as *mut usize as usize, orig_b),
+        ];
+
+        let restored = unsafe {
+            restore_emissive_sg_slots(&mut saved, Some(em_sh), false, true, |_, _| true)
+        };
+        assert_eq!(restored, 1);
+        assert_eq!(slot_a, orig_a, "live DwdStore slot holding em_sh must be reverted");
+        assert_eq!(slot_b, game_new, "reused slot not holding em_sh must not be overwritten");
+        assert!(saved.is_empty());
     }
 }
