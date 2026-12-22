@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.67";
+pub const MOD_VERSION: &str = "0.4.3-beta.68";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2926,6 +2926,16 @@ pub fn register(m: &mut Mod) {
             let part_mask = args.int(1).unwrap_or(0);
             let ok = soft_surface::flush_soft_surface(ped_addr, part_mask);
             Ok(viper::Args::new().with(ok))
+        },
+    );
+
+    m.export(
+        "mr_get_genital_rig",
+        "ped_addr -> (abi_ver, desc_ptr): live MrGenitalRigDesc seqlock pointer for 18-bone GPU-skinned genital rig",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let (abi_ver, desc_ptr) = soft_surface::get_genital_rig_for_ped(ped_addr);
+            Ok(viper::Args::new().with(abi_ver).with(desc_ptr))
         },
     );
 

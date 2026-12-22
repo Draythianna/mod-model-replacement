@@ -3982,6 +3982,7 @@ struct BodyPackBuildKey {
     can_clone_drawable: bool,
     wear_vanilla_clothing: bool,
     clothing_sig: u64,
+    genital_rig_enabled: bool,
     host_sigs: Vec<HostBuildSig>,
 }
 
@@ -4078,6 +4079,7 @@ struct CachedBodyPackBuild {
     vs_lo: [f32; 3],
     vs_hi: [f32; 3],
     was_simplified: bool,
+    genital_rig: crate::soft_surface::GenitalRigBuildResult,
 }
 
 struct LoadedPackAssets {
@@ -4797,11 +4799,126 @@ fn read_worn_body_signature(ped: &Ped<'_>) -> u64 {
     hash_body_signature(comp_count, &ptrs, hidden)
 }
 
+/// Returns `true` iff `spicy-manager` is loaded on the VIper Bus and exposes `spicy_has_genital_solver`
+/// reporting active GPU-skinned genital physics (so standalone `model-replacement` users stay 100%
+/// skinned to `SKEL_Pelvis` with zero distortion).
+fn spicy_genital_solver_active(g: &Game<'_>) -> bool {
+    let exports = g.exports();
+    let Some(exp) = exports.iter().find(|e| e.name == "spicy_has_genital_solver") else {
+        return false;
+    };
+    match g.call_export(&exp.module, &exp.name, &viper::Args::new()) {
+        Ok(res) => {
+            if let Some(b) = res.get(0).and_then(|v| v.as_bool()) {
+                b
+            } else if let Some(i) = res.int(0) {
+                i != 0
+            } else {
+                true
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Picks up to `max_bones` (18) guaranteed-live, unused spare bone tags from the ped's primary
+/// `crSkeletonData` (`sub0`) that are NOT used by VaM body skinning, NOT used by any kept
+/// head/hair/accessory/clothing component, and NOT descendants of `SKEL_Head` / `SKEL_Neck0`.
+/// Prefers leaf bones (no children in `parents`) so driving `obj[slot]` in `crSkeleton::Update`
+/// has zero side effects on any other bone!
+fn pick_spare_genital_bones(
+    skel: usize,
+    live_bones: &[bool],
+    parents: &[Option<usize>],
+    excluded_bone_ids: &[u32],
+    max_bones: usize,
+) -> Vec<u32> {
+    if !plausible(skel) || !readable(skel, 0x1DC) || max_bones == 0 {
+        return Vec::new();
+    }
+    let primary = try_read::<i32>(skel + nm::SKEL_PRIMARY_BONES).unwrap_or(0);
+    let sub0 = try_read::<usize>(skel + nm::SKEL_DATA_ARRAY).unwrap_or(0);
+    if primary <= 0 || !plausible(sub0) || !readable(sub0, 0x70) {
+        return Vec::new();
+    }
+    let nb = (try_read::<u16>(sub0 + nm::SKEL_DATA_NUM_BONES).unwrap_or(0) as usize)
+        .min(primary as usize)
+        .min(live_bones.len());
+    let bones_ptr = try_read::<usize>(sub0 + nm::SKEL_DATA_BONES).unwrap_or(0);
+    if nb == 0 || !plausible(bones_ptr) || !readable(bones_ptr, nb * nm::BONE_DATA_STRIDE) {
+        return Vec::new();
+    }
+
+    // Build `has_child` and `under_head` bitmaps over `parents`.
+    let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
+    let neck_bi = skeleton_bone_index(skel, nm::BONE_NECK0).map(|i| i as usize);
+    let mut has_child = vec![false; parents.len().max(nb)];
+    for &p in parents {
+        if let Some(pi) = p {
+            if pi < has_child.len() {
+                has_child[pi] = true;
+            }
+        }
+    }
+    let is_under_head = |mut bi: usize| -> bool {
+        for _ in 0..48 {
+            if Some(bi) == head_bi || Some(bi) == neck_bi {
+                return true;
+            }
+            match parents.get(bi).copied().flatten() {
+                Some(p) if p != bi => bi = p,
+                _ => break,
+            }
+        }
+        false
+    };
+
+    let mut leaf_picks: Vec<u32> = Vec::with_capacity(max_bones);
+    let mut nonleaf_picks: Vec<u32> = Vec::with_capacity(max_bones);
+
+    for bi in 1..nb {
+        if !live_bones.get(bi).copied().unwrap_or(false) {
+            continue;
+        }
+        if is_under_head(bi) {
+            continue;
+        }
+        let bid = try_read::<u32>(bones_ptr + bi * nm::BONE_DATA_STRIDE + nm::BONE_DATA_ID_OFF)
+            .unwrap_or(0);
+        if bid == 0 || bid == nm::BONE_PELVIS || excluded_bone_ids.contains(&bid) {
+            continue;
+        }
+        if leaf_picks.contains(&bid) || nonleaf_picks.contains(&bid) {
+            continue;
+        }
+        if skeleton_bone_index(skel, bid) != Some(bi as i32) {
+            continue;
+        }
+        if !has_child[bi] {
+            leaf_picks.push(bid);
+            if leaf_picks.len() >= max_bones {
+                break;
+            }
+        } else if nonleaf_picks.len() < max_bones {
+            nonleaf_picks.push(bid);
+        }
+    }
+
+    for bid in nonleaf_picks {
+        if leaf_picks.len() >= max_bones {
+            break;
+        }
+        leaf_picks.push(bid);
+    }
+    leaf_picks
+}
+
 fn install_pack_on_ped(
     ped: &Ped<'_>,
     loaded: &mut LoadedPackAssets,
     mode: PackMode,
     mut reusable_sga: Option<ReusableSgaPool>,
+    genital_rig_enabled: bool,
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
@@ -5422,6 +5539,7 @@ fn install_pack_on_ped(
         can_clone_drawable,
         wear_vanilla_clothing,
         clothing_sig,
+        genital_rig_enabled,
         host_sigs: cands
             .iter()
             .map(|c| {
@@ -5443,17 +5561,32 @@ fn install_pack_on_ped(
             .collect(),
     };
 
-    let cached_hit: Option<(Vec<BuiltPart>, ([f32; 3], [f32; 3]), [f32; 3], [f32; 3], bool)> = loaded
+    let cached_hit: Option<(
+        Vec<BuiltPart>,
+        ([f32; 3], [f32; 3]),
+        [f32; 3],
+        [f32; 3],
+        bool,
+        crate::soft_surface::GenitalRigBuildResult,
+    )> = loaded
         .cached_build
         .as_ref()
         .filter(|cb| cb.key == build_key)
         .map(|cb| {
             let parts: Vec<BuiltPart> = cb.built_parts.iter().map(BuiltPart::clone_part).collect();
-            (parts, cb.debug_bounds, cb.vs_lo, cb.vs_hi, cb.was_simplified)
+            (
+                parts,
+                cb.debug_bounds,
+                cb.vs_lo,
+                cb.vs_hi,
+                cb.was_simplified,
+                cb.genital_rig.clone(),
+            )
         });
 
     let was_fast_cache_hit = cached_hit.is_some();
-    let (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified) = if let Some((bp, db, vlo, vhi, ws)) = cached_hit {
+    let (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified, genital_rig_res) =
+        if let Some((bp, db, vlo, vhi, ws, gr)) = cached_hit {
         let cv: usize = bp.iter().map(|p| p.order_len).sum();
         let ct: usize = bp.iter().map(|p| p.tris).sum();
         viper::log!(
@@ -5465,7 +5598,7 @@ fn install_pack_on_ped(
             mode,
             skin_mode.label(),
         );
-        (bp, db, vlo, vhi, ws)
+        (bp, db, vlo, vhi, ws, gr)
     } else {
     // Compute TRUE `stock_pal` mapping & per-joint costs lazily ONLY on a cache miss!
     for c in &mut cands {
@@ -6559,6 +6692,86 @@ fn install_pack_on_ped(
     let n = pos_bind.len();
     let tri_count = work_indices.len() / 3;
 
+    // Classify soft-tissue regions once for all vertices, and when `spicy-manager`'s GPU-skinned
+    // genital solver is active, pick up to 18 unused live spare bones on Lucia's primary skeleton
+    // and auto-skin `REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL` vertices!
+    let pelvis_pos_soft = pelvis_bi
+        .and_then(|bi| binds.get(bi as usize).copied().flatten())
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let vmsk_raw_opt = (!was_simplified)
+        .then(|| loaded.vmsk_raw_bits.as_deref())
+        .flatten();
+    let full_soft_masks = crate::soft_surface::classify_soft_regions(
+        &pos_bind,
+        &wsorted,
+        &asset.joint_names,
+        vmsk_raw_opt,
+        pelvis_pos_soft,
+    );
+    let genital_rig_res = if genital_rig_enabled {
+        // Exclude all VaM body bones AND all bones used by any kept non-body component
+        // (head, eyes, hair, teeth, accessories, preserved vanilla garments).
+        let mut excluded: Vec<u32> = asset_bone_ids.clone();
+        for ci_all in 0..comp_count {
+            if cands.iter().any(|c| c.idx == ci_all) {
+                continue;
+            }
+            let entry = entries_ptr + ci_all * nm::COMP_ENTRY_STRIDE;
+            let drw = try_read::<usize>(entry + nm::COMP_DRW_HD)
+                .filter(|&p| plausible(p))
+                .or_else(|| try_read::<usize>(entry + nm::COMP_DRW_MID).filter(|&p| plausible(p)))
+                .unwrap_or(0);
+            if drw != 0 {
+                let lod0 = try_read::<usize>(drw + nm::DRAWABLE_LODS).unwrap_or(0);
+                if plausible(lod0) {
+                    let m_arr = try_read::<usize>(lod0).unwrap_or(0);
+                    let m_cnt = (try_read::<u16>(lod0 + 8).unwrap_or(0) as usize).min(16);
+                    if plausible(m_arr) {
+                        for mi in 0..m_cnt {
+                            let mdl = try_read::<usize>(m_arr + mi * 8).unwrap_or(0);
+                            if plausible(mdl) {
+                                for bid in model_palette(mdl) {
+                                    if bid != 0 && !excluded.contains(&bid) {
+                                        excluded.push(bid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let spare_tags = pick_spare_genital_bones(
+            skel,
+            &live_bones,
+            &parents,
+            &excluded,
+            crate::soft_surface::MR_GENITAL_RIG_MAX_BONES,
+        );
+        let pelvis_ji = asset_bone_ids
+            .iter()
+            .position(|&b| b == nm::BONE_PELVIS)
+            .unwrap_or(0) as u16;
+        let prev_len = asset_bone_ids.len();
+        let res = crate::soft_surface::build_and_skin_genital_rig(
+            &pos_bind,
+            &full_soft_masks,
+            vmsk_raw_opt,
+            pelvis_pos_soft,
+            pelvis_ji,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+        let _added = asset_bone_ids.len().saturating_sub(prev_len);
+        // Appended spare bone indices exceed `cand.cost.len()`, so `cand.cost.get(ji).unwrap_or(100.0)`
+        // automatically treats them as missing from stock palettes (`> 0.15`) and places them into
+        // unused slots on `comp[4]`/`comp[5]` via `patch_host_palette_in_place`!
+        res
+    } else {
+        crate::soft_surface::GenitalRigBuildResult::default()
+    };
+
     let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
         if let Some(ref pre) = preclipped_waist_host {
             return Some(pre.clone());
@@ -6872,18 +7085,6 @@ fn install_pack_on_ped(
                 continue;
             }
             let order_len = order.len();
-            let pelvis_pos = pelvis_bi
-                .and_then(|bi| binds.get(bi as usize).copied().flatten())
-                .unwrap_or([0.0, 0.0, 0.0]);
-            let full_soft_masks = crate::soft_surface::classify_soft_regions(
-                &pos_bind,
-                &wsorted,
-                &asset.joint_names,
-                (!was_simplified)
-                    .then(|| loaded.vmsk_raw_bits.as_deref())
-                    .flatten(),
-                pelvis_pos,
-            );
             let soft_pos_bind: Vec<[f32; 3]> = order
                 .iter()
                 .map(|i| pos_bind.get(*i as usize).copied().unwrap_or([0.0; 3]))
@@ -6974,8 +7175,9 @@ fn install_pack_on_ped(
         vs_lo,
         vs_hi,
         was_simplified,
+        genital_rig: genital_rig_res.clone(),
     });
-    (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified)
+    (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified, genital_rig_res)
     };
 
     // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
@@ -8027,6 +8229,18 @@ fn install_pack_on_ped(
         let region_summary = crate::soft_surface::summarize_regions(&soft_parts);
         viper::log!("soft_surface: published ped={ped_addr:#x} {region_summary}");
         let _ = crate::soft_surface::publish_surface(ped_addr, soft_parts);
+        if genital_rig_enabled && !genital_rig_res.slots.is_empty() {
+            let _ = crate::soft_surface::publish_genital_rig(ped_addr, &genital_rig_res.slots);
+            viper::log!(
+                "genital_rig: bound {}/18 spare bones on ped={ped_addr:#x} (majora_v={} minora_v={} canal_v={})",
+                genital_rig_res.slots.len(),
+                genital_rig_res.majora_v,
+                genital_rig_res.minora_v,
+                genital_rig_res.canal_v,
+            );
+        } else {
+            crate::soft_surface::clear_genital_rig(ped_addr);
+        }
     }
 
     if reused_sga_count > 0 || was_fast_cache_hit {
@@ -10338,7 +10552,8 @@ impl BodyPackManager {
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
             let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
-            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None) {
+            let genital_rig_enabled = spicy_genital_solver_active(g);
+            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None, genital_rig_enabled) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
                     tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
@@ -10542,10 +10757,17 @@ impl BodyPackManager {
             }
 
             let swap_present = slot.swap.is_some();
-            let swap_live = slot
+            let genital_rig_enabled = spicy_genital_solver_active(g);
+            let genital_rig_changed = slot
                 .swap
                 .as_ref()
-                .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live_fast(cur_dh, outfit_unchanged));
+                .and_then(|sw| sw.build_key.as_ref())
+                .is_some_and(|k| k.genital_rig_enabled != genital_rig_enabled);
+            let swap_live = !genital_rig_changed
+                && slot
+                    .swap
+                    .as_ref()
+                    .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live_fast(cur_dh, outfit_unchanged));
 
             match slot.watchdog.evaluate(swap_present, swap_live, cur_sig, now_ms) {
                 WatchdogDecision::Healthy | WatchdogDecision::BackoffWait => {}
@@ -10564,7 +10786,7 @@ impl BodyPackManager {
                     } else {
                         None
                     };
-                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga) {
+                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga, genital_rig_enabled) {
                         Ok(mut fresh) => {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
@@ -12158,6 +12380,7 @@ mod tests {
             can_clone_drawable: true,
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
+            genital_rig_enabled: false,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
@@ -12168,6 +12391,7 @@ mod tests {
             can_clone_drawable: true,
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
+            genital_rig_enabled: false,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         assert_eq!(key_before_hair, key_after_hair);

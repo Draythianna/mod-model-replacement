@@ -21,8 +21,21 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 /// Current ABI version returned by `mr_get_body_surface(ped_addr) -> (abi_ver, desc_ptr)`.
 pub const MR_BODY_SURFACE_ABI_VER: i64 = 1;
 
+/// Current ABI version returned by `mr_get_genital_rig(ped_addr) -> (abi_ver, desc_ptr)`.
+pub const MR_GENITAL_RIG_ABI_VER: i64 = 1;
+
 /// Maximum per-ped swapped body parts exposed in `MrBodySurfaceDesc::parts` (`comp[4]`, `comp[5]`, `comp[6]`, + 1 spare).
 pub const MR_BODY_SURFACE_MAX_PARTS: usize = 4;
+
+/// Maximum spare GPU-skinned genital bone slots exposed in `MrGenitalRigDesc::bones`.
+pub const MR_GENITAL_RIG_MAX_BONES: usize = 18;
+
+pub const GENITAL_ROLE_MAJORA_L: u8 = 0;
+pub const GENITAL_ROLE_MAJORA_R: u8 = 1;
+pub const GENITAL_ROLE_MINORA_L: u8 = 2;
+pub const GENITAL_ROLE_MINORA_R: u8 = 3;
+pub const GENITAL_ROLE_CLITORIS: u8 = 4;
+pub const GENITAL_ROLE_VAGINA: u8 = 5;
 
 // Per-vertex anatomical soft-tissue region bitmask (`MrBodyPartDesc::region_mask_ptr`).
 pub const REGION_VAGINA_CANAL: u8 = 1 << 0; // 1
@@ -242,6 +255,438 @@ pub fn clear_surface(ped_addr: usize) {
 
         let backing_slot = &mut *SURFACE_BACKING.0.get();
         backing_slot.clear();
+    }
+    clear_genital_rig(ped_addr);
+}
+
+// ---------------------------------------------------------------------------
+// GPU-Skinned 18-Bone Genital Rig Contract (`mr_get_genital_rig`, ABI v1)
+// ---------------------------------------------------------------------------
+
+/// One GPU-skinned genital bone slot (`#[repr(C)]`, ABI v1).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MrGenitalBoneSlot {
+    pub bone_tag: u32,
+    pub role: u8,      // 0=MajoraL, 1=MajoraR, 2=MinoraL, 3=MinoraR, 4=Clitoris, 5=Vagina
+    pub chain_idx: u8, // 0..3 front-to-back
+    pub _pad: [u8; 2],
+    pub bind_pos_pelvis: [f32; 3],
+}
+
+impl MrGenitalBoneSlot {
+    pub const fn empty() -> Self {
+        Self {
+            bone_tag: 0,
+            role: 0,
+            chain_idx: 0,
+            _pad: [0; 2],
+            bind_pos_pelvis: [0.0; 3],
+        }
+    }
+}
+
+/// Seqlock-protected 18-bone GPU-skinned genital rig descriptor (`#[repr(C)]`, ABI v1).
+#[repr(C)]
+pub struct MrGenitalRigDesc {
+    pub generation: AtomicU32, // seqlock: odd=updating, even=valid
+    pub abi_ver: u32,          // 1
+    pub bone_count: u32,       // <= 18
+    pub _pad0: u32,
+    pub ped_addr: usize,
+    pub bones: [MrGenitalBoneSlot; MR_GENITAL_RIG_MAX_BONES],
+}
+
+unsafe impl Sync for MrGenitalRigDesc {}
+
+struct GenitalRigCell(UnsafeCell<MrGenitalRigDesc>);
+unsafe impl Sync for GenitalRigCell {}
+
+static GENITAL_RIG_DESC: GenitalRigCell = GenitalRigCell(UnsafeCell::new(MrGenitalRigDesc {
+    generation: AtomicU32::new(0),
+    abi_ver: MR_GENITAL_RIG_ABI_VER as u32,
+    bone_count: 0,
+    _pad0: 0,
+    ped_addr: 0,
+    bones: [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES],
+}));
+
+/// Publishes the 18-bone GPU-skinned genital rig descriptor under its seqlock.
+pub fn publish_genital_rig(ped_addr: usize, slots: &[MrGenitalBoneSlot]) -> usize {
+    let n = slots.len().min(MR_GENITAL_RIG_MAX_BONES);
+    unsafe {
+        let desc = &mut *GENITAL_RIG_DESC.0.get();
+        let prev = desc.generation.load(Ordering::Relaxed);
+        let odd = (prev + 1) | 1;
+        desc.generation.store(odd, Ordering::Release);
+        fence(Ordering::SeqCst);
+
+        desc.abi_ver = MR_GENITAL_RIG_ABI_VER as u32;
+        desc.ped_addr = ped_addr;
+        desc.bone_count = n as u32;
+        desc.bones = [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES];
+        for i in 0..n {
+            desc.bones[i] = slots[i];
+        }
+
+        fence(Ordering::SeqCst);
+        desc.generation.store(odd.wrapping_add(1), Ordering::Release);
+        desc as *const MrGenitalRigDesc as usize
+    }
+}
+
+/// Clears the published genital rig descriptor under its seqlock.
+pub fn clear_genital_rig(ped_addr: usize) {
+    unsafe {
+        let desc = &mut *GENITAL_RIG_DESC.0.get();
+        if ped_addr != 0 && desc.ped_addr != ped_addr {
+            return;
+        }
+        if desc.ped_addr == 0 && desc.bone_count == 0 {
+            return;
+        }
+        let prev = desc.generation.load(Ordering::Relaxed);
+        let odd = (prev + 1) | 1;
+        desc.generation.store(odd, Ordering::Release);
+        fence(Ordering::SeqCst);
+
+        desc.ped_addr = 0;
+        desc.bone_count = 0;
+        desc.bones = [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES];
+
+        fence(Ordering::SeqCst);
+        desc.generation.store(odd.wrapping_add(1), Ordering::Release);
+    }
+}
+
+/// VIper Bus handler for `mr_get_genital_rig(ped_addr: i64) -> (abi_ver: i64, desc_ptr: i64)`.
+pub fn get_genital_rig_for_ped(ped_addr: i64) -> (i64, i64) {
+    if ped_addr <= 0 {
+        return (MR_GENITAL_RIG_ABI_VER, 0);
+    }
+    unsafe {
+        let desc = &*GENITAL_RIG_DESC.0.get();
+        let g = desc.generation.load(Ordering::Acquire);
+        if (g & 1) != 0 {
+            return (MR_GENITAL_RIG_ABI_VER, 0);
+        }
+        if desc.ped_addr == ped_addr as usize && desc.bone_count > 0 {
+            (MR_GENITAL_RIG_ABI_VER, desc as *const MrGenitalRigDesc as i64)
+        } else {
+            (MR_GENITAL_RIG_ABI_VER, 0)
+        }
+    }
+}
+
+/// Result of auto-skinning VaM genitalia vertices onto spare `crSkeleton` bones.
+#[derive(Clone, Debug, Default)]
+pub struct GenitalRigBuildResult {
+    pub slots: Vec<MrGenitalBoneSlot>,
+    pub majora_v: usize,
+    pub minora_v: usize,
+    pub canal_v: usize,
+}
+
+/// Computes the 18 pelvis-local genital cluster centroids (`MajoraL/R 0..3`, `MinoraL/R 0..3`,
+/// `Clitoris`, `Vagina`), appends `spare_bone_tags` to `asset_bone_ids`, and auto-skins every
+/// `REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL` vertex in `wsorted` with
+/// smooth inverse-distance weights + smooth perimeter falloff into `pelvis_joint_idx`.
+pub fn build_and_skin_genital_rig(
+    pos_bind: &[[f32; 3]],
+    soft_masks: &[u8],
+    vmsk_raw: Option<&[u16]>,
+    pelvis_pos: [f32; 3],
+    pelvis_joint_idx: u16,
+    spare_bone_tags: &[u32],
+    asset_bone_ids: &mut Vec<u32>,
+    wsorted: &mut [([f32; 4], [u16; 4])],
+) -> GenitalRigBuildResult {
+    const VMSK_CLITORIS: u16 = 1 << 8;
+    let k = spare_bone_tags.len().min(MR_GENITAL_RIG_MAX_BONES);
+    if k == 0 || pos_bind.len() != soft_masks.len() || pos_bind.len() != wsorted.len() {
+        return GenitalRigBuildResult::default();
+    }
+
+    // Collect pelvis-local positions per anatomical region/side.
+    let mut majora_l: Vec<[f32; 3]> = Vec::new();
+    let mut majora_r: Vec<[f32; 3]> = Vec::new();
+    let mut minora_l: Vec<[f32; 3]> = Vec::new();
+    let mut minora_r: Vec<[f32; 3]> = Vec::new();
+    let mut clit_pts: Vec<[f32; 3]> = Vec::new();
+    let mut canal_pts: Vec<[f32; 3]> = Vec::new();
+
+    for (i, &p) in pos_bind.iter().enumerate() {
+        let m = soft_masks[i];
+        if (m & (REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL)) == 0 {
+            continue;
+        }
+        let rel = [p[0] - pelvis_pos[0], p[1] - pelvis_pos[1], p[2] - pelvis_pos[2]];
+        if (m & REGION_LABIA_MAJORA) != 0 {
+            if rel[0] >= 0.0 { majora_l.push(rel); } else { majora_r.push(rel); }
+        }
+        if (m & REGION_LABIA_MINORA) != 0 {
+            if rel[0] >= 0.0 { minora_l.push(rel); } else { minora_r.push(rel); }
+            if vmsk_raw.and_then(|s| s.get(i).copied()).is_some_and(|b| (b & VMSK_CLITORIS) != 0) {
+                clit_pts.push(rel);
+            }
+        }
+        if (m & REGION_VAGINA_CANAL) != 0 {
+            canal_pts.push(rel);
+        }
+    }
+
+    if majora_l.is_empty() && majora_r.is_empty() && minora_l.is_empty() && minora_r.is_empty() && canal_pts.is_empty() {
+        return GenitalRigBuildResult::default();
+    }
+
+    let mean_pt = |pts: &[[f32; 3]], fallback: [f32; 3]| -> [f32; 3] {
+        if pts.is_empty() {
+            return fallback;
+        }
+        let mut s = [0.0f32; 3];
+        for p in pts {
+            s[0] += p[0];
+            s[1] += p[1];
+            s[2] += p[2];
+        }
+        let inv = 1.0 / pts.len() as f32;
+        [s[0] * inv, s[1] * inv, s[2] * inv]
+    };
+
+    // Partition a lip point cloud into 4 anterior (-Y) -> posterior (+Y) quartile centroids.
+    let quartiles_4 = |pts: &[[f32; 3]], fallback_x: f32| -> [[f32; 3]; 4] {
+        if pts.is_empty() {
+            return [
+                [fallback_x, -0.04, -0.10],
+                [fallback_x, -0.02, -0.11],
+                [fallback_x, 0.00, -0.11],
+                [fallback_x, 0.02, -0.10],
+            ];
+        }
+        let mut y_min = f32::MAX;
+        let mut y_max = f32::MIN;
+        for p in pts {
+            y_min = y_min.min(p[1]);
+            y_max = y_max.max(p[1]);
+        }
+        let span = (y_max - y_min).max(1e-4);
+        let overall = mean_pt(pts, [fallback_x, -0.01, -0.10]);
+        let mut out = [overall; 4];
+        for q in 0..4usize {
+            let lo = y_min + span * (q as f32 * 0.25);
+            let hi = if q == 3 { y_max + 1e-4 } else { y_min + span * ((q + 1) as f32 * 0.25) };
+            let mut sum = [0.0f32; 3];
+            let mut cnt = 0usize;
+            for p in pts {
+                if p[1] >= lo && p[1] < hi {
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let inv = 1.0 / cnt as f32;
+                out[q] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            } else {
+                let y_mid = y_min + span * ((q as f32 + 0.5) * 0.25);
+                out[q] = [overall[0], y_mid, overall[2]];
+            }
+        }
+        out
+    };
+
+    let maj_l_c = quartiles_4(&majora_l, 0.022);
+    let maj_r_c = quartiles_4(&majora_r, -0.022);
+    let min_l_c = quartiles_4(&minora_l, 0.010);
+    let min_r_c = quartiles_4(&minora_r, -0.010);
+
+    // Clitoris fallback: anterior midpoint of MinoraL[0] and MinoraR[0].
+    let clit_fallback = [
+        0.0,
+        0.5 * (min_l_c[0][1] + min_r_c[0][1]) - 0.008,
+        0.5 * (min_l_c[0][2] + min_r_c[0][2]) + 0.005,
+    ];
+    let clit_c = mean_pt(&clit_pts, clit_fallback);
+    let canal_fallback = [
+        0.0,
+        0.5 * (min_l_c[2][1] + min_r_c[2][1]),
+        0.5 * (min_l_c[2][2] + min_r_c[2][2]) + 0.015,
+    ];
+    let canal_c = mean_pt(&canal_pts, canal_fallback);
+
+    // Canonical 18-slot specification matching the locked ABI order.
+    let spec: [(u8, u8, [f32; 3]); MR_GENITAL_RIG_MAX_BONES] = [
+        (GENITAL_ROLE_MAJORA_L, 0, maj_l_c[0]),
+        (GENITAL_ROLE_MAJORA_L, 1, maj_l_c[1]),
+        (GENITAL_ROLE_MAJORA_L, 2, maj_l_c[2]),
+        (GENITAL_ROLE_MAJORA_L, 3, maj_l_c[3]),
+        (GENITAL_ROLE_MAJORA_R, 0, maj_r_c[0]),
+        (GENITAL_ROLE_MAJORA_R, 1, maj_r_c[1]),
+        (GENITAL_ROLE_MAJORA_R, 2, maj_r_c[2]),
+        (GENITAL_ROLE_MAJORA_R, 3, maj_r_c[3]),
+        (GENITAL_ROLE_MINORA_L, 0, min_l_c[0]),
+        (GENITAL_ROLE_MINORA_L, 1, min_l_c[1]),
+        (GENITAL_ROLE_MINORA_L, 2, min_l_c[2]),
+        (GENITAL_ROLE_MINORA_L, 3, min_l_c[3]),
+        (GENITAL_ROLE_MINORA_R, 0, min_r_c[0]),
+        (GENITAL_ROLE_MINORA_R, 1, min_r_c[1]),
+        (GENITAL_ROLE_MINORA_R, 2, min_r_c[2]),
+        (GENITAL_ROLE_MINORA_R, 3, min_r_c[3]),
+        (GENITAL_ROLE_CLITORIS, 0, clit_c),
+        (GENITAL_ROLE_VAGINA, 0, canal_c),
+    ];
+
+    let base_ji = asset_bone_ids.len();
+    let mut slots = Vec::with_capacity(k);
+    for idx in 0..k {
+        let tag = spare_bone_tags[idx];
+        asset_bone_ids.push(tag);
+        let (role, chain_idx, bind_pos_pelvis) = spec[idx];
+        slots.push(MrGenitalBoneSlot {
+            bone_tag: tag,
+            role,
+            chain_idx,
+            _pad: [0; 2],
+            bind_pos_pelvis,
+        });
+    }
+
+    // Measure max lateral half-width of Majora so perimeter falloff into SKEL_Pelvis is seamless.
+    let mut maj_max_x = 0.035f32;
+    for p in majora_l.iter().chain(majora_r.iter()) {
+        maj_max_x = maj_max_x.max(p[0].abs());
+    }
+
+    let mut majora_v = 0usize;
+    let mut minora_v = 0usize;
+    let mut canal_v = 0usize;
+
+    for i in 0..pos_bind.len() {
+        let m = soft_masks[i];
+        if (m & (REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL)) == 0 {
+            continue;
+        }
+        let rel = [
+            pos_bind[i][0] - pelvis_pos[0],
+            pos_bind[i][1] - pelvis_pos[1],
+            pos_bind[i][2] - pelvis_pos[2],
+        ];
+        let is_clit = vmsk_raw
+            .and_then(|s| s.get(i).copied())
+            .is_some_and(|b| (b & VMSK_CLITORIS) != 0);
+
+        // Determine candidate bone slot indices & perimeter pelvis blend factor.
+        let (cand_roles, pelvis_blend): (&[u8], f32) = if (m & REGION_VAGINA_CANAL) != 0 {
+            canal_v += 1;
+            (&[GENITAL_ROLE_VAGINA][..], 0.0)
+        } else if is_clit {
+            minora_v += 1;
+            (&[GENITAL_ROLE_CLITORIS, GENITAL_ROLE_MINORA_L, GENITAL_ROLE_MINORA_R][..], 0.0)
+        } else if (m & REGION_LABIA_MINORA) != 0 {
+            minora_v += 1;
+            if rel[0] >= 0.0 {
+                (&[GENITAL_ROLE_MINORA_L][..], 0.05)
+            } else {
+                (&[GENITAL_ROLE_MINORA_R][..], 0.05)
+            }
+        } else {
+            majora_v += 1;
+            // Smooth perimeter blend into SKEL_Pelvis as |dx| approaches outer majora margin (zero tearing!).
+            let frac = ((rel[0].abs() - 0.015) / (maj_max_x - 0.015).max(0.01)).clamp(0.0, 1.0);
+            let pb = 0.55 * frac * frac;
+            if rel[0] >= 0.0 {
+                (&[GENITAL_ROLE_MAJORA_L][..], pb)
+            } else {
+                (&[GENITAL_ROLE_MAJORA_R][..], pb)
+            }
+        };
+
+        // Pick top-2 nearest slots matching `cand_roles` (fallback to nearest slot overall if k < 18).
+        let mut best: [(usize, f32); 2] = [(usize::MAX, f32::MAX); 2];
+        for (si, s) in slots.iter().enumerate() {
+            if !cand_roles.contains(&s.role) {
+                continue;
+            }
+            let dx = rel[0] - s.bind_pos_pelvis[0];
+            let dy = rel[1] - s.bind_pos_pelvis[1];
+            let dz = rel[2] - s.bind_pos_pelvis[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best[0].1 {
+                best[1] = best[0];
+                best[0] = (si, d2);
+            } else if d2 < best[1].1 {
+                best[1] = (si, d2);
+            }
+        }
+        if best[0].0 == usize::MAX {
+            // Fallback when k < 18 and this role's slot wasn't available.
+            for (si, s) in slots.iter().enumerate() {
+                let dx = rel[0] - s.bind_pos_pelvis[0];
+                let dy = rel[1] - s.bind_pos_pelvis[1];
+                let dz = rel[2] - s.bind_pos_pelvis[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best[0].1 {
+                    best[0] = (si, d2);
+                }
+            }
+        }
+        if best[0].0 == usize::MAX {
+            continue;
+        }
+
+        const EPS2: f32 = 0.00015; // ~12 mm smooth Gaussian/IDW kernel
+        let mut w0 = 1.0 / (best[0].1 + EPS2);
+        let mut w1 = if best[1].0 != usize::MAX {
+            1.0 / (best[1].1 + EPS2)
+        } else {
+            0.0
+        };
+        let wsum = (w0 + w1).max(1e-6);
+        let gen_scale = (1.0 - pelvis_blend).clamp(0.0, 1.0);
+        w0 = (w0 / wsum) * gen_scale;
+        w1 = (w1 / wsum) * gen_scale;
+
+        let mut ws = [0.0f32; 4];
+        let mut js = [pelvis_joint_idx; 4];
+        let mut idx = 0usize;
+        if w0 > 1e-4 {
+            ws[idx] = w0;
+            js[idx] = (base_ji + best[0].0) as u16;
+            idx += 1;
+        }
+        if w1 > 1e-4 && best[1].0 != usize::MAX {
+            ws[idx] = w1;
+            js[idx] = (base_ji + best[1].0) as u16;
+            idx += 1;
+        }
+        if pelvis_blend > 1e-4 && idx < 4 {
+            ws[idx] = pelvis_blend;
+            js[idx] = pelvis_joint_idx;
+        }
+        // Sort descending by weight & renormalize to 1.0.
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                if ws[b] > ws[a] {
+                    ws.swap(a, b);
+                    js.swap(a, b);
+                }
+            }
+        }
+        let norm: f32 = ws.iter().sum();
+        if norm > 1e-6 {
+            for w in &mut ws {
+                *w /= norm;
+            }
+            wsorted[i] = (ws, js);
+        }
+    }
+
+    GenitalRigBuildResult {
+        slots,
+        majora_v,
+        minora_v,
+        canal_v,
     }
 }
 
@@ -603,5 +1048,88 @@ mod tests {
         assert_eq!(fp_off, 1024);
         assert_ne!(fp_off, offs[0] as usize);
         assert_ne!(fp_off, offs[4] as usize);
+    }
+
+    #[test]
+    fn genital_rig_seqlock_and_auto_skinning_roundtrip() {
+        let ped = 0x2624_886C0usize;
+        let pelvis = [0.0, 0.0, 0.0];
+        let pos_bind = vec![
+            [0.025, -0.04, -0.10], // MajoraL front
+            [0.025, 0.02, -0.10],  // MajoraL back
+            [-0.025, -0.04, -0.10],// MajoraR front
+            [0.010, -0.03, -0.11], // MinoraL
+            [-0.010, -0.03, -0.11],// MinoraR
+            [0.000, -0.04, -0.10], // Clitoris
+            [0.000, 0.00, -0.09],  // Vagina canal
+            [0.000, 0.00, 0.30],   // Torso (untouched)
+        ];
+        let soft_masks = vec![
+            REGION_LABIA_MAJORA,
+            REGION_LABIA_MAJORA,
+            REGION_LABIA_MAJORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA,
+            REGION_VAGINA_CANAL,
+            0,
+        ];
+        let vmsk_raw = vec![
+            1 << 6,
+            1 << 6,
+            1 << 6,
+            1 << 7,
+            1 << 7,
+            1 << 8, // CLITORIS
+            1 << 9, // VAGINA_CANAL
+            0,
+        ];
+        let mut asset_bone_ids = vec![0x2E28u32]; // SKEL_Pelvis at joint 0
+        let mut wsorted = vec![([1.0, 0.0, 0.0, 0.0], [0u16; 4]); pos_bind.len()];
+        let spare_tags: Vec<u32> = (0x9001u32..0x9001 + 18).collect();
+
+        let res = build_and_skin_genital_rig(
+            &pos_bind,
+            &soft_masks,
+            Some(&vmsk_raw),
+            pelvis,
+            0,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+        assert_eq!(res.slots.len(), 18);
+        assert_eq!(asset_bone_ids.len(), 1 + 18);
+        assert_eq!(res.majora_v, 3);
+        assert_eq!(res.minora_v, 3);
+        assert_eq!(res.canal_v, 1);
+
+        // Torso vertex stays 100% SKEL_Pelvis (joint 0).
+        assert_eq!(wsorted[7].1[0], 0);
+        assert!((wsorted[7].0[0] - 1.0).abs() < 1e-5);
+        // Genital vertices are now weighted onto the appended spare bones (joint >= 1) and sum to 1.0.
+        for vi in 0..7 {
+            assert!(wsorted[vi].1[0] >= 1, "vert {vi} should bind to a spare genital bone");
+            let sum: f32 = wsorted[vi].0.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "vert {vi} weights must sum to 1.0, got {sum}");
+        }
+
+        // Publish & query via seqlock.
+        let ptr = publish_genital_rig(ped, &res.slots);
+        assert_ne!(ptr, 0);
+        assert_eq!(get_genital_rig_for_ped(0x1234), (MR_GENITAL_RIG_ABI_VER, 0));
+        let (abi, got) = get_genital_rig_for_ped(ped as i64);
+        assert_eq!(abi, MR_GENITAL_RIG_ABI_VER);
+        assert_eq!(got as usize, ptr);
+        unsafe {
+            let desc = &*(got as *const MrGenitalRigDesc);
+            assert_eq!(desc.generation.load(Ordering::Acquire) & 1, 0);
+            assert_eq!(desc.bone_count, 18);
+            assert_eq!(desc.bones[0].role, GENITAL_ROLE_MAJORA_L);
+            assert_eq!(desc.bones[16].role, GENITAL_ROLE_CLITORIS);
+            assert_eq!(desc.bones[17].role, GENITAL_ROLE_VAGINA);
+        }
+        clear_genital_rig(ped);
+        assert_eq!(get_genital_rig_for_ped(ped as i64), (MR_GENITAL_RIG_ABI_VER, 0));
     }
 }
