@@ -570,9 +570,10 @@ pub fn build_and_skin_genital_rig(
         });
     }
 
-    // 2. Spatial weld (`0.8 mm` tolerance) across ALL pelvic-neighborhood vertices (covers both
-    //    `comp[4]` and `comp[5]` plus all UV seams and `comp[4]`<->`comp[5]` boundary twins!).
-    const WELD_EPS: f32 = 0.0008; // 0.8 mm
+    // 2. Spatial weld (`1.2 mm` tolerance) across ALL pelvic-neighborhood vertices (covers both
+    //    `comp[4]` and `comp[5]` plus all UV seams and `comp[4]`<->`comp[5]` boundary twins!),
+    //    while NEVER welding opposite sides of the inner labia cleft (`x > 0.5mm` vs `x < -0.5mm`).
+    const WELD_EPS: f32 = 0.0012; // 1.2 mm
     const WELD_EPS2: f32 = WELD_EPS * WELD_EPS;
     const INV_CELL: f32 = 1.0 / WELD_EPS;
 
@@ -603,6 +604,14 @@ pub fn build_and_skin_genital_rig(
                     if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
                         for &wid in bucket {
                             let wp = weld_rel[wid as usize];
+                            // Never weld opposite sides of the labia cleft together!
+                            let wm = weld_mask[wid as usize];
+                            if ((m | wm) & (REGION_LABIA_MINORA | REGION_LABIA_MAJORA)) != 0
+                                && ((rel[0] > 0.0005 && wp[0] < -0.0005)
+                                    || (rel[0] < -0.0005 && wp[0] > 0.0005))
+                            {
+                                continue;
+                            }
                             let d2 = (rel[0] - wp[0]) * (rel[0] - wp[0])
                                 + (rel[1] - wp[1]) * (rel[1] - wp[1])
                                 + (rel[2] - wp[2]) * (rel[2] - wp[2]);
@@ -688,51 +697,111 @@ pub fn build_and_skin_genital_rig(
         let is_clit = weld_clit[wi];
         let touches_exterior = adj[wi].iter().any(|&nb| (weld_mask[nb as usize] & GEN_ANY) == 0);
 
-        let (cand_roles, mut pelvis_blend): (&[u8], f32) = if (m & REGION_VAGINA_CANAL) != 0 {
+        // Helper to find top-2 nearest slots matching a role set.
+        let pick_nearest_2 = |roles: &[u8]| -> [(usize, f32); 2] {
+            let mut best: [(usize, f32); 2] = [(usize::MAX, f32::MAX); 2];
+            for (si, s) in slots.iter().enumerate() {
+                if !roles.contains(&s.role) {
+                    continue;
+                }
+                let dx = rel[0] - s.bind_pos_pelvis[0];
+                let dy = rel[1] - s.bind_pos_pelvis[1];
+                let dz = rel[2] - s.bind_pos_pelvis[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best[0].1 {
+                    best[1] = best[0];
+                    best[0] = (si, d2);
+                } else if d2 < best[1].1 {
+                    best[1] = (si, d2);
+                }
+            }
+            best
+        };
+
+        // 4a. Funnel-opening Vaginal Canal:
+        // - Deep interior canal (`rel[2] > -0.072`) stays anchored to `SKEL_Pelvis = 1.0`.
+        // - Outer introitus splits left wall (`x > 1mm`: 0.55 MinoraL + 0.45 Vagina) and right wall
+        //   (`x < -1mm`: 0.55 MinoraR + 0.45 Vagina) so parting the labia opens a true funnel
+        //   instead of stretching a flat membrane across the opening!
+        if (m & REGION_VAGINA_CANAL) != 0 {
             canal_v += weld_members[wi].len();
-            (&[GENITAL_ROLE_VAGINA][..], 0.0)
-        } else if is_clit {
+            if rel[2] > -0.072 {
+                locked[wi] = true;
+                w_cur[wi][PELVIS_CH] = 1.0;
+                continue;
+            }
+            let vag_slot = pick_nearest_2(&[GENITAL_ROLE_VAGINA])[0].0;
+            if rel[0] > 0.001 {
+                let min_l = pick_nearest_2(&[GENITAL_ROLE_MINORA_L])[0].0;
+                if min_l != usize::MAX && vag_slot != usize::MAX {
+                    w_cur[wi][min_l] += 0.55;
+                    w_cur[wi][vag_slot] += 0.45;
+                } else if vag_slot != usize::MAX {
+                    w_cur[wi][vag_slot] += 1.0;
+                } else {
+                    w_cur[wi][PELVIS_CH] = 1.0;
+                }
+            } else if rel[0] < -0.001 {
+                let min_r = pick_nearest_2(&[GENITAL_ROLE_MINORA_R])[0].0;
+                if min_r != usize::MAX && vag_slot != usize::MAX {
+                    w_cur[wi][min_r] += 0.55;
+                    w_cur[wi][vag_slot] += 0.45;
+                } else if vag_slot != usize::MAX {
+                    w_cur[wi][vag_slot] += 1.0;
+                } else {
+                    w_cur[wi][PELVIS_CH] = 1.0;
+                }
+            } else if vag_slot != usize::MAX {
+                w_cur[wi][vag_slot] += 1.0;
+            } else {
+                w_cur[wi][PELVIS_CH] = 1.0;
+            }
+            continue;
+        }
+
+        // Strict lateral guard: never assign Left bones to `x < -1mm` or Right bones to `x > +1mm`.
+        let (cand_roles, mut pelvis_blend): (&[u8], f32) = if is_clit {
             minora_v += weld_members[wi].len();
             (&[GENITAL_ROLE_CLITORIS][..], 0.0)
         } else if (m & REGION_LABIA_MINORA) != 0 {
             minora_v += weld_members[wi].len();
-            if rel[0] >= 0.0 {
+            if rel[0] > 0.001 {
                 (&[GENITAL_ROLE_MINORA_L][..], 0.0)
-            } else {
+            } else if rel[0] < -0.001 {
                 (&[GENITAL_ROLE_MINORA_R][..], 0.0)
+            } else {
+                (&[GENITAL_ROLE_CLITORIS, GENITAL_ROLE_VAGINA][..], 0.15)
             }
         } else {
             majora_v += weld_members[wi].len();
             let frac = ((rel[0].abs() - 0.015) / (maj_max_x - 0.015).max(0.01)).clamp(0.0, 1.0);
             let pb = 0.45 * frac * frac;
-            if rel[0] >= 0.0 {
+            if rel[0] > 0.001 {
                 (&[GENITAL_ROLE_MAJORA_L][..], pb)
-            } else {
+            } else if rel[0] < -0.001 {
                 (&[GENITAL_ROLE_MAJORA_R][..], pb)
+            } else {
+                (&[GENITAL_ROLE_VAGINA][..], pb.max(0.35))
             }
         };
         if touches_exterior {
             pelvis_blend = pelvis_blend.max(0.55);
         }
 
-        let mut best: [(usize, f32); 2] = [(usize::MAX, f32::MAX); 2];
-        for (si, s) in slots.iter().enumerate() {
-            if !cand_roles.contains(&s.role) {
-                continue;
-            }
-            let dx = rel[0] - s.bind_pos_pelvis[0];
-            let dy = rel[1] - s.bind_pos_pelvis[1];
-            let dz = rel[2] - s.bind_pos_pelvis[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < best[0].1 {
-                best[1] = best[0];
-                best[0] = (si, d2);
-            } else if d2 < best[1].1 {
-                best[1] = (si, d2);
-            }
-        }
+        let mut best = pick_nearest_2(cand_roles);
         if best[0].0 == usize::MAX {
             for (si, s) in slots.iter().enumerate() {
+                // Respect strict lateral guard even on fallback.
+                if rel[0] < -0.001
+                    && (s.role == GENITAL_ROLE_MAJORA_L || s.role == GENITAL_ROLE_MINORA_L)
+                {
+                    continue;
+                }
+                if rel[0] > 0.001
+                    && (s.role == GENITAL_ROLE_MAJORA_R || s.role == GENITAL_ROLE_MINORA_R)
+                {
+                    continue;
+                }
                 let dx = rel[0] - s.bind_pos_pelvis[0];
                 let dy = rel[1] - s.bind_pos_pelvis[1];
                 let dz = rel[2] - s.bind_pos_pelvis[2];
@@ -759,35 +828,34 @@ pub fn build_and_skin_genital_rig(
         w_cur[wi][PELVIS_CH] += pelvis_blend;
     }
 
-    // 5. 5-pass cleft-aware Laplacian weight diffusion over the welded triangle graph.
-    //    - Locked exterior vertices stay at SKEL_Pelvis = 1.0 (zero perimeter tearing!).
-    //    - Midline cleft guard: NEVER diffuse across an edge crossing `x = 0` between Left & Right
-    //      labia (unless one side is midline Clitoris or Vagina Canal) so left & right lips part
-    //      cleanly with zero cross-midline contamination!
+    // Helper: returns `true` iff edge `(wi, ni)` crosses the left/right labia cleft and must be blocked.
+    let crosses_cleft = |wi: usize, ni: usize| -> bool {
+        let x_i = weld_rel[wi][0];
+        let x_n = weld_rel[ni][0];
+        let is_mid_i = weld_clit[wi] || x_i.abs() <= 0.001;
+        let is_mid_n = weld_clit[ni] || x_n.abs() <= 0.001;
+        !is_mid_i
+            && !is_mid_n
+            && (weld_mask[wi] & GEN_ANY) != 0
+            && (weld_mask[ni] & GEN_ANY) != 0
+            && ((x_i > 0.001 && x_n < -0.001) || (x_i < -0.001 && x_n > 0.001))
+    };
+
+    // 5. 10-pass cleft-aware Laplacian weight diffusion over the welded triangle graph.
+    //    - Locked exterior & deep-canal vertices stay at SKEL_Pelvis = 1.0 (zero perimeter tearing!).
+    //    - Midline cleft guard blocks diffusion across `x=0` between Left & Right walls/lips.
     let mut w_next = w_cur.clone();
-    for _pass in 0..5usize {
+    for _pass in 0..10usize {
         for wi in 0..nw {
             if locked[wi] || adj[wi].is_empty() {
                 w_next[wi] = w_cur[wi];
                 continue;
             }
-            let x_i = weld_rel[wi][0];
-            let m_i = weld_mask[wi];
-            let is_midline_i = weld_clit[wi] || (m_i & REGION_VAGINA_CANAL) != 0;
             let mut sum = [0.0f32; NUM_CH];
             let mut cnt = 0u32;
             for &nb in &adj[wi] {
                 let ni = nb as usize;
-                let x_n = weld_rel[ni][0];
-                let m_n = weld_mask[ni];
-                let is_midline_n = weld_clit[ni] || (m_n & REGION_VAGINA_CANAL) != 0;
-                // Block cross-midline diffusion between Left and Right labia lips!
-                if !is_midline_i
-                    && !is_midline_n
-                    && (m_i & (REGION_LABIA_MINORA | REGION_LABIA_MAJORA)) != 0
-                    && (m_n & (REGION_LABIA_MINORA | REGION_LABIA_MAJORA)) != 0
-                    && ((x_i > 0.0 && x_n < 0.0) || (x_i < 0.0 && x_n > 0.0))
-                {
+                if crosses_cleft(wi, ni) {
                     continue;
                 }
                 for c in 0..NUM_CH {
@@ -802,7 +870,7 @@ pub fn build_and_skin_genital_rig(
             let inv = 1.0 / cnt as f32;
             let mut total = 0.0f32;
             for c in 0..NUM_CH {
-                let v = 0.55 * w_cur[wi][c] + 0.45 * (sum[c] * inv);
+                let v = (0.50 * w_cur[wi][c] + 0.50 * (sum[c] * inv)).max(0.0);
                 w_next[wi][c] = v;
                 total += v;
             }
@@ -814,6 +882,94 @@ pub fn build_and_skin_genital_rig(
             }
         }
         core::mem::swap(&mut w_cur, &mut w_next);
+    }
+
+    // 5b. Per-vertex max-neighbor weight gradient clamp (`MAX_GRAD = 0.22`, 2 passes) so no
+    //     isolated 1-vertex mask island can ever spike relative to its same-side neighbors!
+    const MAX_GRAD: f32 = 0.22;
+    for _clamp_pass in 0..2usize {
+        for wi in 0..nw {
+            if locked[wi] || adj[wi].is_empty() {
+                w_next[wi] = w_cur[wi];
+                continue;
+            }
+            let mut sum = [0.0f32; NUM_CH];
+            let mut cnt = 0u32;
+            for &nb in &adj[wi] {
+                let ni = nb as usize;
+                if crosses_cleft(wi, ni) {
+                    continue;
+                }
+                for c in 0..NUM_CH {
+                    sum[c] += w_cur[ni][c];
+                }
+                cnt += 1;
+            }
+            if cnt == 0 {
+                w_next[wi] = w_cur[wi];
+                continue;
+            }
+            let inv = 1.0 / cnt as f32;
+            let mut total = 0.0f32;
+            for c in 0..NUM_CH {
+                let avg = sum[c] * inv;
+                let clamped = w_cur[wi][c]
+                    .clamp((avg - MAX_GRAD).max(0.0), (avg + MAX_GRAD).min(1.0));
+                w_next[wi][c] = clamped;
+                total += clamped;
+            }
+            if total > 1e-6 {
+                let inv_t = 1.0 / total;
+                for c in 0..NUM_CH {
+                    w_next[wi][c] *= inv_t;
+                }
+            } else {
+                w_next[wi] = [0.0; NUM_CH];
+                w_next[wi][PELVIS_CH] = 1.0;
+            }
+        }
+        core::mem::swap(&mut w_cur, &mut w_next);
+    }
+
+    // 5c. Enforce strict lateral guard on final diffused weights (`x < -1mm` never carries Left
+    //     bones; `x > +1mm` never carries Right bones) and renormalize cleanly.
+    for wi in 0..nw {
+        if locked[wi] {
+            continue;
+        }
+        let x = weld_rel[wi][0];
+        let mut stripped = false;
+        if x < -0.001 {
+            for (si, s) in slots.iter().enumerate() {
+                if s.role == GENITAL_ROLE_MAJORA_L || s.role == GENITAL_ROLE_MINORA_L {
+                    if w_cur[wi][si] > 0.0 {
+                        w_cur[wi][si] = 0.0;
+                        stripped = true;
+                    }
+                }
+            }
+        } else if x > 0.001 {
+            for (si, s) in slots.iter().enumerate() {
+                if s.role == GENITAL_ROLE_MAJORA_R || s.role == GENITAL_ROLE_MINORA_R {
+                    if w_cur[wi][si] > 0.0 {
+                        w_cur[wi][si] = 0.0;
+                        stripped = true;
+                    }
+                }
+            }
+        }
+        if stripped {
+            let sum: f32 = w_cur[wi].iter().sum();
+            if sum > 1e-6 {
+                let inv = 1.0 / sum;
+                for c in 0..NUM_CH {
+                    w_cur[wi][c] *= inv;
+                }
+            } else {
+                w_cur[wi] = [0.0; NUM_CH];
+                w_cur[wi][PELVIS_CH] = 1.0;
+            }
+        }
     }
 
     // 6. Broadcast EXACT bit-identical top-4 normalized `(weights, joints)` to EVERY welded twin!
@@ -1395,5 +1551,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn canal_funnel_split_and_isolated_vertex_spike_clamp() {
+        let pelvis = [0.0, 0.0, 0.0];
+        let pos_bind = vec![
+            [0.008, -0.01, -0.095],  // 0: Left introitus canal wall (z <= -0.072, x > 1mm)
+            [-0.008, -0.01, -0.095], // 1: Right introitus canal wall (z <= -0.072, x < -1mm)
+            [0.004, -0.01, -0.055],  // 2: Deep interior canal (z > -0.072 -> locked to SKEL_Pelvis!)
+            [0.012, -0.01, -0.105],  // 3: MinoraL
+            [-0.012, -0.01, -0.105], // 4: MinoraR
+            [0.035, -0.01, -0.100],  // 5: Isolated 1-vert minora island surrounded by exterior!
+            [0.055, -0.02, -0.100],  // 6: Exterior pelvis anchor A
+            [0.055, 0.01, -0.100],   // 7: Exterior pelvis anchor B
+            [0.045, 0.00, -0.085],   // 8: Exterior pelvis anchor C
+        ];
+        let indices = vec![
+            0u32, 3, 2,
+            1, 4, 2,
+            0, 1, 2, // crosses midline between Left & Right canal walls
+            5, 6, 7, // isolated island vert 5 surrounded by exterior anchors 6,7,8
+            5, 7, 8,
+            5, 8, 6,
+        ];
+        let soft_masks = vec![
+            REGION_VAGINA_CANAL,
+            REGION_VAGINA_CANAL,
+            REGION_VAGINA_CANAL,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA,
+            REGION_LABIA_MINORA, // isolated 1-vert island!
+            0,
+            0,
+            0,
+        ];
+        let mut asset_bone_ids = vec![0x2E28u32];
+        let mut wsorted = vec![([1.0, 0.0, 0.0, 0.0], [0u16; 4]); pos_bind.len()];
+        let spare_tags: Vec<u32> = (0x9200u32..0x9200 + 18).collect();
+
+        let _res = build_and_skin_genital_rig(
+            &pos_bind,
+            &indices,
+            &soft_masks,
+            None,
+            pelvis,
+            0,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+
+        // 1. Deep interior canal (vert 2, z = -0.055 > -0.072) stays 100% locked to SKEL_Pelvis (joint 0).
+        assert_eq!(wsorted[2].1[0], 0);
+        assert!((wsorted[2].0[0] - 1.0).abs() < 1e-5);
+
+        // 2. Left introitus wall (vert 0) follows MinoraL + Vagina (NEVER Right bones);
+        //    Right introitus wall (vert 1) follows MinoraR + Vagina (NEVER Left bones).
+        let has_role = |vi: usize, range: core::ops::Range<usize>| -> bool {
+            (0..4).any(|k| {
+                wsorted[vi].0[k] > 0.01
+                    && wsorted[vi].1[k] >= 1
+                    && range.contains(&((wsorted[vi].1[k] - 1) as usize))
+            })
+        };
+        assert!(has_role(0, 8..12), "Left canal wall should follow MinoraL");
+        assert!(!has_role(0, 12..16), "Left canal wall must NOT pull MinoraR");
+        assert!(has_role(1, 12..16), "Right canal wall should follow MinoraR");
+        assert!(!has_role(1, 8..12), "Right canal wall must NOT pull MinoraL");
+
+        // 3. Isolated 1-vert island (vert 5) surrounded by SKEL_Pelvis=1.0 neighbors must be
+        //    clamped so its SKEL_Pelvis weight is >= 0.75 (zero single-vertex spiking!).
+        let pelvis_w5: f32 = (0..4)
+            .filter(|&k| wsorted[5].1[k] == 0)
+            .map(|k| wsorted[5].0[k])
+            .sum();
+        assert!(
+            pelvis_w5 >= 0.75,
+            "isolated 1-vert island must be damped by neighbor clamp (got pelvis_w={pelvis_w5})"
+        );
     }
 }
