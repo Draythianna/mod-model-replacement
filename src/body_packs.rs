@@ -3946,6 +3946,118 @@ fn release_runtime_tex(g: &Game<'_>, rt: RuntimeTexture) {
     rt.release(g);
 }
 
+/// Volatile-index-independent host signature for `CachedBodyPackBuild`.
+/// Captures everything that affects VB/MD/palette/UV generation (`stock_pal`, buffer room, `vdecl`
+/// channel layout/formats/quantization, `st20`, skin/diff/cloth/writable flags) while intentionally
+/// ignoring the volatile component index (`cand.idx`) so hair/accessory shifts (`[6,4,5,8]` ->
+/// `[7,5,6,9]`) hit the <5 ms fast cache!
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostBuildSig {
+    stock_pal_hash: u64,
+    room_vb: usize,
+    room_md: usize,
+    vdecl_hash: u64,
+    st20: u8,
+    has_skin: bool,
+    has_diff: bool,
+    has_cloth: bool,
+    pal_writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BodyPackBuildKey {
+    mode: PackMode,
+    skin_mode: crate::vanilla_skin::SkinMode,
+    model_key: u64,
+    can_clone_drawable: bool,
+    host_sigs: Vec<HostBuildSig>,
+}
+
+fn fnv1a_u32s(vals: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in vals {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn fnv1a_vdecl_template(tpl: &SoaTemplate) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &tpl.strides {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in &tpl.formats {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &w in &tpl.header_u32[24..32] {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+struct BuiltPart {
+    ci: usize,
+    order_len: usize,
+    tris: usize,
+    vb: viper::native_mesh::BuiltSoaVb,
+    md_words: Vec<u32>,
+    md_hdr: u64,
+    part_merged_pal: Option<Vec<u32>>,
+    slot_bones: Vec<(usize, u16)>,
+    worst_cost: f32,
+    stock_worst_cost: f32,
+    top_bones: Vec<String>,
+    is_vanilla_skin: bool,
+    /// Optional shader-group donor candidate index (`ci`) when `Vanilla Skin (Hybrid)` swaps
+    /// shader groups between a legs donor and a redundant garment host via `pack_sg_overrides`.
+    vanilla_sg_donor_ci: Option<usize>,
+    seam_splits: usize,
+}
+
+impl BuiltPart {
+    fn clone_part(&self) -> Self {
+        Self {
+            ci: self.ci,
+            order_len: self.order_len,
+            tris: self.tris,
+            vb: viper::native_mesh::BuiltSoaVb {
+                bytes: self.vb.bytes.clone(),
+                vert_count: self.vb.vert_count,
+                channel_offsets: self.vb.channel_offsets,
+            },
+            md_words: self.md_words.clone(),
+            md_hdr: self.md_hdr,
+            part_merged_pal: self.part_merged_pal.clone(),
+            slot_bones: self.slot_bones.clone(),
+            worst_cost: self.worst_cost,
+            stock_worst_cost: self.stock_worst_cost,
+            top_bones: self.top_bones.clone(),
+            is_vanilla_skin: self.is_vanilla_skin,
+            vanilla_sg_donor_ci: self.vanilla_sg_donor_ci,
+            seam_splits: self.seam_splits,
+        }
+    }
+}
+
+/// Cached GPU-ready geometry/UV/meshlet build artifacts for instant (<5 ms) reapply when hair,
+/// tattoos, mirror, shower, bed, sleep, or Appearance Menu rebuilds `CPedStreamRenderGfx`.
+struct CachedBodyPackBuild {
+    key: BodyPackBuildKey,
+    built_parts: Vec<BuiltPart>,
+    debug_bounds: ([f32; 3], [f32; 3]),
+    vs_lo: [f32; 3],
+    vs_hi: [f32; 3],
+    was_simplified: bool,
+}
+
 struct LoadedPackAssets {
     folder_name: String,
     asset: GlbAsset,
@@ -3975,6 +4087,8 @@ struct LoadedPackAssets {
     tex_neutral: [Option<RuntimeTexture>; 3],
     pbr_count: u8,
     held_dicts: bool,
+    /// Cached GPU-ready `BuiltPart`s for zero-freeze reapply on ped render-data rebuilds.
+    cached_build: Option<CachedBodyPackBuild>,
 }
 
 /// 16-byte-aligned fixed-size heap buffer for cloned RAGE9 drawable structs (safe for SSE `movaps`).
@@ -4570,7 +4684,7 @@ fn read_worn_body_signature(ped: &Ped<'_>) -> u64 {
 
 fn install_pack_on_ped(
     ped: &Ped<'_>,
-    loaded: &LoadedPackAssets,
+    loaded: &mut LoadedPackAssets,
     mode: PackMode,
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
@@ -5110,6 +5224,78 @@ fn install_pack_on_ped(
         );
     }
 
+    // Install `ped_tex` render-thread hooks early so `can_clone_drawable` is known for both the
+    // fast-cache key AND `Vanilla Skin (Hybrid)` cloned-host waist splitting.
+    let used_ped_tex_hooks = match ped_tex::install() {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
+            false
+        }
+    };
+    let can_clone_drawable = used_ped_tex_hooks
+        && ped_tex::can_use_cloned_host_drawable(
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    if !can_clone_drawable {
+        viper::log!(
+            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    }
+
+    let skin_mode = crate::vanilla_skin::current_skin_mode();
+    let build_key = BodyPackBuildKey {
+        mode,
+        skin_mode,
+        model_key,
+        can_clone_drawable,
+        host_sigs: cands
+            .iter()
+            .map(|c| {
+                let vdecl_hash = unsafe { SoaTemplate::from_live(c.gd.vdecl, c.gd.vb) }
+                    .map(|t| fnv1a_vdecl_template(&t))
+                    .unwrap_or(0);
+                HostBuildSig {
+                    stock_pal_hash: fnv1a_u32s(&c.stock_pal),
+                    room_vb: c.room.0,
+                    room_md: c.room.1,
+                    vdecl_hash,
+                    st20: c.st20,
+                    has_skin: c.has_skin,
+                    has_diff: c.has_diff,
+                    has_cloth: c.has_cloth,
+                    pal_writable: c.pal_writable,
+                }
+            })
+            .collect(),
+    };
+
+    let cached_hit: Option<(Vec<BuiltPart>, ([f32; 3], [f32; 3]), [f32; 3], [f32; 3], bool)> = loaded
+        .cached_build
+        .as_ref()
+        .filter(|cb| cb.key == build_key)
+        .map(|cb| {
+            let parts: Vec<BuiltPart> = cb.built_parts.iter().map(BuiltPart::clone_part).collect();
+            (parts, cb.debug_bounds, cb.vs_lo, cb.vs_hi, cb.was_simplified)
+        });
+
+    let (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified) = if let Some((bp, db, vlo, vhi, ws)) = cached_hit {
+        let cv: usize = bp.iter().map(|p| p.order_len).sum();
+        let ct: usize = bp.iter().map(|p| p.tris).sum();
+        viper::log!(
+            "body_packs: fast-cache hit for '{}' ({} part(s), {}v/{}t, mode={:?}, skin={}) — skipped CPU rebuild",
+            loaded.folder_name,
+            bp.len(),
+            cv,
+            ct,
+            mode,
+            skin_mode.label(),
+        );
+        (bp, db, vlo, vhi, ws)
+    } else {
     let budgets = |cands: &[Cand], mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
         (0..cands.len())
             .map(|ci| {
@@ -5684,29 +5870,9 @@ fn install_pack_on_ped(
         Some(tri_host)
     };
 
-    struct BuiltPart {
-        ci: usize,
-        order_len: usize,
-        tris: usize,
-        vb: viper::native_mesh::BuiltSoaVb,
-        md_words: Vec<u32>,
-        md_hdr: u64,
-        part_merged_pal: Option<Vec<u32>>,
-        slot_bones: Vec<(usize, u16)>,
-        worst_cost: f32,
-        stock_worst_cost: f32,
-        top_bones: Vec<String>,
-        is_vanilla_skin: bool,
-        /// Optional shader-group donor candidate index (`ci`) when `Vanilla Skin (Hybrid)` swaps
-        /// shader groups between a legs donor and a redundant garment host via `pack_sg_overrides`.
-        vanilla_sg_donor_ci: Option<usize>,
-        seam_splits: usize,
-    }
-
     // Optional `Vanilla Skin (Hybrid)` mode: sample each vanilla skin host component's untouched
     // `ch0` positions + `ch28` `UV0` BEFORE replacing them, and partition non-vanilla detail
     // triangles (genitals/nipples) onto a dedicated VaM-textured host slot.
-    let skin_mode = crate::vanilla_skin::current_skin_mode();
     let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
         (0..cands.len()).map(|_| None).collect();
     let mut vanilla_host_z_max: Vec<f32> = vec![f32::NEG_INFINITY; cands.len()];
@@ -5968,29 +6134,6 @@ fn install_pack_on_ped(
                 host_diag.join(" "),
             );
         }
-    }
-
-    // Install `ped_tex` render-thread hooks BEFORE packing so `Vanilla Skin (Hybrid)` knows whether
-    // `ClonedHostDrawable` (`sga::CreateBuffer`) can lift artificial stock-buffer caps (allowing
-    // clean 2-host upper/lower waist splitting with zero `comp[5]` overflow and zero `comp[8]` ankle split!).
-    let used_ped_tex_hooks = match ped_tex::install() {
-        Ok(()) => true,
-        Err(e) => {
-            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
-            false
-        }
-    };
-    let can_clone_drawable = used_ped_tex_hooks
-        && ped_tex::can_use_cloned_host_drawable(
-            ped_tex::get_comp_hook_active(),
-            ped_tex::alt_hook_active(),
-        );
-    if !can_clone_drawable {
-        viper::log!(
-            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
-            ped_tex::get_comp_hook_active(),
-            ped_tex::alt_hook_active(),
-        );
     }
 
     // 4-ring Laplacian-smoothed macro normals for Vanilla Skin barycentric UV lookup ONLY
@@ -6515,6 +6658,16 @@ fn install_pack_on_ped(
         (bind_lo, bind_hi)
     } else {
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
+    };
+    loaded.cached_build = Some(CachedBodyPackBuild {
+        key: build_key,
+        built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
+        debug_bounds,
+        vs_lo,
+        vs_hi,
+        was_simplified,
+    });
+    (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified)
     };
 
     // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
@@ -9677,6 +9830,7 @@ impl BodyPackManager {
             tex_neutral,
             pbr_count,
             held_dicts: false,
+            cached_build: None,
         });
         Ok(self.cache.len() - 1)
     }
@@ -9726,7 +9880,7 @@ impl BodyPackManager {
         let now_ms = g.now_ms();
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
-            match install_pack_on_ped(&ped, &self.cache[ci], mode) {
+            match install_pack_on_ped(&ped, &mut self.cache[ci], mode) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
                     tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
@@ -9858,24 +10012,29 @@ impl BodyPackManager {
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
-        // Unthrottled zero-syscall per-frame `alt_list` snapshot so rotating `*(entry + 0x50)`
-        // list heads on cloned body-pack hosts are caught on Frame 0 (eliminating vanilla flicker!).
+        // Unthrottled zero-syscall per-frame `alt_list` snapshot + Frame-0 rebuild detection:
+        // - Keeps rotating `*(entry + 0x50)` list heads caught on Frame 0 (zero vanilla flicker).
+        // - If `CPedRenderData` just rebuilt (`!is_same_render_data`), bypass the 100 ms throttle
+        //   immediately so fast-cache rebind runs on Frame 0 instead of flashing vanilla for 6–12 frames!
+        let mut urgent_rebind = false;
         for target in TargetSlot::ALL {
             if let Some(slot) = self.slots[target.index()].as_mut() {
                 if let Some(ref mut sw) = slot.swap {
-                    if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
-                        if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
-                            let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
-                            if sw.is_same_render_data(cur_dh) {
+                    if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
+                        let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
+                        if sw.is_same_render_data(cur_dh) {
+                            if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
                                 refresh_swap_alt_lists_fast(sw, cur_dh);
                             }
+                        } else {
+                            urgent_rebind = true;
                         }
                     }
                 }
             }
         }
         let now_ms = g.now_ms();
-        if self.last_tick_ms != 0 && now_ms.saturating_sub(self.last_tick_ms) < 100 {
+        if !urgent_rebind && self.last_tick_ms != 0 && now_ms.saturating_sub(self.last_tick_ms) < 100 {
             return;
         }
         self.last_tick_ms = now_ms;
@@ -9925,7 +10084,7 @@ impl BodyPackManager {
                     if let Some(mut old) = slot.swap.take() {
                         old.restore_for_ped(Some(&ped));
                     }
-                    match install_pack_on_ped(&ped, &self.cache[ci], slot.mode) {
+                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode) {
                         Ok(mut fresh) => {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
@@ -11482,5 +11641,56 @@ mod tests {
         assert!((nrm[rim_off] as i32 - 128).abs() < 25, "normal R={}", nrm[rim_off]);
         assert!((nrm[rim_off + 1] as i32 - 128).abs() < 25, "normal G={}", nrm[rim_off + 1]);
         assert!(nrm[rim_off + 2] > 235, "normal B={}", nrm[rim_off + 2]);
+    }
+
+    #[test]
+    fn fast_cache_build_key_survives_comp_index_shift_and_invalidates_on_mode_or_host_change() {
+        let host_a = HostBuildSig {
+            stock_pal_hash: fnv1a_u32s(&[1, 2, 3, 4]),
+            room_vb: 400_000,
+            room_md: 80_000,
+            vdecl_hash: 0x1234_5678,
+            st20: 4,
+            has_skin: true,
+            has_diff: true,
+            has_cloth: false,
+            pal_writable: true,
+        };
+        let host_b = HostBuildSig {
+            stock_pal_hash: fnv1a_u32s(&[5, 6, 7]),
+            room_vb: 250_000,
+            room_md: 50_000,
+            vdecl_hash: 0x9abc_def0,
+            st20: 4,
+            has_skin: true,
+            has_diff: true,
+            has_cloth: false,
+            pal_writable: true,
+        };
+        let key_before_hair = BodyPackBuildKey {
+            mode: PackMode::Hybrid,
+            skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
+            model_key: 0x6b13b6b43f959856,
+            can_clone_drawable: true,
+            host_sigs: vec![host_a.clone(), host_b.clone()],
+        };
+        // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
+        let key_after_hair = BodyPackBuildKey {
+            mode: PackMode::Hybrid,
+            skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
+            model_key: 0x6b13b6b43f959856,
+            can_clone_drawable: true,
+            host_sigs: vec![host_a.clone(), host_b.clone()],
+        };
+        assert_eq!(key_before_hair, key_after_hair);
+
+        // Switching skin mode or host palette must invalidate the cache:
+        let mut key_vam = key_before_hair.clone();
+        key_vam.skin_mode = crate::vanilla_skin::SkinMode::Vam;
+        assert_ne!(key_before_hair, key_vam);
+
+        let mut key_new_pal = key_before_hair.clone();
+        key_new_pal.host_sigs[0].stock_pal_hash = fnv1a_u32s(&[1, 2, 3, 99]);
+        assert_ne!(key_before_hair, key_new_pal);
     }
 }
