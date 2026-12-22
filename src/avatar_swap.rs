@@ -113,15 +113,7 @@ fn pal_mem_writable(addr: usize, len: usize) -> bool {
 /// Strictly requires `r.writable()` (NEVER `PAGE_READONLY` `0x02`!) so Darner/Windows read-only
 /// pages can never be mistaken for writable heap allocations.
 pub(crate) fn pal_mem_writable_unaligned(addr: usize, len: usize) -> bool {
-    if !valid_user_addr(addr) || len == 0 {
-        return false;
-    }
-    viper_rt::sys::query(addr).is_some_and(|r| {
-        r.writable()
-            && r.base
-                .checked_add(r.size)
-                .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
-    })
+    valid_user_addr(addr) && crate::live_ptrs::is_writable(addr, len)
 }
 
 /// Pure safety gate for `own_palette` patching: NEVER overwrite `grmModel::m_BoneIds` unless

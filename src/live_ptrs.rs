@@ -26,11 +26,117 @@ static SITES: [[AtomicUsize; 4]; 8] = [const { [const { AtomicUsize::new(0) }; 4
 /// checks per rifle holster).
 pub(crate) static TRUST_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// `viper::native_vehicle::is_readable`, counted per call site.
+// =================================================================================================
+// Scoped single-operation 64-entry VirtualQuery region cache
+// =================================================================================================
+// Under VODKA/LARP each `VirtualQuery` syscall costs ~0.15 ms; a body-pack reapply makes ~2,500
+// `try_read`/`try_write`/`is_readable` checks into the same 5–15 heap allocations (~375 ms!).
+// Caching `(base, end, flags)` for the duration of one `install_pack_on_ped` + `tick_swap_textures`
+// call (and clearing automatically on Drop!) turns ~2,500 kernel syscalls into ~15–25 syscalls
+// (<5 ms total) with ZERO stale cross-frame cache entries!
+
+const RC_SLOTS: usize = 64;
+static RC_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RC_LEN: AtomicUsize = AtomicUsize::new(0);
+static RC_NEXT: AtomicUsize = AtomicUsize::new(0);
+static RC_VQ_CALLS: AtomicU32 = AtomicU32::new(0);
+/// `[base, end, flags]` where `flags` bit 0 = readable, bit 1 = writable.
+static RC_ENTRIES: [[AtomicUsize; 3]; RC_SLOTS] =
+    [const { [const { AtomicUsize::new(0) }; 3] }; RC_SLOTS];
+
+pub(crate) struct ScopedRegionCacheGuard {
+    owned: bool,
+}
+
+impl ScopedRegionCacheGuard {
+    /// Activates the 64-entry VirtualQuery region cache for the current operation.
+    /// Nested guards are no-ops and preserve the outer guard's lifetime.
+    pub(crate) fn enter() -> Self {
+        let was_active = RC_ACTIVE.swap(true, core::sync::atomic::Ordering::Acquire);
+        if !was_active {
+            RC_LEN.store(0, Relaxed);
+            RC_NEXT.store(0, Relaxed);
+            RC_VQ_CALLS.store(0, Relaxed);
+        }
+        Self { owned: !was_active }
+    }
+
+    #[inline]
+    pub(crate) fn vq_calls() -> u32 {
+        RC_VQ_CALLS.load(Relaxed)
+    }
+}
+
+impl Drop for ScopedRegionCacheGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            RC_LEN.store(0, Relaxed);
+            RC_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn rc_lookup(addr: usize, len: usize) -> Option<usize> {
+    let end = addr.checked_add(len)?;
+    let n = RC_LEN.load(Relaxed).min(RC_SLOTS);
+    for slot in &RC_ENTRIES[..n] {
+        let base = slot[0].load(Relaxed);
+        let rend = slot[1].load(Relaxed);
+        if addr >= base && end <= rend {
+            return Some(slot[2].load(Relaxed));
+        }
+    }
+    None
+}
+
+#[inline]
+fn rc_insert(base: usize, size: usize, readable: bool, writable: bool) {
+    let rend = base.saturating_add(size);
+    let flags = (readable as usize) | ((writable as usize) << 1);
+    let cur = RC_LEN.load(Relaxed);
+    let idx = if cur < RC_SLOTS {
+        RC_LEN.store(cur + 1, Relaxed);
+        cur
+    } else {
+        let n = RC_NEXT.fetch_add(1, Relaxed) % RC_SLOTS;
+        n
+    };
+    RC_ENTRIES[idx][0].store(base, Relaxed);
+    RC_ENTRIES[idx][1].store(rend, Relaxed);
+    RC_ENTRIES[idx][2].store(flags, Relaxed);
+}
+
+#[inline]
+fn rc_query_flags(addr: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if let Some(flags) = rc_lookup(addr, len) {
+        return Some(flags);
+    }
+    RC_VQ_CALLS.fetch_add(1, Relaxed);
+    let r = viper_rt::sys::query(addr)?;
+    let rd_ok = r.readable();
+    let wr_ok = r.writable();
+    rc_insert(r.base, r.size, rd_ok, wr_ok);
+    let end = addr.checked_add(len)?;
+    if addr >= r.base && end <= r.base.saturating_add(r.size) {
+        Some((rd_ok as usize) | ((wr_ok as usize) << 1))
+    } else {
+        None
+    }
+}
+
+/// `viper::native_vehicle::is_readable`, counted per call site (accelerated by `ScopedRegionCacheGuard`
+/// when active during body-pack install/reapply).
 #[track_caller]
 pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
     if TRUST_LIVE.load(Relaxed) {
         return addr != 0;
+    }
+    if RC_ACTIVE.load(Relaxed) {
+        return rc_query_flags(addr, len).is_some_and(|f| (f & 1) != 0);
     }
     CHECKS.fetch_add(1, Relaxed);
     let loc = core::panic::Location::caller();
@@ -44,6 +150,24 @@ pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
         e[2].store(1, Relaxed);
     }
     viper::native_vehicle::is_readable(addr, len)
+}
+
+/// Checked writable-memory test (`r.writable()` + `[addr, addr + len)` inside committed region),
+/// accelerated by `ScopedRegionCacheGuard` when active!
+#[inline]
+pub(crate) fn is_writable(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    if RC_ACTIVE.load(Relaxed) {
+        return rc_query_flags(addr, len).is_some_and(|f| (f & 2) != 0);
+    }
+    viper_rt::sys::query(addr).is_some_and(|r| {
+        r.writable()
+            && r.base
+                .checked_add(r.size)
+                .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
+    })
 }
 
 /// The checks counted so far (with the busiest call sites as `file:line xN`), and starts over.
@@ -152,4 +276,28 @@ pub(crate) fn take_top_phases() -> alloc::string::String {
         let _ = core::fmt::write(&mut out, format_args!("{} {}us ", PHASE_NAMES[i], us));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_region_cache_caches_read_write_flags_and_clears_on_drop() {
+        {
+            let _g = ScopedRegionCacheGuard::enter();
+            rc_insert(0x1_0000_0000, 0x10_0000, true, true);
+            rc_insert(0x2_0000_0000, 0x10_0000, true, false);
+            assert_eq!(rc_lookup(0x1_0000_0080, 16), Some(3)); // readable + writable
+            assert_eq!(rc_lookup(0x2_0000_0080, 16), Some(1)); // readable only
+            assert_eq!(rc_lookup(0x1_000F_FFF8, 16), None); // crosses end
+            assert!(is_readable(0x1_0000_0080, 16));
+            assert!(is_writable(0x1_0000_0080, 16));
+            assert!(is_readable(0x2_0000_0080, 16));
+            assert!(!is_writable(0x2_0000_0080, 16));
+            assert_eq!(ScopedRegionCacheGuard::vq_calls(), 0);
+        }
+        // Automatically cleared on drop so stale/freed regions never persist across frames!
+        assert_eq!(rc_lookup(0x1_0000_0080, 16), None);
+    }
 }

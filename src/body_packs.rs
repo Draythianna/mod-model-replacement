@@ -109,18 +109,7 @@ fn try_read<T: Copy>(addr: usize) -> Option<T> {
 #[inline]
 fn try_write<T: Copy>(addr: usize, val: T) -> bool {
     let size = core::mem::size_of::<T>();
-    if !valid_user_addr(addr) {
-        return false;
-    }
-    let Some(r) = viper_rt::sys::query(addr) else {
-        return false;
-    };
-    if !r.writable()
-        || !r
-            .base
-            .checked_add(r.size)
-            .is_some_and(|rend| addr >= r.base && addr.checked_add(size).is_some_and(|e| e <= rend))
-    {
+    if !valid_user_addr(addr) || !crate::live_ptrs::is_writable(addr, size) {
         return false;
     }
     unsafe { core::ptr::write_unaligned(addr as *mut T, val) };
@@ -5189,15 +5178,7 @@ fn install_pack_on_ped(
         for (c, pmaps) in cands.iter_mut().zip(all_pmaps.into_iter()) {
             let orig_pal_ptr = try_read::<usize>(c.model + MODEL_BONE_PALETTE).unwrap_or(0);
             let pal_writable = plausible(orig_pal_ptr)
-                && viper_rt::sys::query(orig_pal_ptr).is_some_and(|r| {
-                    r.writable()
-                        && r.base.checked_add(r.size).is_some_and(|rend| {
-                            orig_pal_ptr >= r.base
-                                && orig_pal_ptr
-                                    .checked_add(c.stock_pal.len() * 4)
-                                    .is_some_and(|e| e <= rend)
-                        })
-                })
+                && crate::live_ptrs::is_writable(orig_pal_ptr, c.stock_pal.len() * 4)
                 && pmaps
                     .iter()
                     .any(|&pm| pal_mem_writable_unaligned(pm, c.stock_pal.len() * 2));
@@ -7733,10 +7714,11 @@ fn install_pack_on_ped(
         split_diag.join(", "),
     );
 
-    if reused_sga_count > 0 {
+    if reused_sga_count > 0 || was_fast_cache_hit {
         viper::log!(
-            "body_packs:   reused {reused_sga_count}/{} live VRAM GPU buffer pair(s) (0 sga::CreateBuffer calls)",
+            "body_packs:   reused {reused_sga_count}/{} live VRAM GPU buffer pair(s) (0 sga::CreateBuffer calls, vq_calls={})",
             built_parts.len(),
+            crate::live_ptrs::ScopedRegionCacheGuard::vq_calls(),
         );
     }
     Ok(PedPackSwap {
@@ -9987,6 +9969,7 @@ impl BodyPackManager {
         let now_ms = g.now_ms();
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
+            let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
             match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
@@ -10187,6 +10170,7 @@ impl BodyPackManager {
             match slot.watchdog.evaluate(swap_present, swap_live, cur_sig, now_ms) {
                 WatchdogDecision::Healthy | WatchdogDecision::BackoffWait => {}
                 WatchdogDecision::RebindNow => {
+                    let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
                     let was_reapply = swap_present || slot.watchdog.last_sig != 0;
                     let reusable_sga = if let Some(mut old) = slot.swap.take() {
                         let pool = old.take_reusable_sga();
