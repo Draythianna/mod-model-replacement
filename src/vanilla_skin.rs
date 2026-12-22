@@ -63,7 +63,7 @@ impl SkinMode {
     }
 }
 
-pub static SKIN_MODE: AtomicU8 = AtomicU8::new(SkinMode::Vam as u8);
+pub static SKIN_MODE: AtomicU8 = AtomicU8::new(SkinMode::VanillaHybrid as u8);
 
 #[inline]
 pub fn current_skin_mode() -> SkinMode {

@@ -1289,6 +1289,89 @@ pub(crate) fn find_exact_palette_maps(dh: usize, want: &[u16]) -> Vec<usize> {
     if !exact_hdr.is_empty() { exact_hdr } else { full_only }
 }
 
+/// Batched version of `find_exact_palette_maps`: walks `*(rd + 0x90)` **ONCE** with a shared
+/// 16-entry `RegionWritableCache` to resolve palette maps for ALL candidate components at once
+/// (eliminating redundant per-component scans during body-pack install/reapply!).
+pub(crate) fn find_exact_palette_maps_batch(dh: usize, wants: &[Vec<u16>]) -> Vec<Vec<usize>> {
+    let n = wants.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut exact_hdr: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+    let mut full_only: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+    let max_len = wants.iter().map(|w| w.len()).max().unwrap_or(0);
+    if max_len < 2 {
+        return exact_hdr;
+    }
+    let mut scratch = vec![0u16; max_len];
+    let mut seen_roots: Vec<usize> = Vec::new();
+    let mut rcache = RegionWritableCache::new();
+
+    for rd_ptr in render_data_ptrs(dh) {
+        if !crate::live_ptrs::is_readable(rd_ptr + 0x90, 8) {
+            continue;
+        }
+        let x = unsafe { rd::<usize>(rd_ptr + 0x90) };
+        if !plausible(x) || seen_roots.contains(&x) {
+            continue;
+        }
+        seen_roots.push(x);
+        let Some(xr) = viper_rt::sys::query(x).filter(|r| r.readable()) else {
+            continue;
+        };
+        let max_off = clamped_scan_len(x, xr.base, xr.size, 0x8000);
+        for off in (0..max_off).step_by(8) {
+            let y = unsafe { rd::<usize>(x + off) };
+            if !plausible(y) || (y & 7) != 0 || !rcache.is_writable(y, 6) {
+                continue;
+            }
+            let g0 = unsafe { rd::<u16>(y + 2) };
+            let g1 = unsafe { rd::<u16>(y + 4) };
+            let hdr = unsafe { rd::<u16>(y) };
+            for (wi, want) in wants.iter().enumerate() {
+                if want.len() < 2 {
+                    continue;
+                }
+                let w0 = want[0];
+                if g0 != w0 && !(w0 == u16::MAX && g0 == 0) {
+                    continue;
+                }
+                let w1 = want[1];
+                if g1 != w1 && !(w1 == u16::MAX && g1 == 0) {
+                    continue;
+                }
+                let need_bytes = 2 + want.len() * 2;
+                if !rcache.is_writable(y, need_bytes) {
+                    continue;
+                }
+                for (k, slot) in scratch[..want.len()].iter_mut().enumerate() {
+                    *slot = unsafe { rd::<u16>(y + 2 + k * 2) };
+                }
+                if !pmap_slice_matches_exact(&scratch[..want.len()], want) {
+                    continue;
+                }
+                let addr = y + 2;
+                if hdr as usize == want.len() {
+                    if !exact_hdr[wi].contains(&addr) {
+                        exact_hdr[wi].push(addr);
+                    }
+                } else if !full_only[wi].contains(&addr) {
+                    full_only[wi].push(addr);
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|i| {
+            if !exact_hdr[i].is_empty() {
+                core::mem::take(&mut exact_hdr[i])
+            } else {
+                core::mem::take(&mut full_only[i])
+            }
+        })
+        .collect()
+}
+
 #[inline]
 fn sqrt_f32_local(x: f32) -> f32 {
     if !(x > 0.0) || !x.is_finite() {

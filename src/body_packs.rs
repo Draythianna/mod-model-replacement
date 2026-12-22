@@ -4087,8 +4087,33 @@ struct LoadedPackAssets {
     tex_neutral: [Option<RuntimeTexture>; 3],
     pbr_count: u8,
     held_dicts: bool,
+    /// Cached `md_per_tri(raw_asset)` so reapplies don't rebuild a 28k-tri meshlet pack just to estimate budget.
+    cached_mpt0: Option<f32>,
     /// Cached GPU-ready `BuiltPart`s for zero-freeze reapply on ped render-data rebuilds.
     cached_build: Option<CachedBodyPackBuild>,
+}
+
+/// RAII pool of live VRAM `(vb_sga, md_sga)` buffers extracted from a previous `PedPackSwap` so a
+/// fast-cache reapply can reuse them with ZERO `sga::CreateBuffer` calls; any unconsumed buffers
+/// are automatically freed via `deferred_delete_sga_buffer` on drop!
+struct ReusableSgaPool {
+    key: BodyPackBuildKey,
+    bufs: Vec<Option<(usize, usize)>>,
+}
+
+impl Drop for ReusableSgaPool {
+    fn drop(&mut self) {
+        for pair in self.bufs.drain(..).flatten() {
+            unsafe {
+                if pair.0 != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(pair.0);
+                }
+                if pair.1 != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(pair.1);
+                }
+            }
+        }
+    }
 }
 
 /// 16-byte-aligned fixed-size heap buffer for cloned RAGE9 drawable structs (safe for SSE `movaps`).
@@ -4178,6 +4203,7 @@ impl ClonedHostDrawable {
         bone_ids: &[u32],
         sym_lo: [f32; 3],
         sym_hi: [f32; 3],
+        existing_sga: Option<(usize, usize)>,
     ) -> Option<Self> {
         if !plausible(orig_drw)
             || !plausible(orig_model)
@@ -4203,13 +4229,18 @@ impl ClonedHostDrawable {
         let md_bytes = unsafe {
             core::slice::from_raw_parts(md_words.as_ptr() as *const u8, md_words.len() * 4)
         };
-        let new_vb_sga = unsafe { sga_flush::create_sga_buffer_like(orig_vb, vb_bytes) }?;
-        let new_md_sga = match unsafe { sga_flush::create_sga_buffer_like(orig_md_buf, md_bytes) } {
-            Some(b) => b,
-            None => {
-                unsafe { let _ = sga_flush::deferred_delete_sga_buffer(new_vb_sga); }
-                return None;
-            }
+        let (new_vb_sga, new_md_sga) = if let Some((vb_sga, md_sga)) = existing_sga.filter(|&(v, m)| plausible(v) && plausible(m)) {
+            (vb_sga, md_sga)
+        } else {
+            let vb_sga = unsafe { sga_flush::create_sga_buffer_like(orig_vb, vb_bytes) }?;
+            let md_sga = match unsafe { sga_flush::create_sga_buffer_like(orig_md_buf, md_bytes) } {
+                Some(b) => b,
+                None => {
+                    unsafe { let _ = sga_flush::deferred_delete_sga_buffer(vb_sga); }
+                    return None;
+                }
+            };
+            (vb_sga, md_sga)
         };
 
         // Clone VCL and patch channel offsets + vertex count.
@@ -4405,9 +4436,27 @@ struct PedPackSwap {
     bone_stats: DirectBoneStats,
     swapped_verts: usize,
     swapped_tris: usize,
+    build_key: Option<BodyPackBuildKey>,
+    was_fast_cache_hit: bool,
 }
 
 impl PedPackSwap {
+    /// Extracts live VRAM `(vb_sga, md_sga)` buffers for reuse across a fast-cache reapply,
+    /// zeroing the slots on `self.cloned_drws` so `restore_for_ped` won't delete them.
+    fn take_reusable_sga(&mut self) -> Option<ReusableSgaPool> {
+        let key = self.build_key.take()?;
+        if self.cloned_drws.is_empty() {
+            return None;
+        }
+        let mut bufs = Vec::with_capacity(self.cloned_drws.len());
+        for c in &mut self.cloned_drws {
+            let pair = (c.new_vb_sga, c.new_md_sga);
+            c.new_vb_sga = 0;
+            c.new_md_sga = 0;
+            bufs.push(Some(pair));
+        }
+        Some(ReusableSgaPool { key, bufs })
+    }
     fn is_live(&self) -> bool {
         (!self.parts.is_empty() || !self.cloned_drws.is_empty())
             && self.parts.iter().all(HostPatch::live)
@@ -4456,8 +4505,12 @@ impl PedPackSwap {
         }
         for c in self.cloned_drws.drain(..) {
             unsafe {
-                let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
-                let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
+                if c.new_vb_sga != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
+                }
+                if c.new_md_sga != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
+                }
             }
         }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
@@ -4686,6 +4739,7 @@ fn install_pack_on_ped(
     ped: &Ped<'_>,
     loaded: &mut LoadedPackAssets,
     mode: PackMode,
+    mut reusable_sga: Option<ReusableSgaPool>,
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
@@ -5076,42 +5130,6 @@ fn install_pack_on_ped(
             continue;
         }
 
-        let orig_pal_u16: Vec<u16> = stock_pal
-            .iter()
-            .map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16)
-            .collect();
-        let pmaps = find_exact_palette_maps(dh, &orig_pal_u16);
-        let orig_pal_ptr = try_read::<usize>(model + MODEL_BONE_PALETTE).unwrap_or(0);
-        let pal_writable = plausible(orig_pal_ptr)
-            && viper_rt::sys::query(orig_pal_ptr).is_some_and(|r| {
-                r.writable()
-                    && r.base.checked_add(r.size).is_some_and(|rend| {
-                        orig_pal_ptr >= r.base
-                            && orig_pal_ptr
-                                .checked_add(stock_pal.len() * 4)
-                                .is_some_and(|e| e <= rend)
-                    })
-            })
-            && pmaps
-                .iter()
-                .any(|&pm| pal_mem_writable_unaligned(pm, stock_pal.len() * 2));
-        // Always compute TRUE `stock_pal` mapping & per-joint costs FIRST so dominant-bone
-        // triangle groups naturally route to their native anatomical host (`comp[7]` upper body,
-        // `comp[5]` lower body, `comp[6]` legs/hands) with ZERO `pmap` mutation whenever possible!
-        let (map_vec, cost_vec) = {
-            let (m, _) = map_to_palette(skel, &stock_pal, &targets, &parents, &binds);
-            let c: Vec<f32> = targets
-                .iter()
-                .map(|t| map_to_palette(skel, &stock_pal, core::slice::from_ref(t), &parents, &binds).1)
-                .collect();
-            (m, c)
-        };
-        let full_merged_pal = if !pmaps.is_empty() && pal_writable {
-            patch_host_palette_in_place(&stock_pal, &needed_pal)
-        } else {
-            None
-        };
-
         let mut sgs = Vec::new();
         for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
             if let Some(sgp) = try_read::<usize>(entry + sg_off) {
@@ -5137,11 +5155,11 @@ fn install_pack_on_ped(
             gd,
             vcl,
             stock_pal,
-            pmaps,
-            pal_writable,
-            full_merged_pal,
-            map: map_vec,
-            cost: cost_vec,
+            pmaps: Vec::new(),
+            pal_writable: false,
+            full_merged_pal: None,
+            map: Vec::new(),
+            cost: Vec::new(),
             sgs,
             visible,
             has_cloth,
@@ -5152,6 +5170,46 @@ fn install_pack_on_ped(
             room,
             vpv,
         });
+    }
+
+    // Resolve palette maps for ALL viable candidates in ONE batched scan of `*(rd + 0x90)`
+    // instead of 6 separate scans, and defer expensive `map_to_palette` (`85 × 6` calls) until
+    // a fast-cache miss!
+    if !cands.is_empty() {
+        let orig_pals_u16: Vec<Vec<u16>> = cands
+            .iter()
+            .map(|c| {
+                c.stock_pal
+                    .iter()
+                    .map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16)
+                    .collect()
+            })
+            .collect();
+        let all_pmaps = crate::avatar_swap::find_exact_palette_maps_batch(dh, &orig_pals_u16);
+        for (c, pmaps) in cands.iter_mut().zip(all_pmaps.into_iter()) {
+            let orig_pal_ptr = try_read::<usize>(c.model + MODEL_BONE_PALETTE).unwrap_or(0);
+            let pal_writable = plausible(orig_pal_ptr)
+                && viper_rt::sys::query(orig_pal_ptr).is_some_and(|r| {
+                    r.writable()
+                        && r.base.checked_add(r.size).is_some_and(|rend| {
+                            orig_pal_ptr >= r.base
+                                && orig_pal_ptr
+                                    .checked_add(c.stock_pal.len() * 4)
+                                    .is_some_and(|e| e <= rend)
+                        })
+                })
+                && pmaps
+                    .iter()
+                    .any(|&pm| pal_mem_writable_unaligned(pm, c.stock_pal.len() * 2));
+            let full_merged_pal = if !pmaps.is_empty() && pal_writable {
+                patch_host_palette_in_place(&c.stock_pal, &needed_pal)
+            } else {
+                None
+            };
+            c.pmaps = pmaps;
+            c.pal_writable = pal_writable;
+            c.full_merged_pal = full_merged_pal;
+        }
     }
 
     viper::log!(
@@ -5190,7 +5248,14 @@ fn install_pack_on_ped(
         build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
     };
     let total_tris = raw_asset.indices.len() / 3;
-    let mpt0 = md_per_tri(raw_asset);
+    let mpt0 = match loaded.cached_mpt0 {
+        Some(v) => v,
+        None => {
+            let v = md_per_tri(raw_asset);
+            loaded.cached_mpt0 = Some(v);
+            v
+        }
+    };
     let vpt0 = raw_asset.positions.len() as f32 / total_tris.max(1) as f32;
     let host_infos: Vec<HostFilterInfo> = cands
         .iter()
@@ -5282,6 +5347,7 @@ fn install_pack_on_ped(
             (parts, cb.debug_bounds, cb.vs_lo, cb.vs_hi, cb.was_simplified)
         });
 
+    let was_fast_cache_hit = cached_hit.is_some();
     let (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified) = if let Some((bp, db, vlo, vhi, ws)) = cached_hit {
         let cv: usize = bp.iter().map(|p| p.order_len).sum();
         let ct: usize = bp.iter().map(|p| p.tris).sum();
@@ -5296,6 +5362,16 @@ fn install_pack_on_ped(
         );
         (bp, db, vlo, vhi, ws)
     } else {
+    // Compute TRUE `stock_pal` mapping & per-joint costs lazily ONLY on a cache miss!
+    for c in &mut cands {
+        let (m, _) = map_to_palette(skel, &c.stock_pal, &targets, &parents, &binds);
+        let cost: Vec<f32> = targets
+            .iter()
+            .map(|t| map_to_palette(skel, &c.stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+            .collect();
+        c.map = m;
+        c.cost = cost;
+    }
     let budgets = |cands: &[Cand], mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
         (0..cands.len())
             .map(|ci| {
@@ -6660,7 +6736,7 @@ fn install_pack_on_ped(
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
     loaded.cached_build = Some(CachedBodyPackBuild {
-        key: build_key,
+        key: build_key.clone(),
         built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
         debug_bounds,
         vs_lo,
@@ -6703,7 +6779,12 @@ fn install_pack_on_ped(
         vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
     ];
 
-    for b in &built_parts {
+    let can_reuse_sga = reusable_sga
+        .as_ref()
+        .is_some_and(|pool| pool.key == build_key && pool.bufs.len() == built_parts.len());
+    let mut reused_sga_count = 0usize;
+
+    for (bi, b) in built_parts.iter().enumerate() {
         let cand = &cands[b.ci];
         let (vb_len, md_len, md_cpu) = cand.room;
         if !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
@@ -6727,6 +6808,12 @@ fn install_pack_on_ped(
 
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
+        let existing_sga = if can_reuse_sga {
+            reusable_sga.as_mut().and_then(|pool| pool.bufs[bi].take())
+        } else {
+            None
+        };
+        let used_existing_sga = existing_sga.is_some();
         let cloned_opt = if can_clone_drawable {
             ClonedHostDrawable::build(
                 cand.idx,
@@ -6745,10 +6832,19 @@ fn install_pack_on_ped(
                 eff_bone_ids,
                 sym_lo,
                 sym_hi,
+                existing_sga,
             )
         } else {
             None
         };
+        if cloned_opt.is_some() && used_existing_sga {
+            reused_sga_count += 1;
+        } else if let Some((vb_sga, md_sga)) = existing_sga {
+            // Put unused buffers back so RAII drop frees them cleanly!
+            if let Some(pool) = reusable_sga.as_mut() {
+                pool.bufs[bi] = Some((vb_sga, md_sga));
+            }
+        }
         let is_cloned = cloned_opt.is_some();
 
         let (vcl_ok, md_ok, mut drw_b, mut maabbs);
@@ -7637,6 +7733,12 @@ fn install_pack_on_ped(
         split_diag.join(", "),
     );
 
+    if reused_sga_count > 0 {
+        viper::log!(
+            "body_packs:   reused {reused_sga_count}/{} live VRAM GPU buffer pair(s) (0 sga::CreateBuffer calls)",
+            built_parts.len(),
+        );
+    }
     Ok(PedPackSwap {
         ped_addr,
         dh,
@@ -7689,6 +7791,8 @@ fn install_pack_on_ped(
         bone_stats,
         swapped_verts,
         swapped_tris,
+        build_key: Some(build_key),
+        was_fast_cache_hit,
     })
 }
 
@@ -9032,7 +9136,9 @@ fn tick_swap_textures(
                 lyr0,
             );
         }
-        log_shading_comparison(swap);
+        if !swap.was_fast_cache_hit {
+            log_shading_comparison(swap);
+        }
         }
         return;
     }
@@ -9830,6 +9936,7 @@ impl BodyPackManager {
             tex_neutral,
             pbr_count,
             held_dicts: false,
+            cached_mpt0: None,
             cached_build: None,
         });
         Ok(self.cache.len() - 1)
@@ -9880,7 +9987,7 @@ impl BodyPackManager {
         let now_ms = g.now_ms();
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
-            match install_pack_on_ped(&ped, &mut self.cache[ci], mode) {
+            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
                     tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
@@ -10081,10 +10188,14 @@ impl BodyPackManager {
                 WatchdogDecision::Healthy | WatchdogDecision::BackoffWait => {}
                 WatchdogDecision::RebindNow => {
                     let was_reapply = swap_present || slot.watchdog.last_sig != 0;
-                    if let Some(mut old) = slot.swap.take() {
+                    let reusable_sga = if let Some(mut old) = slot.swap.take() {
+                        let pool = old.take_reusable_sga();
                         old.restore_for_ped(Some(&ped));
-                    }
-                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode) {
+                        pool
+                    } else {
+                        None
+                    };
+                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga) {
                         Ok(mut fresh) => {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
