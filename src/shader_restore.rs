@@ -154,7 +154,7 @@ impl ShaderSlotOps for LiveShaderOps {
     }
 
     fn get_texture_view(&self, data: usize, slot: u16) -> usize {
-        native_mesh::instance_get_texture_view(data, slot)
+        crate::sga_flush::safe_instance_get_texture_view(data, slot).unwrap_or(0)
     }
 
     fn is_our_view(&self, view: usize) -> bool {

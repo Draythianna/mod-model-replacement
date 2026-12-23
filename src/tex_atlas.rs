@@ -35,6 +35,8 @@ pub struct MaterialAtlasResult {
     pub diffuse: Option<(u32, u32, Vec<u8>)>,
     /// Optional packed RGBA8 normal atlas (present when >= 1 active material had `normal_image`).
     pub normal: Option<(u32, u32, Vec<u8>)>,
+    /// Optional packed RGBA8 emissive atlas (present when >= 1 active material is emissive).
+    pub emissive: Option<(u32, u32, Vec<u8>)>,
     /// Number of distinct active opaque materials packed into the atlas.
     pub material_count: usize,
     /// Number of materials whose texture was decoded.
@@ -406,10 +408,77 @@ fn blit_tile_with_bleed(
     }
 }
 
+/// Converts an emissive RGB multiplier (which may exceed 1.0 via `KHR_materials_emissive_strength`)
+/// into an opaque RGBA8 color for the emissive atlas.
+#[inline]
+fn emissive_rgb_to_rgba8(rgb: [f32; 3]) -> [u8; 4] {
+    let c = |v: f32| -> u8 {
+        if !v.is_finite() {
+            0
+        } else {
+            ((v.clamp(0.0, 1.0) * 255.0) + 0.5) as u8
+        }
+    };
+    [c(rgb[0]), c(rgb[1]), c(rgb[2]), 255]
+}
+
+/// Bilinearly resamples an emissive texture to `(dst_w, dst_h)` and modulates by `eff_rgb`
+/// (allowing `eff_rgb[ch] > 1.0` from `KHR_materials_emissive_strength` before saturating to 255).
+fn resample_emissive_tile(
+    src: &DecodedTexture,
+    dst_w: u32,
+    dst_h: u32,
+    eff_rgb: [f32; 3],
+) -> Vec<[u8; 4]> {
+    let sw = src.width.max(1) as usize;
+    let sh = src.height.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mul = [
+        eff_rgb[0].clamp(0.0, 2.0),
+        eff_rgb[1].clamp(0.0, 2.0),
+        eff_rgb[2].clamp(0.0, 2.0),
+    ];
+    let mut out = vec![[0u8, 0, 0, 255]; dw * dh];
+    for dy in 0..dh {
+        let sy_f = if dh == 1 {
+            0.0
+        } else {
+            ((dy as f32 + 0.5) * (sh as f32) / (dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32)
+        };
+        let y0 = sy_f as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = sy_f - (y0 as f32);
+        for dx in 0..dw {
+            let sx_f = if dw == 1 {
+                0.0
+            } else {
+                ((dx as f32 + 0.5) * (sw as f32) / (dw as f32) - 0.5).clamp(0.0, (sw - 1) as f32)
+            };
+            let x0 = sx_f as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = sx_f - (x0 as f32);
+            let p00 = src.pixels[y0 * sw + x0];
+            let p10 = src.pixels[y0 * sw + x1];
+            let p01 = src.pixels[y1 * sw + x0];
+            let p11 = src.pixels[y1 * sw + x1];
+            let mut px = [0u8, 0, 0, 255];
+            for ch in 0..3 {
+                let top = p00[ch] as f32 * (1.0 - tx) + p10[ch] as f32 * tx;
+                let bot = p01[ch] as f32 * (1.0 - tx) + p11[ch] as f32 * tx;
+                let val = (top * (1.0 - ty) + bot * ty) * mul[ch];
+                px[ch] = (val.clamp(0.0, 255.0) + 0.5) as u8;
+            }
+            out[dy * dw + dx] = px;
+        }
+    }
+    out
+}
+
 /// Packs all active opaque materials of `asset` into a single tight power-of-two diffuse atlas
 /// (and optional normal atlas) without external GLB `alphaMode` hints.
 pub fn build_material_atlas(asset: &GlbAsset) -> MaterialAtlasResult {
-    build_material_atlas_with_blend(asset, &[])
+    build_material_atlas_with_blend_and_emissive(asset, &[], &[])
 }
 
 /// Packs all active opaque materials of `asset` into a single tight power-of-two diffuse atlas
@@ -419,12 +488,23 @@ pub fn build_material_atlas_with_blend(
     asset: &GlbAsset,
     blend_hints: &[bool],
 ) -> MaterialAtlasResult {
+    build_material_atlas_with_blend_and_emissive(asset, blend_hints, &[])
+}
+
+/// Packs all active opaque materials of `asset` into tight power-of-two diffuse, optional normal,
+/// and optional glTF 2.0 emissive atlases, skipping transparent overlay shells.
+pub fn build_material_atlas_with_blend_and_emissive(
+    asset: &GlbAsset,
+    blend_hints: &[bool],
+    emissive_mats: &[crate::emissive::GlbEmissiveMat],
+) -> MaterialAtlasResult {
     let tri_count = asset.indices.len() / 3;
     if asset.materials.is_empty() || tri_count == 0 {
         return MaterialAtlasResult {
             asset: asset.clone(),
             diffuse: None,
             normal: None,
+            emissive: None,
             material_count: 0,
             decoded_textures: 0,
             split_verts: 0,
@@ -539,13 +619,35 @@ pub fn build_material_atlas_with_blend(
             Some((4, 4, rgba))
         };
         let normal = mat.normal_image.as_ref().and_then(|img| {
-            let dec = tex_decode::decode_image_rgba8_max(&img.bytes, 2048)?;
+            let dec = tex_decode::decode_image_rgba8_max(&img.bytes, 1024)?;
             let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
             for px in dec.pixels {
                 rgba.extend_from_slice(&px);
             }
             Some((dec.width, dec.height, rgba))
         });
+        let emissive = emissive_mats
+            .get(mi as usize)
+            .filter(|e| e.is_emissive())
+            .and_then(|em| {
+                let eff = em.effective_rgb();
+                if let Some(ref raw) = em.image_bytes {
+                    let dec = tex_decode::decode_image_rgba8_max(raw, 1024)?;
+                    let pixels = resample_emissive_tile(&dec, dec.width, dec.height, eff);
+                    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+                    for px in pixels {
+                        rgba.extend_from_slice(&px);
+                    }
+                    Some((dec.width, dec.height, rgba))
+                } else {
+                    let solid = emissive_rgb_to_rgba8(eff);
+                    let mut rgba = Vec::with_capacity(16 * 4);
+                    for _ in 0..16 {
+                        rgba.extend_from_slice(&solid);
+                    }
+                    Some((4, 4, rgba))
+                }
+            });
         let out_asset = if skipped_mats.is_empty() {
             asset.clone()
         } else {
@@ -555,6 +657,7 @@ pub fn build_material_atlas_with_blend(
             asset: out_asset,
             diffuse,
             normal,
+            emissive,
             material_count: 1,
             decoded_textures,
             split_verts: 0,
@@ -581,10 +684,31 @@ pub fn build_material_atlas_with_blend(
     let any_normal = active_mats
         .iter()
         .any(|&(m, _)| asset.materials[m as usize].normal_image.is_some());
+    // Keep normal & emissive atlases at half resolution (`1024x1024`, 4 MiB DDS each instead of
+    // 16 MiB) so queuing diffuse (16 MiB) + normal (4 MiB) + emissive (4 MiB) simultaneously
+    // stays safely under RAGE9 TexMgr's streaming ring while preserving exact UV cell ratios!
+    let aux_dim = atlas_dim / 2;
+    let aux_cell_size = cell_size / 2;
+    let aux_pad = (pad / 2).max(1);
+    let aux_inner_size = aux_cell_size - aux_pad * 2;
     let mut normal_atlas = any_normal.then(|| {
-        let mut buf = vec![0u8; (atlas_dim as usize) * (atlas_dim as usize) * 4];
+        let mut buf = vec![0u8; (aux_dim as usize) * (aux_dim as usize) * 4];
         for px in buf.chunks_exact_mut(4) {
             px.copy_from_slice(&[128, 128, 255, 255]);
+        }
+        buf
+    });
+    let any_emissive = active_mats
+        .iter()
+        .any(|&(m, _)| emissive_mats.get(m as usize).is_some_and(|e| e.is_emissive()));
+    let em_dim = aux_dim;
+    let em_cell_size = aux_cell_size;
+    let em_pad = aux_pad;
+    let em_inner_size = aux_inner_size;
+    let mut emissive_atlas = any_emissive.then(|| {
+        let mut buf = vec![0u8; (em_dim as usize) * (em_dim as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 255]);
         }
         buf
     });
@@ -621,25 +745,57 @@ pub fn build_material_atlas_with_blend(
         );
 
         if let Some(ref mut natlas) = normal_atlas {
+            let n_cell_x = col * aux_cell_size;
+            let n_cell_y = row * aux_cell_size;
             let n_px = if let Some(ref nimg) = mat.normal_image {
-                if let Some(dec) = tex_decode::decode_image_rgba8_max(&nimg.bytes, inner_size) {
-                    resample_tile(&dec, inner_size, inner_size, None, true)
+                if let Some(dec) = tex_decode::decode_image_rgba8_max(&nimg.bytes, aux_inner_size) {
+                    resample_tile(&dec, aux_inner_size, aux_inner_size, None, true)
                 } else {
-                    vec![[128u8, 128, 255, 255]; (inner_size * inner_size) as usize]
+                    vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
                 }
             } else {
-                vec![[128u8, 128, 255, 255]; (inner_size * inner_size) as usize]
+                vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
             };
             blit_tile_with_bleed(
                 natlas,
-                atlas_dim,
-                cell_x,
-                cell_y,
-                cell_size,
-                pad,
+                aux_dim,
+                n_cell_x,
+                n_cell_y,
+                aux_cell_size,
+                aux_pad,
                 &n_px,
-                inner_size,
-                inner_size,
+                aux_inner_size,
+                aux_inner_size,
+            );
+        }
+
+        if let Some(ref mut eatlas) = emissive_atlas {
+            let em_cell_x = col * em_cell_size;
+            let em_cell_y = row * em_cell_size;
+            let e_px = if let Some(em) = emissive_mats.get(mat_idx as usize).filter(|e| e.is_emissive()) {
+                let eff = em.effective_rgb();
+                if let Some(ref raw) = em.image_bytes {
+                    if let Some(dec) = tex_decode::decode_image_rgba8_max(raw, em_inner_size) {
+                        resample_emissive_tile(&dec, em_inner_size, em_inner_size, eff)
+                    } else {
+                        vec![emissive_rgb_to_rgba8(eff); (em_inner_size * em_inner_size) as usize]
+                    }
+                } else {
+                    vec![emissive_rgb_to_rgba8(eff); (em_inner_size * em_inner_size) as usize]
+                }
+            } else {
+                vec![[0u8, 0, 0, 255]; (em_inner_size * em_inner_size) as usize]
+            };
+            blit_tile_with_bleed(
+                eatlas,
+                em_dim,
+                em_cell_x,
+                em_cell_y,
+                em_cell_size,
+                em_pad,
+                &e_px,
+                em_inner_size,
+                em_inner_size,
             );
         }
 
@@ -660,7 +816,8 @@ pub fn build_material_atlas_with_blend(
     MaterialAtlasResult {
         asset: remapped_asset,
         diffuse: Some((atlas_dim, atlas_dim, diffuse_atlas)),
-        normal: normal_atlas.map(|n| (atlas_dim, atlas_dim, n)),
+        normal: normal_atlas.map(|n| (aux_dim, aux_dim, n)),
+        emissive: emissive_atlas.map(|e| (em_dim, em_dim, e)),
         material_count: active_mats.len(),
         decoded_textures,
         split_verts,
@@ -998,6 +1155,29 @@ mod tests {
             glb.push(b' ');
         }
         assert_eq!(extract_glb_blend_materials(&glb), vec![false, true, true]);
+    }
+
+    #[test]
+    fn multi_material_emissive_atlas_isolates_glowing_tile() {
+        let asset = dummy_asset_with_mats(2);
+        let emissive_mats = vec![
+            crate::emissive::GlbEmissiveMat::default(),
+            crate::emissive::GlbEmissiveMat {
+                factor: [0.0, 0.5, 1.0],
+                strength: 1.0,
+                image_bytes: None,
+            },
+        ];
+        let res = build_material_atlas_with_blend_and_emissive(&asset, &[], &emissive_mats);
+        assert_eq!(res.grid_side, 2);
+        let (ew, eh, ref epx) = res.emissive.expect("emissive atlas should be built");
+        assert_eq!((ew, eh), (1024, 1024));
+        // Tile 0 (mat 0, non-emissive) center at (256, 256) must be black [0, 0, 0, 255].
+        let off0 = (256 * 1024 + 256) * 4;
+        assert_eq!(&epx[off0..off0 + 4], &[0, 0, 0, 255]);
+        // Tile 1 (mat 1, cyan emissive [0, 0.5, 1.0]) center at (768, 256) must be [0, 128, 255, 255].
+        let off1 = (256 * 1024 + 768) * 4;
+        assert_eq!(&epx[off1..off1 + 4], &[0, 128, 255, 255]);
     }
 }
 

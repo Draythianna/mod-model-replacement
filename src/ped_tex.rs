@@ -4,7 +4,7 @@
 //! shader. Its three calls are redirected here: the original runs, then the textures of the
 //! character a swapped component shows are set on top.
 
-use core::sync::atomic::{AtomicUsize, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
 const SETTER_RVA: u32 = 0x0029_3C10;
 /// `grmShaderGroup` texture-by-name setter: (texture, group, name hash).
@@ -91,16 +91,126 @@ const ALT_DRW_CALL_SITES: [u32; 1] = [0x027A_5CE1];
 static ALT_DRW_SAVED: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Render data whose host components must never take the alternate drawable, and the host mask.
-/// Alternate-drawable list heads `(head, component)` of host components, snapshotted by the game
-/// thread (see [`note_alt_list`]).
+/// Lock-free double-buffered alternate-drawable list heads `(head, component)` of host components,
+/// snapshotted by the game thread (see [`note_alt_list`]). Readers acquire `ALT_LIST_ACTIVE` and
+/// scan that bank without ever seeing a cleared or half-written slot while the game thread updates
+/// the inactive bank and atomically flips `ALT_LIST_ACTIVE`.
 const ALT_LIST_SLOTS: usize = 64;
-static ALT_LISTS: [[AtomicUsize; 2]; ALT_LIST_SLOTS] = [const { [const { AtomicUsize::new(0) }; 2] }; ALT_LIST_SLOTS];
-static ALT_LIST_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// When each `ALT_LISTS` entry was last seen (`ALT_GEN` of that game tick).
+struct AltListBank {
+    count: AtomicUsize,
+    slots: [[AtomicUsize; 2]; ALT_LIST_SLOTS],
+}
+impl AltListBank {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            slots: [const { [const { AtomicUsize::new(0) }; 2] }; ALT_LIST_SLOTS],
+        }
+    }
+}
+static ALT_LIST_BANKS: [AltListBank; 2] = [AltListBank::new(), AltListBank::new()];
+static ALT_LIST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// When each `ALT_LIST` entry in the active bank was last seen (`ALT_GEN` of that game tick).
 static ALT_LIST_SEEN: [AtomicUsize; ALT_LIST_SLOTS] = [const { AtomicUsize::new(0) }; ALT_LIST_SLOTS];
 /// Game-thread snapshot generation, bumped by [`begin_alt_snapshot`] once per tick.
 static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
+/// Count of distinct `alt_list` heads discovered after initial install (diagnostic).
+pub static ALT_LIST_NEW_HEADS: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free per-thread handoff from `get_comp_hook` (`0x027A_5C41`) -> `alt_drw_hook` (`0x027A_5CE1`).
+/// RAGE9 allocates `*(entry + 0x50)` (`alt_list`) from a per-frame ring buffer, so matching by
+/// `list` address alone races with new ring-buffer allocations and causes vanilla<->replacement
+/// flicker. Instead, `get_comp_hook` (which runs `0xA0` bytes earlier on the exact same thread and
+/// already knows with 100% certainty whether `(hd_drw, hd_sg)` is a cloned host vs a nearby NPC)
+/// sets or clears this thread's bit using `gs:[0x48]` (Windows x64 TEB CurrentThreadId, zero TLS!).
+/// Packed `u64`: `(tid << 32) | suppress_bit (0 or 1)`.
+const THREAD_ALT_SLOTS: usize = 64;
+static THREAD_ALT_SUPPRESS: [AtomicU64; THREAD_ALT_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_ALT_SLOTS];
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline(always)]
+fn current_tid() -> u32 {
+    let tid: u32;
+    unsafe {
+        core::arch::asm!(
+            "mov {:e}, dword ptr gs:[0x48]",
+            out(reg) tid,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    tid
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[inline(always)]
+fn current_tid() -> u32 {
+    1
+}
+
+#[inline]
+fn tid_hash(tid: u32) -> usize {
+    ((tid.wrapping_mul(0x9E37_79B1)) >> 26) as usize & (THREAD_ALT_SLOTS - 1)
+}
+
+#[inline]
+fn set_thread_alt_suppress(tid: u32, suppress: bool) {
+    if tid == 0 {
+        return;
+    }
+    let h = tid_hash(tid);
+    let val = ((tid as u64) << 32) | u64::from(suppress);
+    for k in 0..8usize {
+        let idx = (h + k) & (THREAD_ALT_SLOTS - 1);
+        let cur = THREAD_ALT_SUPPRESS[idx].load(Relaxed);
+        let cur_tid = (cur >> 32) as u32;
+        if cur_tid == tid {
+            THREAD_ALT_SUPPRESS[idx].store(val, Relaxed);
+            return;
+        }
+        if cur == 0 {
+            if !suppress {
+                return;
+            }
+            if THREAD_ALT_SUPPRESS[idx]
+                .compare_exchange(0, val, Relaxed, Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    if suppress {
+        THREAD_ALT_SUPPRESS[h].store(val, Relaxed);
+    }
+}
+
+#[inline]
+fn is_thread_alt_suppressed(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let h = tid_hash(tid);
+    for k in 0..8usize {
+        let idx = (h + k) & (THREAD_ALT_SLOTS - 1);
+        let cur = THREAD_ALT_SUPPRESS[idx].load(Relaxed);
+        let cur_tid = (cur >> 32) as u32;
+        if cur_tid == tid {
+            return (cur & 1) != 0;
+        }
+        if cur == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
+fn clear_all_thread_alt_suppress() {
+    for slot in &THREAD_ALT_SUPPRESS {
+        slot.store(0, Relaxed);
+    }
+}
 /// The host drawables holding the custom model, with their component: a node whose drawable is one
 /// of these draws the custom model with the garment's own shader group (its white fabric texture,
 /// over the properly shaded custom model), wherever the node's list belongs.
@@ -371,20 +481,30 @@ static SG_MAP: [[AtomicUsize; 2]; SLOTS] = [const { [const { AtomicUsize::new(0)
 static SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static SG_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
+/// Diagnostic counter for cloned-drawable substitutions in `get_comp_hook` (capped at 64 to avoid
+/// render-thread atomic contention).
+pub static DRW_CLONE_HITS: AtomicUsize = AtomicUsize::new(0);
 
-/// Independent avatar-swap / body-pack LOD-0 pin & borrowed-SG table in `sub_1402A8970`:
-/// `[drw_hd, expected_orig_sg_hd, target_sg_or_zero]`.
+/// Lock-free double-buffered avatar-swap / body-pack LOD-0 pin, borrowed-SG & cloned-drawable
+/// table in `sub_1402A8970`: `[drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero]`.
 ///
 /// Keying by BOTH `drw_hd` (`*(entry + 0x30)`) AND `expected_orig_sg_hd` (`*(entry + 0x38)`) gives
-/// 100% Frame-0 rebuild safety:
-/// - We NEVER overwrite `COMP_SG_HD/MID/LOW` or `COMP_DRW_MID/LOW` inside `CPedRenderData`, so
-///   RAGE9 never double-frees a duplicated `grmShaderGroup*` (`game+0x53faef9`) on hairstyle
-///   previews or outfit rebuilds!
-/// - The instant `CPedRenderData` is rebuilt with fresh `grmShaderGroup*` allocations,
-///   `*(entry + 0x38) != expected_orig_sg_hd`, immediately disabling stale LOD pinning and SG
-///   borrowing before the next watchdog tick even runs!
-static PACK_SG_MAP: [[AtomicUsize; 3]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; PACK_SLOTS];
-static PACK_SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 100% Frame-0 rebuild safety, and double-buffering (`PACK_SG_ACTIVE`) guarantees the render
+/// thread never observes a partially updated or cleared table mid-frame!
+struct PackSgBank {
+    count: AtomicUsize,
+    slots: [[AtomicUsize; 4]; PACK_SLOTS],
+}
+impl PackSgBank {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            slots: [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS],
+        }
+    }
+}
+static PACK_SG_BANKS: [PackSgBank; 2] = [PackSgBank::new(), PackSgBank::new()];
+static PACK_SG_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Independent avatar-swap / body-pack same-ped material lender `(CPedDrawHandler*, expected_rd*,
 /// lender_comp)` + targets `[dh, comp, borrow_flag (0 = own mat + clear 0x822F6C34, 1 = borrow lender + clear 0x822F6C34)]`.
@@ -406,6 +526,49 @@ type SetTex = unsafe extern "C" fn(usize, usize, u64) -> usize;
 type MatSetup = unsafe extern "C" fn(usize, usize, usize, u32, u8) -> usize;
 type GetComp = unsafe extern "C" fn(usize, u8, *mut usize, *mut usize, *mut u8, *mut u8) -> usize;
 type BindGlobalTex = unsafe extern "C" fn(usize) -> usize;
+/// `PedDraw_BindCompBufferGlobal` (`0x144E2F970`): binds global shader buffer `0x2737F80B` from a
+/// `{ptr, count}` entry, or the game's empty default when the entry is empty.
+type BindCompBuffer = unsafe extern "C" fn(*const u64);
+const BIND_COMP_BUFFER_RVA: usize = 0x04E2_F970;
+
+/// `*(dh + 0x5C0) + comp * 0x80 + 0x30`: the material block's three texture references, with
+/// their current values (plain reads: `dh` is the live handler the game is drawing).
+fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
+    if dh < 0x1_0000 || comp >= 64 {
+        return None;
+    }
+    let base = unsafe { *((dh + 0x5C0) as *const usize) };
+    if base < 0x1_0000 {
+        return None;
+    }
+    let at = base + comp as usize * 0x80 + 0x30;
+    Some((at, unsafe { core::ptr::read_unaligned(at as *const [usize; 3]) }))
+}
+
+/// Test switch `strip_tattoos` (default off): while a custom model or body pack piece draws,
+/// bind the game's empty default for the per-ped buffer `PedDraw_SetupComponentMaterial` takes
+/// from `dh + 0x880` (0.4.3-beta.2: removed all tattoos but two) and empty the material block's
+/// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
+/// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
+pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+#[inline]
+pub fn match_pack_comp_override_with_drw(
+    hd_drw: usize,
+    hd_sg: usize,
+    entries: &[(usize, usize, usize, usize)],
+) -> Option<(usize, usize)> {
+    if hd_drw == 0 || hd_sg == 0 {
+        return None;
+    }
+    for &(drw, orig_sg, target_sg, cloned_drw) in entries {
+        if drw == hd_drw && orig_sg == hd_sg {
+            return Some((target_sg, cloned_drw));
+        }
+    }
+    None
+}
 
 /// Pure decision helper for `get_comp_hook`'s pack LOD-0 pinning & borrowed-SG override:
 /// returns `Some(target_sg_or_zero)` iff `entry`'s live `(hd_drw, hd_sg)` matches an active entry.
@@ -430,15 +593,15 @@ pub fn match_pack_comp_override(
 
 type AltDrw = unsafe extern "C" fn(usize, i32, u32) -> usize;
 
-/// The host component whose alternate-drawable list head is `list`, from the snapshot the game
-/// thread takes every tick (value compares only: the render thread never dereferences render data,
-/// which an outfit change can free under it).
+/// The host component whose alternate-drawable list head is `list`, from the lock-free
+/// double-buffered snapshot taken by the game thread (value compares only).
 fn alt_list_host(list: usize) -> Option<usize> {
     if list < 0x1_0000 {
         return None;
     }
-    let n = ALT_LIST_COUNT.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
-    ALT_LISTS[..n]
+    let bank = &ALT_LIST_BANKS[ALT_LIST_ACTIVE.load(Ordering::Acquire) & 1];
+    let n = bank.count.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
+    bank.slots[..n]
         .iter()
         .find(|slot| slot[0].load(Relaxed) == list)
         .map(|slot| slot[1].load(Relaxed))
@@ -458,6 +621,11 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
     let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
     if mask == 0 {
         return r;
+    }
+    if is_thread_alt_suppressed(current_tid()) {
+        ALT_HIT_MASK.fetch_or(mask as usize, Relaxed);
+        ALT_HITS.fetch_add(1, Relaxed);
+        return 0;
     }
     if let Some(h) = alt_list_host(list) {
         ALT_HIT_MASK.fetch_or(1usize << h, Relaxed);
@@ -483,12 +651,21 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
 
 /// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
 /// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
+/// Publishes an empty inactive `ALT_LIST` bank atomically so the render thread never observes a
+/// partially cleared table.
 pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
-    ALT_HOST_MASK.store(0, Ordering::Release);
-    ALT_DRW_COUNT.store(0, Ordering::Release);
-    ALT_LIST_COUNT.store(0, Ordering::Release);
-    for seen in &ALT_LIST_SEEN {
-        seen.store(0, Relaxed);
+    if host_mask == 0 {
+        ALT_HOST_MASK.store(0, Ordering::Release);
+        ALT_DRW_COUNT.store(0, Ordering::Release);
+        clear_all_thread_alt_suppress();
+        let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+        ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
+        ALT_LIST_ACTIVE.store(next, Ordering::Release);
+        for seen in &ALT_LIST_SEEN {
+            seen.store(0, Relaxed);
+        }
+        ALT_LIST_NEW_HEADS.store(0, Relaxed);
+        return;
     }
     let mut n = 0usize;
     for &(comp, drw) in host_drws.iter().take(ALT_DRW_SLOTS) {
@@ -497,6 +674,13 @@ pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
         n += 1;
     }
     ALT_DRW_COUNT.store(n, Ordering::Release);
+    let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+    ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
+    ALT_LIST_ACTIVE.store(next, Ordering::Release);
+    for seen in &ALT_LIST_SEEN {
+        seen.store(0, Relaxed);
+    }
+    ALT_LIST_NEW_HEADS.store(0, Relaxed);
     ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
 }
 
@@ -505,29 +689,44 @@ pub fn begin_alt_snapshot() {
     ALT_GEN.fetch_add(1, Relaxed);
 }
 
-/// Records a host component's alternate-drawable list head read on the game thread. Heads seen in
-/// the last ticks stay (the render thread draws a frame behind); a new head takes a free slot or
-/// the one seen longest ago. (beta.36 and older overwrote slot `head % 64` once 64 heads had been
-/// seen: list heads are 16-byte aligned, so after ~12 outfit rebuilds the live hosts' heads
-/// fought over 4 slots and their original garments drew again, CrAcKy.)
-pub fn note_alt_list(head: usize, comp: usize) {
+/// Records a host component's alternate-drawable list head read on the game thread into the
+/// double-buffered `ALT_LIST_BANKS` table. Steady-state hits (already present) do ZERO writes to
+/// the render-thread bank; new heads build the updated bank in the inactive slot and publish it
+/// atomically via `ALT_LIST_ACTIVE.store(next, Release)` — zero mid-frame clear race!
+/// Returns `true` if `head` was newly inserted into the table.
+pub fn note_alt_list(head: usize, comp: usize) -> bool {
     if head < 0x1_0000 {
-        return;
+        return false;
     }
     let gen = ALT_GEN.load(Relaxed);
-    let n = ALT_LIST_COUNT.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
-    let heads: [usize; ALT_LIST_SLOTS] = core::array::from_fn(|i| ALT_LISTS[i][0].load(Relaxed));
+    let cur = ALT_LIST_ACTIVE.load(Ordering::Acquire) & 1;
+    let cur_bank = &ALT_LIST_BANKS[cur];
+    let n = cur_bank.count.load(Ordering::Acquire).min(ALT_LIST_SLOTS);
+    let heads: [usize; ALT_LIST_SLOTS] =
+        core::array::from_fn(|i| if i < n { cur_bank.slots[i][0].load(Relaxed) } else { 0 });
     let seen: [usize; ALT_LIST_SLOTS] = core::array::from_fn(|i| ALT_LIST_SEEN[i].load(Relaxed));
     let (idx, new) = alt_list_slot(&heads[..n], &seen[..n], ALT_LIST_SLOTS, head);
-    if new {
-        ALT_LISTS[idx][0].store(0, Relaxed);
-        ALT_LISTS[idx][1].store(comp, Relaxed);
-        ALT_LISTS[idx][0].store(head, Relaxed);
-        if idx >= n {
-            ALT_LIST_COUNT.store(idx + 1, Ordering::Release);
+    if !new {
+        ALT_LIST_SEEN[idx].store(gen, Relaxed);
+        return false;
+    }
+    let next = cur ^ 1;
+    let next_bank = &ALT_LIST_BANKS[next];
+    let new_n = n.max(idx + 1).min(ALT_LIST_SLOTS);
+    for i in 0..new_n {
+        if i == idx {
+            next_bank.slots[i][0].store(head, Relaxed);
+            next_bank.slots[i][1].store(comp, Relaxed);
+        } else {
+            next_bank.slots[i][0].store(cur_bank.slots[i][0].load(Relaxed), Relaxed);
+            next_bank.slots[i][1].store(cur_bank.slots[i][1].load(Relaxed), Relaxed);
         }
     }
+    next_bank.count.store(new_n, Ordering::Release);
+    ALT_LIST_ACTIVE.store(next, Ordering::Release);
     ALT_LIST_SEEN[idx].store(gen, Relaxed);
+    ALT_LIST_NEW_HEADS.fetch_add(1, Relaxed);
+    true
 }
 
 /// Where `head` goes among the `heads` in use (`seen` = the tick each was last seen) in a table of
@@ -549,6 +748,19 @@ pub fn alt_hook_active() -> bool {
     (INSTALLED.load(Relaxed) & FLAG_ALT_DRW) != 0
 }
 
+/// `true` once the per-component drawable/shader-group lookup hook (`sub_1402A8970`) is in place.
+pub fn get_comp_hook_active() -> bool {
+    (INSTALLED.load(Relaxed) & FLAG_GET_COMP) != 0
+}
+
+/// Pure guard: isolated `ClonedHostDrawable` substitution requires BOTH `get_comp_hook` (to swap
+/// `*out_drw = cloned_drw`) AND `alt_drw_hook` (to suppress per-component `*(entry + 0x50)`
+/// alternate-drawable lists that would otherwise bypass `*out_drw` and draw the vanilla mesh).
+#[inline]
+pub fn can_use_cloned_host_drawable(get_comp_active: bool, alt_active: bool) -> bool {
+    get_comp_active && alt_active
+}
+
 unsafe extern "C" fn get_comp_hook(
     entry: usize,
     lod: u8,
@@ -567,15 +779,31 @@ unsafe extern "C" fn get_comp_hook(
     // Check pack LOD-0 pin & borrowed-SG table BEFORE calling `orig` so `lod > 0` (MID/LOW/shadow)
     // transparently resolves through `COMP_DRW_HD`/`COMP_SG_HD` (`lod = 0`) without ever mutating
     // `CPedRenderData`'s owned shader-group pointers (eliminates double-free at `game+0x53faef9`).
-    let pn = PACK_SG_MAP_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
+    let bank = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+    let pn = bank.count.load(Ordering::Acquire).min(PACK_SLOTS);
     if pn != 0 && entry >= 0x1_0000 {
         let hd_drw = unsafe { *((entry + COMP_ENTRY_DRW_HD) as *const usize) };
         let hd_sg = unsafe { *((entry + COMP_ENTRY_SG_HD) as *const usize) };
         if hd_drw != 0 && hd_sg != 0 {
-            for slot in &PACK_SG_MAP[..pn] {
+            for slot in &bank.slots[..pn] {
                 if slot[0].load(Relaxed) == hd_drw && slot[1].load(Relaxed) == hd_sg {
                     let target_sg = slot[2].load(Relaxed);
-                    let r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
+                    let cloned_drw = slot[3].load(Relaxed);
+                    let mut r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
+                    if cloned_drw != 0 {
+                        set_thread_alt_suppress(current_tid(), true);
+                        if !out_drw.is_null() {
+                            unsafe { *out_drw = cloned_drw };
+                        }
+                        if r == hd_drw {
+                            r = cloned_drw;
+                        }
+                        if DRW_CLONE_HITS.load(Relaxed) < 64 {
+                            DRW_CLONE_HITS.fetch_add(1, Relaxed);
+                        }
+                    } else {
+                        set_thread_alt_suppress(current_tid(), false);
+                    }
                     if target_sg != 0 && !out_sg.is_null() {
                         unsafe { *out_sg = target_sg };
                         if viper::debug::enabled() {
@@ -586,6 +814,9 @@ unsafe extern "C" fn get_comp_hook(
                 }
             }
         }
+    }
+    if ALT_HOST_MASK.load(Relaxed) != 0 {
+        set_thread_alt_suppress(current_tid(), false);
     }
 
     let r = unsafe { orig(entry, lod, out_drw, out_sg, out_lod, out_flag) };
@@ -653,6 +884,19 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
             for slot in &PACK_MAT_TARGETS[..pn] {
                 if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
                     let borrow = slot[2].load(Relaxed) != 0;
+                    let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
+                        (pack_lender_dh, pack_lender_comp)
+                    } else {
+                        (dh, comp)
+                    };
+                    // Test switch `strip_tattoos`: the material block's three texture references
+                    // (`+0x30/+0x38/+0x40`, turned into the material cbuffer's texture indices by
+                    // `sub_144DA1360`) empty while this piece's material is set up, then put back.
+                    let strip = STRIP_TATTOOS.load(Relaxed);
+                    let mat_tex = if strip { mat_block_textures(use_dh, use_comp) } else { None };
+                    if let Some((at, _)) = mat_tex {
+                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
+                    }
                     let r = if borrow && comp != pack_lender_comp {
                         if viper::debug::enabled() {
                             MAT_HITS.fetch_add(1, Relaxed);
@@ -663,6 +907,9 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                     } else {
                         unsafe { orig(dh, drw, pass, comp, flag) }
                     };
+                    if let Some((at, saved)) = mat_tex {
+                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
+                    }
                     // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
                     // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
                     // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing
@@ -671,6 +918,14 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                         let clear_global_mask: BindGlobalTex =
                             unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
                         let _ = unsafe { clear_global_mask(0) };
+                        if STRIP_TATTOOS.load(Relaxed) {
+                            // Test switch: the piece's per-ped buffer (global 0x2737F80B, from
+                            // `dh + 0x880`) back to the game's empty default.
+                            let bind_buf: BindCompBuffer =
+                                unsafe { core::mem::transmute(base + BIND_COMP_BUFFER_RVA) };
+                            let empty = [0u64; 2];
+                            unsafe { bind_buf(empty.as_ptr()) };
+                        }
                     }
                     return r;
                 }
@@ -993,7 +1248,9 @@ pub fn uninstall() {
     MAT_TARGET_COUNT.store(0, Ordering::Release);
     SG_MAP_COUNT.store(0, Ordering::Release);
     PACK_MAP_COUNT.store(0, Ordering::Release);
-    PACK_SG_MAP_COUNT.store(0, Ordering::Release);
+    for b in &PACK_SG_BANKS {
+        b.count.store(0, Ordering::Release);
+    }
     PACK_LENDER_DH.store(0, Ordering::Release);
     PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
     PACK_MAT_TARGET_COUNT.store(0, Ordering::Release);
@@ -1001,15 +1258,20 @@ pub fn uninstall() {
     MAT_NEXT.store(0, Ordering::Release);
     GET_COMP_NEXT.store(0, Ordering::Release);
     ALT_HOST_MASK.store(0, Ordering::Release);
-    ALT_LIST_COUNT.store(0, Ordering::Release);
+    clear_all_thread_alt_suppress();
+    for b in &ALT_LIST_BANKS {
+        b.count.store(0, Ordering::Release);
+    }
     for m in &MAP {
         m[0].store(0, Relaxed);
     }
     for m in &PACK_MAP {
         m[0].store(0, Relaxed);
     }
-    for m in &PACK_SG_MAP {
-        m[0].store(0, Relaxed);
+    for b in &PACK_SG_BANKS {
+        for m in &b.slots {
+            m[0].store(0, Relaxed);
+        }
     }
     for m in &PACK_MAT_TARGETS {
         m[0].store(0, Relaxed);
@@ -1180,16 +1442,38 @@ pub fn clear_pack_sg(sg: usize) {
 }
 
 /// Replaces avatar-swap / body-pack `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` entries in
-/// `sub_1402A8970`. Every matched entry forces `lod = 0` cleanly at render time without mutating
-/// `CPedRenderData`, and substitutes `*out_sg = target_sg` when `target_sg != 0`.
+/// `sub_1402A8970` atomically via the inactive double-buffer bank.
 pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
+    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+    let bank = &PACK_SG_BANKS[next];
     let n = entries.len().min(PACK_SLOTS);
     for (i, &(drw, orig_sg, target_sg)) in entries.iter().take(n).enumerate() {
-        PACK_SG_MAP[i][0].store(drw, Relaxed);
-        PACK_SG_MAP[i][1].store(orig_sg, Relaxed);
-        PACK_SG_MAP[i][2].store(target_sg, Relaxed);
+        bank.slots[i][0].store(drw, Relaxed);
+        bank.slots[i][1].store(orig_sg, Relaxed);
+        bank.slots[i][2].store(target_sg, Relaxed);
+        bank.slots[i][3].store(0, Relaxed);
     }
-    PACK_SG_MAP_COUNT.store(n, Ordering::Release);
+    bank.count.store(n, Ordering::Release);
+    PACK_SG_ACTIVE.store(next, Ordering::Release);
+}
+
+/// Like [`set_pack_sg_map`], additionally substituting `*out_drw = cloned_drw` when
+/// `cloned_drw != 0` so a per-ped cloned `rmcDrawable` draws strictly for the target ped without
+/// ever mutating the shared streamed drawable used by nearby NPCs! Published atomically via
+/// `PACK_SG_ACTIVE` so the render thread never sees a partially written table.
+pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
+    DRW_CLONE_HITS.store(0, Relaxed);
+    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+    let bank = &PACK_SG_BANKS[next];
+    let n = entries.len().min(PACK_SLOTS);
+    for (i, &(drw, orig_sg, target_sg, cloned_drw)) in entries.iter().take(n).enumerate() {
+        bank.slots[i][0].store(drw, Relaxed);
+        bank.slots[i][1].store(orig_sg, Relaxed);
+        bank.slots[i][2].store(target_sg, Relaxed);
+        bank.slots[i][3].store(cloned_drw, Relaxed);
+    }
+    bank.count.store(n, Ordering::Release);
+    PACK_SG_ACTIVE.store(next, Ordering::Release);
 }
 
 /// Configures avatar-swap / body-pack same-ped material lending & global `0x822F6C34` mask clearing
@@ -1319,5 +1603,75 @@ mod tests {
         assert_eq!(match_pack_comp_override(0x1000_1000, 0, &entries), None);
         // Secondary `0x127E_25E2` overlay/mask hash from `SETTER_RVA` (`0x140293ce4`) must be zeroed.
         assert!(HASH_ZERO_OVERLAYS.contains(&0x127E_25E2));
+    }
+
+    #[test]
+    fn match_pack_comp_override_with_drw_isolates_cloned_drawable_to_target_ped_sg() {
+        let shared_drw = 0x1_3000_0000;
+        let lucia_sg = 0x1_3780_0140;
+        let npc_sg = 0x1_3780_9990;
+        let cloned_drw = 0x2_0000_1000;
+        let entries = [(shared_drw, lucia_sg, 0, cloned_drw)];
+        assert_eq!(
+            match_pack_comp_override_with_drw(shared_drw, lucia_sg, &entries),
+            Some((0, cloned_drw))
+        );
+        // Nearby female NPC sharing `shared_drw` has a different `CPedRenderData` SG -> None!
+        assert_eq!(
+            match_pack_comp_override_with_drw(shared_drw, npc_sg, &entries),
+            None
+        );
+        // Both `get_comp_hook` AND `alt_drw_hook` must be active before enabling cloned drawables.
+        assert!(can_use_cloned_host_drawable(true, true));
+        assert!(!can_use_cloned_host_drawable(true, false));
+        assert!(!can_use_cloned_host_drawable(false, true));
+        assert!(!can_use_cloned_host_drawable(false, false));
+    }
+
+    #[test]
+    fn double_buffered_alt_list_preserves_existing_heads_when_new_head_rotates_in() {
+        set_alt_suppress((1u64 << 4) | (1u64 << 5) | (1u64 << 6), &[]);
+        begin_alt_snapshot();
+        assert!(note_alt_list(0x1D00_4094D0, 6));
+        assert!(note_alt_list(0x1D00_409370, 4));
+        assert!(note_alt_list(0x1D00_409420, 5));
+        // Steady-state re-note returns false (zero bank flip).
+        assert!(!note_alt_list(0x1D00_4094D0, 6));
+        assert_eq!(alt_list_host(0x1D00_4094D0), Some(6));
+        assert_eq!(alt_list_host(0x1D00_409370), Some(4));
+        assert_eq!(alt_list_host(0x1D00_409420), Some(5));
+        // Rotating in a second-frame double-buffered head keeps ALL previous heads active too!
+        begin_alt_snapshot();
+        assert!(note_alt_list(0x1D00_40F780, 6));
+        assert_eq!(alt_list_host(0x1D00_4094D0), Some(6));
+        assert_eq!(alt_list_host(0x1D00_40F780), Some(6));
+        assert_eq!(alt_list_host(0x1D00_409370), Some(4));
+        assert_eq!(alt_list_host(0x1D00_409420), Some(5));
+        set_alt_suppress(0, &[]);
+        assert_eq!(alt_list_host(0x1D00_4094D0), None);
+    }
+
+    #[test]
+    fn per_thread_alt_suppress_handoff_isolates_threads_and_clears_on_npc() {
+        clear_all_thread_alt_suppress();
+        let tid_a = 0x1234;
+        let tid_b = 0x5678;
+        assert!(!is_thread_alt_suppressed(tid_a));
+        assert!(!is_thread_alt_suppressed(tid_b));
+        // Thread A matches Lucia's cloned host in `get_comp_hook`.
+        set_thread_alt_suppress(tid_a, true);
+        assert!(is_thread_alt_suppressed(tid_a));
+        // Thread B drawing a nearby female NPC stays unaffected.
+        assert!(!is_thread_alt_suppressed(tid_b));
+        // Multiple `alt_drw_hook` calls on Thread A stay suppressed until next `get_comp_hook`.
+        assert!(is_thread_alt_suppressed(tid_a));
+        // Next `get_comp_hook` on Thread A draws an NPC -> immediately clears suppression!
+        set_thread_alt_suppress(tid_a, false);
+        assert!(!is_thread_alt_suppressed(tid_a));
+        // Clear-all resets every thread slot.
+        set_thread_alt_suppress(tid_b, true);
+        assert!(is_thread_alt_suppressed(tid_b));
+        clear_all_thread_alt_suppress();
+        assert!(!is_thread_alt_suppressed(tid_b));
     }
 }

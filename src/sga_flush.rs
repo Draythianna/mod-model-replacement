@@ -36,6 +36,9 @@ pub const SGA_DEVICE_CREATE_PLACED_SRV_RVA: usize = 0x04EC_C800;
 pub const SGA_IMAGE_MAP_RVA: usize = 0x0512_1690;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const SGA_IMAGE_UNMAP_RVA: usize = 0x04E8_ABE0;
+/// RAGE9 `grcInstanceData::GetTextureView(data, slot)` (`0x144EE12A0`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const GRC_INSTANCE_GET_TEXTURE_VIEW_RVA: usize = 0x04EE_12A0;
 /// RAGE9 `sga::CreateBuffer` (`0x140AD0AD0`, called by `CPedRenderData_BuildSkinRemap` `0x1427BB1C3`).
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const SGA_CREATE_BUFFER_RVA: usize = 0x00AD_0AD0;
@@ -283,6 +286,53 @@ pub const fn should_use_direct_fill0(d3d_res: usize) -> bool {
 /// Unlike Layer 1 (`larp_refresh`, which returns a boolean indicating whether a tracked VRAM piece
 /// matched), Layer 2 (`0x009B_1CC0`) returns `void` — so on Vodka it silently reports success even
 /// if the dynamic `u16` `RD_SKIN_REMAP_BUF` (~4 KiB) is not in `vertexCopy`'s streamed piece table.
+/// 128-entry lock-free dedup ring for `deferred_delete_sga_buffer` so our mod can mathematically
+/// NEVER queue the same `sgaBuffer*` into RAGE9's deferred-delete ring (`0x1400F9E50`) twice
+/// (which triggers `0x80000003` at `+0x3bf4 <- +0x866e36/+0x866ea7 <- +0x53fb3f7 <- +0x53faebf`).
+/// Recycled addresses returned by `create_sga_buffer_like` / `create_skin_remap_sga_buffer` clear
+/// their old slot via [`unmark_deferred_deleted_sga`] so freshly allocated buffers can be freed later.
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const DEL_DEDUP_CAP: usize = 128;
+static DEL_DEDUP_RING: [AtomicUsize; DEL_DEDUP_CAP] =
+    [const { AtomicUsize::new(0) }; DEL_DEDUP_CAP];
+static DEL_DEDUP_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn claim_deferred_delete_once(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    for slot in &DEL_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            return false;
+        }
+    }
+    let idx = DEL_DEDUP_NEXT.fetch_add(1, Ordering::Relaxed) % DEL_DEDUP_CAP;
+    DEL_DEDUP_RING[idx].store(ptr, Ordering::Release);
+    true
+}
+
+#[inline]
+pub(crate) fn unmark_deferred_deleted_sga(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    for slot in &DEL_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            let _ = slot.compare_exchange(ptr, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_deferred_delete_dedup() {
+    for slot in &DEL_DEDUP_RING {
+        slot.store(0, Ordering::Relaxed);
+    }
+    DEL_DEDUP_NEXT.store(0, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn needs_authoritative_skin_remap_flush(label: &str, path: FlushPath) -> bool {
     label.contains("skin_remap") && path == FlushPath::DirectFill0
@@ -1364,6 +1414,88 @@ mod win64 {
         }
     }
 
+    #[repr(C)]
+    struct CallCreateRawBufArg {
+        create_addr: usize,
+        elem_count: u32,
+        stride: u32,
+        bind: u32,
+        fmt: u8,
+        init: SgaBufferInitData,
+        out_buf: usize,
+    }
+
+    extern "win64" fn thunk_create_raw_buf(p: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(p as *mut CallCreateRawBufArg);
+            type FnCreateBuffer = unsafe extern "win64" fn(
+                u32,
+                u32,
+                u8,
+                *const SgaBufferInitData,
+                u32,
+                u8,
+                u8,
+                u8,
+                usize,
+            ) -> usize;
+            let create: FnCreateBuffer = core::mem::transmute(a.create_addr);
+            let buf = create(a.elem_count, a.stride, 1, &a.init, a.bind, 0, 0xFF, a.fmt, 0);
+            a.out_buf = buf;
+            u32::from(buf != 0)
+        }
+    }
+
+    pub unsafe fn create_sga_buffer_like(orig_buf: usize, data: &[u8]) -> Option<usize> {
+        if data.is_empty() || data.len() > 16 * 1024 * 1024 || !plausible(orig_buf) {
+            return None;
+        }
+        if !crate::live_ptrs::is_readable(orig_buf, 0x40) {
+            return None;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return None;
+        }
+        let raw_stride = (core::ptr::read_unaligned((orig_buf + SGA_BUF_STRIDE) as *const u16) & 0x0FFF) as u32;
+        let stride = if raw_stride == 0 { 4 } else { raw_stride };
+        let bind = core::ptr::read_unaligned((orig_buf + SGA_BUF_FLAGS) as *const u16) as u32;
+        let tf = core::ptr::read_unaligned((orig_buf + SGA_BUF_TYPE_FMT) as *const u16);
+        let fmt = ((tf >> 7) & 0x7F) as u8;
+        let elem_count = ((data.len() as u32) + stride - 1) / stride;
+        let mut arg = CallCreateRawBufArg {
+            create_addr: base + SGA_CREATE_BUFFER_RVA,
+            elem_count,
+            stride,
+            bind: if bind == 0 { 8 } else { bind },
+            fmt,
+            init: SgaBufferInitData::for_src(data.as_ptr(), data.len()),
+            out_buf: 0,
+        };
+        if call_guarded(thunk_create_raw_buf, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            viper::log!(
+                "model-replacement: create_sga_buffer_like faulted orig={orig_buf:#x} ec={elem_count} st={stride} bind={bind:#x} tf={tf:#x} fmt={fmt:#x}"
+            );
+            return None;
+        }
+        let buf = arg.out_buf;
+        if !plausible(buf) || !crate::live_ptrs::is_readable(buf, 0x40) {
+            return None;
+        }
+        let new_view = core::ptr::read_unaligned((buf + SGA_BUF_VIEW) as *const usize);
+        let new_gpu = core::ptr::read_unaligned((buf + SGA_BUF_GPU_ADDR) as *const u64);
+        let new_tf = core::ptr::read_unaligned((buf + SGA_BUF_TYPE_FMT) as *const u16);
+        if !plausible(new_view) || new_gpu == 0 {
+            viper::log!(
+                "model-replacement: create_sga_buffer_like incomplete orig={orig_buf:#x} new={buf:#x} view={new_view:#x} gpu={new_gpu:#x} tf={tf:#x}->{new_tf:#x}"
+            );
+            let _ = deferred_delete_sga_buffer(buf);
+            return None;
+        }
+        super::unmark_deferred_deleted_sga(buf);
+        Some(buf)
+    }
+
     pub unsafe fn create_skin_remap_sga_buffer(data: &[u16]) -> Option<usize> {
         if data.is_empty() || data.len() > 65536 {
             return None;
@@ -1395,11 +1527,148 @@ mod win64 {
             );
             return None;
         }
+        super::unmark_deferred_deleted_sga(buf);
         Some(buf)
+    }
+
+    #[repr(C)]
+    struct CallGetTexViewArg {
+        fn_addr: usize,
+        data: usize,
+        slot: u16,
+        _pad: [u8; 6],
+        out_view: usize,
+    }
+
+    extern "win64" fn thunk_get_tex_view(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallGetTexViewArg);
+            type FnGetTexView = unsafe extern "C" fn(usize, u16) -> usize;
+            let f: FnGetTexView = core::mem::transmute(a.fn_addr);
+            a.out_view = f(a.data, a.slot);
+            1
+        }
+    }
+
+    pub unsafe fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+        if !plausible(data) || slot >= 256 {
+            return None;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return None;
+        }
+        let mut arg = CallGetTexViewArg {
+            fn_addr: base + GRC_INSTANCE_GET_TEXTURE_VIEW_RVA,
+            data,
+            slot,
+            _pad: [0; 6],
+            out_view: 0,
+        };
+        if call_guarded(thunk_get_tex_view, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            return None;
+        }
+        Some(arg.out_view)
+    }
+
+    #[repr(C)]
+    struct CallInitShaderArg {
+        alloc_f: usize,
+        init_f: usize,
+        eff: usize,
+        shader_size: u64,
+        out_shader: usize,
+    }
+
+    extern "win64" fn thunk_init_shader(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallInitShaderArg);
+            let alloc: unsafe extern "C" fn(u64) -> usize = core::mem::transmute(a.alloc_f);
+            let dst = alloc(a.shader_size);
+            if !plausible(dst) {
+                return 0;
+            }
+            core::ptr::write_bytes(dst as *mut u8, 0, a.shader_size as usize);
+            let init: unsafe extern "C" fn(usize, usize, u8) = core::mem::transmute(a.init_f);
+            init(dst, a.eff, 0);
+            a.out_shader = dst;
+            1
+        }
+    }
+
+    pub unsafe fn safe_init_shader_from_effect(
+        alloc_f: usize,
+        init_f: usize,
+        eff: usize,
+        shader_size: usize,
+    ) -> Option<usize> {
+        if !plausible(alloc_f) || !plausible(init_f) || !plausible(eff) || shader_size == 0 {
+            return None;
+        }
+        let mut arg = CallInitShaderArg {
+            alloc_f,
+            init_f,
+            eff,
+            shader_size: shader_size as u64,
+            out_shader: 0,
+        };
+        if call_guarded(thunk_init_shader, &mut arg as *mut _ as *mut c_void) != Some(1) {
+            return None;
+        }
+        plausible(arg.out_shader).then_some(arg.out_shader)
+    }
+
+    #[repr(C)]
+    struct CallSetTexSlotArg {
+        fn_addr: usize,
+        shader: usize,
+        view: usize,
+        sref: usize,
+        slot: u16,
+        var_type: u8,
+        _pad: [u8; 5],
+    }
+
+    extern "win64" fn thunk_set_tex_slot(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallSetTexSlotArg);
+            let f: unsafe extern "C" fn(usize, u16, u8, usize, usize) = core::mem::transmute(a.fn_addr);
+            f(a.shader, a.slot, a.var_type, a.view, a.sref);
+            1
+        }
+    }
+
+    pub unsafe fn safe_shader_set_texture_by_slot(
+        shader: usize,
+        slot: u16,
+        var_type: u8,
+        view: usize,
+        sref: usize,
+    ) -> bool {
+        if !plausible(shader) {
+            return false;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return false;
+        }
+        let mut arg = CallSetTexSlotArg {
+            fn_addr: base + viper_rt::layout::game::GRM_SHADER_SET_TEXTURE_BY_SLOT.rva as usize,
+            shader,
+            view,
+            sref,
+            slot,
+            var_type,
+            _pad: [0; 5],
+        };
+        call_guarded(thunk_set_tex_slot, &mut arg as *mut _ as *mut c_void) == Some(1)
     }
 
     pub unsafe fn deferred_delete_sga_buffer(sga_buf: usize) -> bool {
         if !plausible(sga_buf) {
+            return false;
+        }
+        if !super::claim_deferred_delete_once(sga_buf) {
             return false;
         }
         let base = hooks::game_base();
@@ -1563,6 +1832,70 @@ mod win64 {
         }
         out
     }
+
+    /// In-place / staging-copy SGA flush (Layer 1 / Layer 2 / Layer 4 `SGA_IMAGE_MAP`) for live
+    /// per-frame facial morph & soft-body updates: NEVER reallocates the GPU buffer or rewrites
+    /// bindless SRVs (Layer 3 `gbuf_create_resource`).
+    ///
+    /// For `d3d_res != 0` buffers (such as custom `sga::CreateBuffer` VBs in `ClonedHostDrawable`),
+    /// always invokes `SGA_IMAGE_MAP` (`0x145121690`) -> Case-0 (in-place) / Case-1 (staging
+    /// `memcpy(mapped_ptr, cpu_ptr, copy_len)`) -> `SGA_IMAGE_UNMAP` (`0x144E8ABE0`) as proven
+    /// required by `charedit.asi` (`n129` at `0x18010f2d0`) so CPU writes reach D3D12 VRAM!
+    pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize, label: &str) -> bool {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static FIRST_SOFT_FLUSH_LOGGED: AtomicBool = AtomicBool::new(false);
+
+        if !plausible(sga_buf) || !crate::live_ptrs::is_readable(sga_buf, 0x40) {
+            return false;
+        }
+        let elem_count = core::ptr::read_unaligned((sga_buf + SGA_BUF_ELEM_COUNT) as *const u32);
+        let stride =
+            (core::ptr::read_unaligned((sga_buf + SGA_BUF_STRIDE) as *const u16) & 0x0FFF) as u32;
+        let eff_stride = if stride == 0 { 4 } else { stride };
+        let cpu_ptr = core::ptr::read_unaligned((sga_buf + SGA_BUF_CPU_PTR) as *const usize);
+        let d3d_res = core::ptr::read_unaligned((sga_buf + SGA_BUF_D3D_RES) as *const usize);
+        let total_bytes = (elem_count as u64).saturating_mul(eff_stride as u64);
+        if !plausible(cpu_ptr) || total_bytes == 0 {
+            return false;
+        }
+
+        let range_ok = try_host_range_refresh(cpu_ptr, total_bytes as usize, d3d_res).is_some();
+        let base = hooks::game_base();
+        let win_a = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_A).unwrap_or(0) } else { 0 };
+        let win_size = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_SIZE).unwrap_or(0) } else { 0 };
+        let need_sga_map = plausible(base)
+            && (d3d_res != 0
+                || (!range_ok && should_use_sga_map_lock(d3d_res, cpu_ptr, total_bytes, win_a, win_size)));
+
+        let mut map_ok = false;
+        let mut map_ptr = 0usize;
+        let mut map_copied = 0u32;
+        if need_sga_map {
+            let mut arg = CallSgaMapArg {
+                map_addr: base + SGA_IMAGE_MAP_RVA,
+                unmap_addr: base + SGA_IMAGE_UNMAP_RVA,
+                sga_buf,
+                cpu_ptr,
+                total_bytes: total_bytes as usize,
+                out_mapped_ptr: 0,
+                out_copied: 0,
+            };
+            if call_guarded(thunk_sga_map_unlock, &mut arg as *mut _ as *mut c_void) == Some(1) {
+                map_ok = true;
+                map_ptr = arg.out_mapped_ptr;
+                map_copied = arg.out_copied;
+            }
+        }
+
+        if label == "mr_soft_surface_flush"
+            && !FIRST_SOFT_FLUSH_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            viper::log!(
+                "soft_surface: first flush buf={sga_buf:#x} cpu={cpu_ptr:#x} d3d={d3d_res:#x} len={total_bytes} range={range_ok} sga_map={map_ok}(ptr={map_ptr:#x},cp={map_copied})"
+            );
+        }
+        map_ok || range_ok
+    }
 }
 
 /// Flushes a single live RAGE9 `sga::Buffer` / `grcVertexBuffer` to the GPU after its CPU bytes
@@ -1576,9 +1909,32 @@ pub unsafe fn flush_sga_buffer(sga_buf: usize, label: &str) -> FlushOutcome {
     win64::flush_sga_buffer(sga_buf, label)
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn flush_sga_buffer_inplace_only(sga_buf: usize, label: &str) -> bool {
+    win64::flush_sga_buffer_inplace_only(sga_buf, label)
+}
+
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn flush_sga_buffer(_sga_buf: usize, _label: &str) -> FlushOutcome {
     FlushOutcome::default()
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn flush_sga_buffer_inplace_only(_sga_buf: usize, _label: &str) -> bool {
+    true
+}
+
+/// Allocates and uploads a private RAGE9 `sgaBuffer*` cloning `(stride, bind, fmt)` from
+/// `orig_buf` via `sga::CreateBuffer` (`0x140AD0AD0`), leaving the shared streamed buffer
+/// 100% untouched for all other peds in the world.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn create_sga_buffer_like(orig_buf: usize, data: &[u8]) -> Option<usize> {
+    win64::create_sga_buffer_like(orig_buf, data)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn create_sga_buffer_like(_orig_buf: usize, _data: &[u8]) -> Option<usize> {
+    None
 }
 
 /// Allocates and uploads a fresh native RAGE9 `R16_UINT` `sgaBuffer*` for `RD_SKIN_REMAP_BUF`
@@ -1593,6 +1949,66 @@ pub unsafe fn create_skin_remap_sga_buffer(data: &[u16]) -> Option<usize> {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn create_skin_remap_sga_buffer(_data: &[u16]) -> Option<usize> {
     None
+}
+
+/// VEH-guarded `grcInstanceData::GetTextureView(data, slot)` (`0x144EE12A0`).
+/// Returns `None` if `data` is invalid, `slot >= 256`, or RAGE9 freed/recycled `grcInstanceData`
+/// concurrently during an outfit rebuild (prevents `0xC0000005` at `game+0x4ee12b8`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+    unsafe { win64::safe_instance_get_texture_view(data, slot) }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
+    if data < 0x1_0000 || slot >= 256 {
+        return None;
+    }
+    Some(0)
+}
+
+/// VEH-guarded `Game_AllocAligned16` + `grmShader::InitFromEffect(dst, eff, 0)`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn safe_init_shader_from_effect(
+    alloc_f: usize,
+    init_f: usize,
+    eff: usize,
+    shader_size: usize,
+) -> Option<usize> {
+    win64::safe_init_shader_from_effect(alloc_f, init_f, eff, shader_size)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn safe_init_shader_from_effect(
+    _alloc_f: usize,
+    _init_f: usize,
+    _eff: usize,
+    _shader_size: usize,
+) -> Option<usize> {
+    None
+}
+
+/// VEH-guarded `grmShader::SetTextureBySlot(shader, slot, var_type, view, sref)`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub unsafe fn safe_shader_set_texture_by_slot(
+    shader: usize,
+    slot: u16,
+    var_type: u8,
+    view: usize,
+    sref: usize,
+) -> bool {
+    win64::safe_shader_set_texture_by_slot(shader, slot, var_type, view, sref)
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub unsafe fn safe_shader_set_texture_by_slot(
+    _shader: usize,
+    _slot: u16,
+    _var_type: u8,
+    _view: usize,
+    _sref: usize,
+) -> bool {
+    false
 }
 
 /// Queues a replaced `sgaBuffer*` into RAGE9's frame-safe deferred-delete ring (`0x1400F9E50`,
@@ -1779,7 +2195,12 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
     out
 }
 
-/// Flushes every `(sga_buf, kind)` in `bufs` and returns a [`FlushSummary`].
+/// Flushes one SGA buffer in-place or via `SGA_IMAGE_MAP` staging copy without reallocation
+/// (used by live facial morph & soft-body updates).
+pub fn flush_buffer_quiet(buf: usize, label: &str) -> bool {
+    unsafe { flush_sga_buffer_inplace_only(buf, label) }
+}
+
 pub fn flush_buffers(bufs: &[(usize, &str)], phase: &str) -> FlushSummary {
     let mut sum = FlushSummary::default();
     for &(buf, kind) in bufs {
@@ -2044,5 +2465,21 @@ mod tests {
         };
         assert_eq!(del.ptr, 0x1234_5678);
         assert_eq!(del.kind, 1);
+
+        reset_deferred_delete_dedup();
+        assert!(claim_deferred_delete_once(0x1381_8ce50));
+        assert!(!claim_deferred_delete_once(0x1381_8ce50), "double-delete must be blocked");
+        unmark_deferred_deleted_sga(0x1381_8ce50);
+        assert!(claim_deferred_delete_once(0x1381_8ce50), "recycled address must be deletable again");
+        reset_deferred_delete_dedup();
+    }
+
+    #[test]
+    fn safe_instance_get_texture_view_rejects_null_and_oob_slot() {
+        assert_eq!(safe_instance_get_texture_view(0, 0), None);
+        assert_eq!(safe_instance_get_texture_view(0x100, 0), None);
+        assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, 256), None);
+        assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, u16::MAX), None);
+        assert!(safe_instance_get_texture_view(0x1_0000_0000, 4).is_some());
     }
 }

@@ -47,9 +47,12 @@ mod activity;
 mod avatar_swap;
 mod body_packs;
 mod body_shape;
+#[allow(dead_code)]
+mod camera;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
+mod emissive;
 mod hide_original;
 mod live_ptrs;
 mod fallback_d3d12;
@@ -57,18 +60,38 @@ mod fallback_raster;
 mod fbx;
 mod lipsync;
 mod model_file;
+mod morph_targets;
 mod ped_names;
 mod ped_tex;
 mod protagonist_swap;
 mod rest_pose;
 mod saved;
+#[allow(dead_code)]
+mod screen;
 mod sga_flush;
 mod shader_dump;
 mod shader_restore;
 mod skin_probe;
+pub mod soft_surface;
 mod soldiers;
+#[allow(dead_code)]
+mod studio_mouse;
+#[allow(dead_code)]
+mod studio_ui;
 mod tex_atlas;
 mod tex_decode;
+mod clothing_fit;
+mod vanilla_skin;
+
+/// Times one step of the frame callback into phase `$i` (`live_ptrs::PHASE_US`).
+macro_rules! ph {
+    ($i:expr, $e:expr) => {{
+        let t0 = viper_rt::sys::now_us();
+        let r = $e;
+        crate::live_ptrs::phase($i, viper_rt::sys::now_us().saturating_sub(t0));
+        r
+    }};
+}
 
 /// Adds MR's whole per-frame callback time to the upkeep summary when the frame ends.
 struct FramePerfGuard(u64);
@@ -83,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.2";
+pub const MOD_VERSION: &str = "0.4.3-beta.80";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -713,6 +736,10 @@ struct FrontendState {
     /// "Remember rules between sessions" (`remember` in the config file, default on): load the
     /// rule saved with Save settings at startup.
     remember: bool,
+    /// Independent Body Pack persistence switch (`body_pack.persist` in `g.store()`, default on):
+    /// automatically remembers & re-applies Body Packs across save loads and game restarts without
+    /// tying them to ped replacement rules.
+    persist_body_packs: bool,
     /// The picked character changed in place ([`FrontendState::tick_entity_swap`]) that still
     /// gets its forced clothes, and when (game ms, after its own outfit has gone on).
     entity_dress: Option<(ScriptHandle, u64)>,
@@ -1799,7 +1826,14 @@ impl FrontendState {
             return false;
         }
         if g.cutscene_active() {
-            return self.avatar_swap.is_some() || self.native_swap.is_some();
+            if self.avatar_swap.is_some() || self.native_swap.is_some() {
+                viper::log!(
+                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
+                );
+                self.restore_native_swap(g);
+                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+            }
+            return false;
         }
 
         let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
@@ -1883,13 +1917,25 @@ impl FrontendState {
             }
         };
         let blend_hints = model_file::extract_blend_hints(&full, &bytes);
+        let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
         let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
+        let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
         if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
             model_file::rotate_asset_y_180(&mut asset);
+            if let Some(mb) = morph_bank.as_mut() {
+                mb.rotate_y_180();
+            }
             viper::log!(
                 "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                display_mesh_label(&glb_path),
+            );
+        }
+        let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
+        if virt_jaw > 0 {
+            viper::log!(
+                "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
                 display_mesh_label(&glb_path),
             );
         }
@@ -1950,10 +1996,12 @@ impl FrontendState {
                 &tex_name,
                 sidecar_baked,
                 &blend_hints,
+                &emissive_mats,
                 facing,
                 is_vrm0,
                 match_joints,
                 pre_hide.as_ref(),
+                morph_bank.as_ref(),
             ) {
                 Ok(swap) => {
                     if pre_hide.is_some() {
@@ -2542,6 +2590,7 @@ pub fn register(m: &mut Mod) {
         skin_probe: skin_probe::SkinProbe::default(),
         first_toml_poll: true,
         remember: m.setting_bool(saved::REMEMBER_KEY).unwrap_or(true),
+        persist_body_packs: true,
         auto_apply: m.setting_bool(AUTO_APPLY_KEY).unwrap_or(false),
         strip_clothes: m.setting_bool(STRIP_CLOTHES_KEY).unwrap_or(false),
         strip_hide: hide_original::HideOriginal::new(false),
@@ -2586,6 +2635,22 @@ pub fn register(m: &mut Mod) {
                     );
                 }
             }
+            // Body Pack persistence is strictly independent of ped replacement `remember`!
+            s.persist_body_packs = read_persist_body_packs(g);
+            if s.persist_body_packs {
+                if let Some(bp) = read_saved_body_packs(g) {
+                    viper::log!(
+                        "body_packs: loaded saved body pack rule(s) -> [{}] (skin={:?}, cloth={:?}, full={:?})",
+                        bp.summary(),
+                        bp.skin_mode,
+                        bp.wear_vanilla_clothing,
+                        bp.full_mode,
+                    );
+                    s.body_packs.queue_startup_restore(bp);
+                }
+            } else {
+                viper::log!("body_packs: Persist Body Packs is OFF; saved body packs not loaded");
+            }
             let rules = s.build_runtime_rules();
             s.replacer.set_rules(g, rules);
             if s.auto_enable {
@@ -2619,16 +2684,16 @@ pub fn register(m: &mut Mod) {
                     }
                 }
             }
-            s.tick_vehicle(g);
-            s.protagonist.tick(g);
-            s.tick_player_keep(g);
-            s.tick_parked(g, dt);
-            s.tick_rule_models(g, dt);
-            s.tick_entity_swap(g);
-            s.tick_swaps(g);
-            s.tick_lipsync(g);
-            s.npcs.tick(g);
-            s.body_packs.tick(g);
+            ph!(0, s.tick_vehicle(g));
+            ph!(1, s.protagonist.tick(g));
+            ph!(2, s.tick_player_keep(g));
+            ph!(3, s.tick_parked(g, dt));
+            ph!(4, s.tick_rule_models(g, dt));
+            ph!(5, s.tick_entity_swap(g));
+            ph!(6, s.tick_swaps(g));
+            ph!(7, s.tick_lipsync(g));
+            ph!(8, s.npcs.tick(g));
+            ph!(9, s.body_packs.tick(g));
             s.skin_probe.tick(g);
             for note in model_file::take_notes() {
                 let _ = g.notify(&note);
@@ -2663,26 +2728,43 @@ pub fn register(m: &mut Mod) {
                 }
                 s.first_toml_poll = false;
             }
+            let gate_t0 = viper_rt::sys::now_us();
             let (has_live_ped, has_components) = match g.player() {
                 Ok(me) => {
                     let dh = crate::live_ptrs::ped_draw_handler(&me);
-                    let comps = if dh != 0 {
+                    // Only until the gate opens (it ignores this afterwards): the framework walks
+                    // every component with checked reads, ~60 system calls a frame under VODKA.
+                    let comps = if dh != 0 && !s.launch_gate.ready {
                         !viper::native_mesh::ped_component_drawables(&me).is_empty()
                     } else {
-                        false
+                        dh != 0
                     };
                     (dh != 0, comps)
                 }
                 Err(_) => (false, false),
             };
+            let cutscene = g.cutscene_active();
+            if cutscene && (s.avatar_swap.is_some() || s.native_swap.is_some()) {
+                // Cutscenes spawn separate cutscene actors that share streamed grmDrawables with
+                // gameplay peds (both the protagonist's cutscene outfit and other NPCs like Brian).
+                // Restore original drawables on cutscene start so no cutscene actor inherits
+                // mutated host meshes or unhidden clothes; `tick_native_mesh` re-applies cleanly
+                // once the cutscene finishes and the post-cutscene outfit settles.
+                viper::log!(
+                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
+                );
+                s.restore_native_swap(g);
+                s.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+            }
             let world_settled = s.launch_gate.tick(
                 probed_native,
-                g.cutscene_active(),
+                cutscene,
                 has_live_ped,
                 has_components,
             );
+            crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
             let native_active = if world_settled {
-                s.tick_native_mesh(g)
+                ph!(11, s.tick_native_mesh(g))
             } else {
                 false
             };
@@ -2709,15 +2791,15 @@ pub fn register(m: &mut Mod) {
                         fallback_d3d12::clear();
                     }
                 } else {
-                    s.replacer.tick(g, dt);
+                    ph!(12, s.replacer.tick(g, dt));
                 }
             } else if s.using_fallback_renderer {
                 fallback_d3d12::clear();
             }
-            s.tick_overlay_hide(g, native_active);
-            s.tick_strip_clothes(g, native_active);
-            s.tick_facial(g, dt);
-            s.tick_body(g, dt);
+            ph!(13, s.tick_overlay_hide(g, native_active));
+            ph!(13, s.tick_strip_clothes(g, native_active));
+            ph!(14, s.tick_facial(g, dt));
+            ph!(14, s.tick_body(g, dt));
             s.tick_debug_camera(g);
             Ok(Flow::Continue)
         });
@@ -2726,6 +2808,7 @@ pub fn register(m: &mut Mod) {
 
     let st = shared.clone();
     m.on_unload(move |g| {
+        studio_mouse::shutdown();
         draw_spy::uninstall();
         let mut s = st.borrow_mut();
         s.restore_entity_swaps(g);
@@ -2845,6 +2928,37 @@ pub fn register(m: &mut Mod) {
         viper::native_mesh::probe_ped(g, &me);
         g.notify(&TR.t("notify.probe_written"))
     });
+
+    m.export(
+        "mr_get_body_surface",
+        "ped_addr -> (abi_ver, desc_ptr): live MrBodySurfaceDesc seqlock pointer for soft-body physics",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let (abi_ver, desc_ptr) = soft_surface::get_surface_for_ped(ped_addr);
+            Ok(viper::Args::new().with(abi_ver).with(desc_ptr))
+        },
+    );
+
+    m.export(
+        "mr_flush_soft_surface",
+        "ped_addr, part_mask -> (ok): in-place GPU vertex buffer refresh after soft-body vertex writes",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let part_mask = args.int(1).unwrap_or(0);
+            let ok = soft_surface::flush_soft_surface(ped_addr, part_mask);
+            Ok(viper::Args::new().with(ok))
+        },
+    );
+
+    m.export(
+        "mr_get_genital_rig",
+        "ped_addr -> (abi_ver, desc_ptr): live MrGenitalRigDesc seqlock pointer for 18-bone GPU-skinned genital rig",
+        |_g, args| {
+            let ped_addr = args.int(0).unwrap_or(0);
+            let (abi_ver, desc_ptr) = soft_surface::get_genital_rig_for_ped(ped_addr);
+            Ok(viper::Args::new().with(abi_ver).with(desc_ptr))
+        },
+    );
 
     register_character_swap_actions(m, &shared);
 }
@@ -3821,10 +3935,97 @@ fn save_protagonist_state(g: &Game<'_>, s: &FrontendState) -> Result<()> {
     }
 }
 
+/// Reads the independent `Persist Body Packs` toggle from `g.store()` (default ON).
+fn read_persist_body_packs(g: &Game<'_>) -> bool {
+    g.store().get_bool(body_packs::STORE_BP_PERSIST_KEY).unwrap_or(true)
+}
+
+/// Saves the independent `Persist Body Packs` toggle to `g.store()`.
+fn write_persist_body_packs(g: &Game<'_>, on: bool) {
+    let store = g.store();
+    let _ = store.set(body_packs::STORE_BP_PERSIST_KEY, on);
+    let _ = store.save();
+}
+
+/// Clears ONLY persisted Body Pack slots from `g.store()` (leaves ped replacement rules untouched).
+fn clear_saved_body_packs(g: &Game<'_>) {
+    let store = g.store();
+    store.remove(body_packs::STORE_BP_SLOT_PLAYER_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_LUCIA_KEY);
+    store.remove(body_packs::STORE_BP_SLOT_JASON_KEY);
+    store.remove(body_packs::STORE_BP_SKIN_MODE_KEY);
+    store.remove(body_packs::STORE_BP_WEAR_CLOTHING_KEY);
+    store.remove(body_packs::STORE_BP_FULL_MODE_KEY);
+    let _ = store.set(body_packs::STORE_BP_SAVED_KEY, false);
+    let _ = store.save();
+}
+
+/// Reads saved Body Pack slot assignments & options from the mod store, if present.
+fn read_saved_body_packs(g: &Game<'_>) -> Option<body_packs::SavedBodyPacks> {
+    let store = g.store();
+    if store.get_bool(body_packs::STORE_BP_SAVED_KEY) != Some(true) {
+        return None;
+    }
+    let clean = |k: &str| store.get(k).filter(|s| !s.trim().is_empty());
+    let saved = body_packs::SavedBodyPacks {
+        player: clean(body_packs::STORE_BP_SLOT_PLAYER_KEY),
+        lucia: clean(body_packs::STORE_BP_SLOT_LUCIA_KEY),
+        jason: clean(body_packs::STORE_BP_SLOT_JASON_KEY),
+        skin_mode: store
+            .get(body_packs::STORE_BP_SKIN_MODE_KEY)
+            .and_then(|v| body_packs::SavedBodyPacks::parse_skin_mode(&v)),
+        wear_vanilla_clothing: store.get_bool(body_packs::STORE_BP_WEAR_CLOTHING_KEY),
+        full_mode: store.get_bool(body_packs::STORE_BP_FULL_MODE_KEY),
+    };
+    if saved.is_empty() { None } else { Some(saved) }
+}
+
+/// Persists active Body Pack slots + options to `g.store()` (or clears `body_pack.saved` if none active).
+fn write_saved_body_packs_to_store(store: &viper::Store<'_>, bp: &body_packs::BodyPackManager) -> Result<bool> {
+    let snap = bp.snapshot_persistent();
+    let set_opt = |k: &str, v: Option<&str>| -> Result<()> {
+        if let Some(val) = v {
+            store.set(k, val)
+        } else {
+            store.remove(k);
+            Ok(())
+        }
+    };
+    set_opt(body_packs::STORE_BP_SLOT_PLAYER_KEY, snap.player.as_deref())?;
+    set_opt(body_packs::STORE_BP_SLOT_LUCIA_KEY, snap.lucia.as_deref())?;
+    set_opt(body_packs::STORE_BP_SLOT_JASON_KEY, snap.jason.as_deref())?;
+    if let Some(sm) = snap.skin_mode {
+        store.set(body_packs::STORE_BP_SKIN_MODE_KEY, body_packs::SavedBodyPacks::format_skin_mode(sm))?;
+    }
+    if let Some(wc) = snap.wear_vanilla_clothing {
+        store.set(body_packs::STORE_BP_WEAR_CLOTHING_KEY, wc)?;
+    }
+    if let Some(fm) = snap.full_mode {
+        store.set(body_packs::STORE_BP_FULL_MODE_KEY, fm)?;
+    }
+    let has_any = !snap.is_empty();
+    store.set(body_packs::STORE_BP_SAVED_KEY, has_any)?;
+    Ok(has_any)
+}
+
+fn save_body_packs_state(g: &Game<'_>, bp: &body_packs::BodyPackManager) {
+    let store = g.store();
+    if let Ok(has_any) = write_saved_body_packs_to_store(&store, bp) {
+        let _ = store.save();
+        if has_any {
+            let snap = bp.snapshot_persistent();
+            viper::log!("body_packs: persisted body pack rule(s) -> [{}]", snap.summary());
+        } else {
+            viper::log!("body_packs: cleared persisted body pack rules");
+        }
+    }
+}
+
 /// Saves the primary rule (target, replacement and forced clothing) to load on startup. `source`
 /// says who saved it ("save", "copy_nearest"); only those two ever save.
 fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()> {
     let store = g.store();
+    let has_bp = write_saved_body_packs_to_store(&store, &s.body_packs)?;
     if let Some(m) = s.protagonist.desired() {
         store.set(protagonist_swap::STORE_SWAP_KEY, format!("0x{:016X}", m.hash()))?;
         store.set(protagonist_swap::STORE_VOICE_KEY, s.protagonist.voice_mode().as_str())?;
@@ -3833,7 +4034,7 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         store.remove(protagonist_swap::STORE_VOICE_KEY);
     }
     let Some(rule) = s.replacer.rules().first() else {
-        if s.protagonist.desired().is_some() {
+        if s.protagonist.desired().is_some() || has_bp {
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -3841,7 +4042,7 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         return Err(Error::InvalidArgument("no replacement rule to save"));
     };
     let Some(from) = serialize_target(&rule.target) else {
-        if s.protagonist.desired().is_some() {
+        if s.protagonist.desired().is_some() || has_bp {
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -3886,8 +4087,8 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
     store.save()
 }
 
-/// Forgets the saved rule. `swap.saved` stays, as `false`, so Character Swap's old save isn't
-/// picked up instead.
+/// Forgets the saved ped/avatar replacement rule (leaves independent Body Pack persistence intact).
+/// `swap.saved` stays, as `false`, so Character Swap's old save isn't picked up instead.
 fn clear_saved_state(g: &Game<'_>) -> Result<()> {
     let store = g.store();
     for k in SAVED_KEYS {
@@ -4275,6 +4476,11 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
     }
 
     let explicit_models = m.setting("from").is_some() || m.setting("to").is_some();
+    // Never invent a phantom default `AllPeds -> Mandy` rule when the user hasn't configured
+    // `rules` or `to` in `viper_model_replacement.toml`!
+    let Some(to_raw) = m.setting("to").map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
     let mut target = m
         .setting("from")
         .and_then(parse_target_token)
@@ -4297,7 +4503,6 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
         }
     }
 
-    let to_raw = m.setting("to").map(str::trim).unwrap_or("mandy");
     if let Some(paths) = parse_glb_target(to_raw) {
         return vec![ConfigRule::ExternalGlb {
             target,
@@ -4306,7 +4511,9 @@ fn parse_config_rules(m: &mut Mod, glb_opts: &GlbDefaults) -> Vec<ConfigRule> {
         }];
     }
 
-    let to = parse_model_token(to_raw).unwrap_or(MANDY);
+    let Some(to) = parse_model_token(to_raw) else {
+        return Vec::new();
+    };
     let clothing = if let Some(items_str) = m.setting("items") {
         let items = parse_items_list(items_str);
         if items.is_empty() {
@@ -4860,62 +5067,63 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         }
     }
     if new_config_rules.is_empty() {
-        let mut target = get("from")
-            .and_then(parse_target_token)
-            .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
-        if let Some(excl_str) = get("exclude") {
-            let extra: Vec<Model> = excl_str
-                .split(',')
-                .filter_map(|p| parse_model_token(p.trim()))
-                .collect();
-            match &mut target {
-                Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
-                    for e in extra {
-                        if !exclude.contains(&e) {
-                            exclude.push(e);
+        // Never invent a phantom default `AllPeds -> Mandy` rule when `rules` and `to` are unset!
+        if let Some(to_raw) = get("to").map(str::trim).filter(|s| !s.is_empty()) {
+            let mut target = get("from")
+                .and_then(parse_target_token)
+                .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] });
+            if let Some(excl_str) = get("exclude") {
+                let extra: Vec<Model> = excl_str
+                    .split(',')
+                    .filter_map(|p| parse_model_token(p.trim()))
+                    .collect();
+                match &mut target {
+                    Target::AllPeds { exclude } | Target::AllVehicles { exclude } => {
+                        for e in extra {
+                            if !exclude.contains(&e) {
+                                exclude.push(e);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let to_raw = get("to").map(str::trim).unwrap_or("mandy");
-        if let Some(paths) = parse_glb_target(to_raw) {
-            new_config_rules.push(ConfigRule::ExternalGlb {
-                target,
-                paths,
-                opts: opts.clone(),
-            });
-        } else {
-            let to = parse_model_token(to_raw).unwrap_or(MANDY);
-            let clothing = if let Some(items_str) = get("items") {
-                let items = parse_items_list(items_str);
-                if items.is_empty() {
-                    ForcedClothing::None
+            if let Some(paths) = parse_glb_target(to_raw) {
+                new_config_rules.push(ConfigRule::ExternalGlb {
+                    target,
+                    paths,
+                    opts: opts.clone(),
+                });
+            } else if let Some(to) = parse_model_token(to_raw) {
+                let clothing = if let Some(items_str) = get("items") {
+                    let items = parse_items_list(items_str);
+                    if items.is_empty() {
+                        ForcedClothing::None
+                    } else {
+                        ForcedClothing::Items(items)
+                    }
+                } else if let Some(mo_str) = get("model_outfit") {
+                    let mo_str = mo_str.trim();
+                    if mo_str.eq_ignore_ascii_case("default") {
+                        ForcedClothing::ModelDefault(to)
+                    } else if mo_str.eq_ignore_ascii_case("preset:jason") {
+                        ForcedClothing::Items(jason_preset_items())
+                    } else if mo_str.eq_ignore_ascii_case("preset:female") {
+                        ForcedClothing::Items(female_preset_items())
+                    } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
+                        ForcedClothing::ModelAsset(to, h as u32)
+                    } else {
+                        ForcedClothing::None
+                    }
                 } else {
-                    ForcedClothing::Items(items)
-                }
-            } else if let Some(mo_str) = get("model_outfit") {
-                let mo_str = mo_str.trim();
-                if mo_str.eq_ignore_ascii_case("default") {
-                    ForcedClothing::ModelDefault(to)
-                } else if mo_str.eq_ignore_ascii_case("preset:jason") {
-                    ForcedClothing::Items(jason_preset_items())
-                } else if mo_str.eq_ignore_ascii_case("preset:female") {
-                    ForcedClothing::Items(female_preset_items())
-                } else if let Some(h) = parse_hex_or_dec_u64(mo_str) {
-                    ForcedClothing::ModelAsset(to, h as u32)
-                } else {
                     ForcedClothing::None
-                }
-            } else {
-                ForcedClothing::None
-            };
-            new_config_rules.push(ConfigRule::InGame {
-                target,
-                model: to,
-                clothing,
-            });
+                };
+                new_config_rules.push(ConfigRule::InGame {
+                    target,
+                    model: to,
+                    clothing,
+                });
+            }
         }
     }
 
@@ -4931,6 +5139,28 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         if let Some(b) = get_bool(key) {
             flag.store(b, core::sync::atomic::Ordering::Relaxed);
             body_packs::set_tex_debug(None, None);
+        }
+    }
+    if let Some(raw_mode) = get("bp_skin_mode") {
+        let raw_mode = raw_mode.trim().trim_matches('"');
+        if let Some(sm) = vanilla_skin::SkinMode::from_name(raw_mode) {
+            if sm != vanilla_skin::current_skin_mode() {
+                s.body_packs.set_skin_mode_and_reapply(sm);
+            }
+        }
+    }
+    if let Some(b) = get_bool("bp_vanilla_clothing") {
+        if b != clothing_fit::wear_vanilla_clothing() {
+            s.body_packs.set_wear_vanilla_clothing_and_reapply(b);
+        }
+    }
+    if let Some(raw_tone) = get("bp_skin_tone") {
+        let raw_tone = raw_tone.trim().trim_matches('"');
+        if let Some(preset) = body_packs::SkinTonePreset::from_name(raw_tone) {
+            if preset != body_packs::current_skin_tone() {
+                body_packs::set_skin_tone_preset(preset);
+                s.body_packs.rebuild_diffuse_for_skin_tone(g);
+            }
         }
     }
     // Test only: `bp_apply = "<pack folder>"` applies that body pack to Lucia (the player or the
@@ -4954,6 +5184,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
                 s.bp_apply_done = Some(alloc::string::String::from(raw));
             }
         }
+    }
+    if let Some(b) = get_bool("strip_tattoos") {
+        ped_tex::STRIP_TATTOOS.store(b, core::sync::atomic::Ordering::Relaxed);
+        viper::log!("model-replacement: strip_tattoos {} (test switch: tattoo buffer on the custom model's pieces {})", if b { "on" } else { "off" }, if b { "emptied" } else { "as the game sets it" });
     }
     if let Some(v) = get("shader_ab") {
         avatar_swap::SHADER_AB_NONSKIN.store(v.trim().eq_ignore_ascii_case("nonskin"), core::sync::atomic::Ordering::Relaxed);
@@ -5400,6 +5634,11 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
     s.facial.pose = s.facial.pose.clamped();
     s.facial.clear_cache();
+    morph_targets::set_manual_jaw_open(if s.facial.enabled {
+        s.facial.pose.jaw_open * s.facial.pose.intensity
+    } else {
+        0.0
+    });
 
     if let Some(pv) = get(protagonist_swap::CFG_VOICE_KEY) {
         s.protagonist.set_voice_mode(g, protagonist_swap::VoiceMode::parse(pv));
@@ -5604,6 +5843,99 @@ struct ReplaceMenu {
     staged_to: Option<StagedTo>,
     /// Index of the selected pack on [`PAGE_BODY_PACK_DETAIL`].
     selected_body_pack: usize,
+    /// Appearance Menu 2.0 Studio Scaleform overlay (`screen.gfx`) with graphical slider bars + mouse cursor.
+    screen: screen::Shared,
+    /// Appearance Menu 2.0 60-240 Hz damped Studio Orbit/Zoom/Height camera for `Body Packs` inspection.
+    camera: camera::Shared,
+    /// Active mouse slider-drag session state.
+    studio_drag: studio_ui::SliderDrag,
+    /// Progressive Left/Right hold acceleration on graphical sliders.
+    studio_side: studio_ui::SideRepeat,
+    /// Top visible row index of the current `screen.gfx` scroll window (for mouse hit-testing).
+    studio_top: usize,
+    /// Timestamp (`ms`) of the last live GPU skin-tone upload during a continuous mouse drag.
+    last_skin_gpu_ms: u64,
+    /// Pending GPU skin-tone upload deferred during a fast 60 FPS mouse drag (flushed at ~16 Hz or on release).
+    pending_skin_upload: Option<body_packs::SkinTuneField>,
+}
+
+fn claim_screen_page(p: &mut Page) {
+    let page = core::mem::replace(p, Page::new(0, "", Vec::new()));
+    *p = page.drawn_by_mod();
+}
+
+/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACKS`:
+/// `(label, field, min, max, default_vanilla)`.
+fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32, f32)> {
+    match row {
+        9 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
+        10 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
+        11 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
+        12 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
+        13 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
+        _ => None,
+    }
+}
+
+fn skin_tune_value(t: body_packs::SkinTune, field: body_packs::SkinTuneField) -> f32 {
+    match field {
+        body_packs::SkinTuneField::Luma => t.luma,
+        body_packs::SkinTuneField::R => t.r,
+        body_packs::SkinTuneField::G => t.g,
+        body_packs::SkinTuneField::B => t.b,
+        body_packs::SkinTuneField::Rough => t.rough,
+    }
+}
+
+/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 8..=12 on `PAGE_BODY_PACKS`).
+pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> {
+    if p.id != PAGE_BODY_PACKS {
+        return Vec::new();
+    }
+    let t = body_packs::current_skin_tune();
+    (0..p.rows.len())
+        .map(|row| {
+            skin_slider_meta(row).map(|(lbl, field, min, max, vanilla)| {
+                let cur = skin_tune_value(t, field);
+                studio_ui::SliderSpec {
+                    label: String::from(lbl),
+                    value_text: format!("{cur:.2}"),
+                    cur,
+                    min,
+                    max,
+                    vanilla,
+                    step: 0.01,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Converts any `Model Replacement` [`Page`] into the Appearance Menu 2.0 Studio [`screen::View`],
+/// returning `(scroll_top, view)`.
+pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
+    let sliders = page_slider_specs(p);
+    let at = p.selected();
+    let (sub, hints) = if p.id == PAGE_BODY_PACKS {
+        let preset_lbl = format!("Body Packs > {}", body_packs::current_skin_tone().label());
+        if skin_slider_meta(at).is_some() {
+            (
+                preset_lbl,
+                "Drag slider (Shift=fine)  RMB=reset  Left/Right +/-0.01  RMB outside=orbit  Wheel=zoom",
+            )
+        } else {
+            (
+                preset_lbl,
+                "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
+            )
+        }
+    } else if p.search.is_some() {
+        (String::new(), "Type to search  Click/Enter select  B/Esc back")
+    } else {
+        (String::new(), "Click/Enter select  B/Esc back")
+    };
+    let search = p.search.as_deref().unwrap_or("");
+    studio_ui::build_view(&p.title, &sub, search, &p.rows, &sliders, at, hints)
 }
 
 /// A replacement picked in the menu, applied only by Apply (picking one side never swaps anyone).
@@ -5934,6 +6266,13 @@ impl ReplaceMenu {
             staged_target: None,
             staged_to: None,
             selected_body_pack: 0,
+            screen: screen::Shared::default(),
+            camera: camera::Shared::default(),
+            studio_drag: studio_ui::SliderDrag::default(),
+            studio_side: studio_ui::SideRepeat::default(),
+            studio_top: 0,
+            last_skin_gpu_ms: 0,
+            pending_skin_upload: None,
         }
     }
 
@@ -6289,12 +6628,49 @@ impl ReplaceMenu {
                 "Disable game overlay textures",
                 body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
             )
-            .description("Debug A/B (off by default): every texture slot of the body's shader except the pack's diffuse, normal and spec gets a flat neutral texture (game detail, wrinkle, dirt and other overlays)."),
+            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
             Row::toggle(
                 "Unbind pack spec map",
                 body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
             )
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+            Row::toggle(
+                "Skin Micro-Pores",
+                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
+            Row::action("Skin Tone Match")
+                .detail(body_packs::current_skin_tone().label())
+                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+            Row::action("Skin Brightness")
+                .detail(format!("{:.2}", body_packs::current_skin_tune().luma))
+                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Red (R)")
+                .detail(format!("{:.2}", body_packs::current_skin_tune().r))
+                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Green (G)")
+                .detail(format!("{:.2}", body_packs::current_skin_tune().g))
+                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Blue (B)")
+                .detail(format!("{:.2}", body_packs::current_skin_tune().b))
+                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Matte / Roughness")
+                .detail(format!("{:.2}", body_packs::current_skin_tune().rough))
+                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Log Current Skin Tone")
+                .detail("Save to log")
+                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
+            Row::action("Skin Source Mode")
+                .detail(vanilla_skin::current_skin_mode().label())
+                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
+            Row::action("Vanilla Clothing")
+                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
+                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
+            Row::toggle("Persist Body Packs", s.persist_body_packs)
+                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
+            Row::action("Clear Saved Body Packs")
+                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
+                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
@@ -6437,9 +6813,16 @@ impl ReplaceMenu {
                 } else {
                     truncate_display_label(&clean, MAX_ROW_CHARS)
                 };
+                let src_badge = if !stored_path.contains('\\') && !stored_path.contains('/') {
+                    "Game"
+                } else if stored_path.to_ascii_lowercase().contains("appdata") {
+                    "AppData"
+                } else {
+                    "Ext"
+                };
                 rows.push(
                     Row::action(label)
-                        .detail(kind)
+                        .detail(format!("{kind} · {src_badge}"))
                         .description(format!("{clean}  [{kind} | {src_hint}] — {}", TR.t("glb.file_desc"))),
                 );
             }
@@ -6775,15 +7158,89 @@ impl ReplaceMenu {
         };
         let _ = g.notify(&msg);
     }
+    fn sync_screen(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        if let Some(p) = menu.page_mut() {
+            let pid = p.id;
+            let on_slider = pid == PAGE_BODY_PACKS && skin_slider_meta(p.selected()).is_some();
+            camera::set_trigger_zoom_suppressed(on_slider);
+            let (top, view) = page_to_screen_view_with_top(p);
+            self.studio_top = top;
+            self.screen.show(g, view);
+            if !self.screen.failed() {
+                claim_screen_page(p);
+                studio_mouse::set_active(true);
+            }
+            if pid == PAGE_BODY_PACKS || pid == PAGE_BODY_PACK_DETAIL {
+                // Studio Orbit/Zoom camera framed on upper torso/neck/head for live skin-tone inspection.
+                self.camera.look(g, camera::Focus(0.50, 1.35, false));
+            } else {
+                self.camera.off(g);
+            }
+        } else {
+            self.close_studio_overlays(g);
+        }
+    }
+
+    fn close_studio_overlays(&mut self, g: &Game<'_>) {
+        self.studio_drag.clear();
+        self.studio_side.reset();
+        if let Some(field) = self.pending_skin_upload.take() {
+            self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+        }
+        camera::set_trigger_zoom_suppressed(false);
+        studio_mouse::menu_closed();
+        self.screen.hide(g);
+        self.camera.off(g);
+    }
+
+    fn apply_skin_slider_value(
+        &mut self,
+        g: &Game<'_>,
+        menu: &mut Menu,
+        row: usize,
+        val: f32,
+        throttled: bool,
+    ) {
+        let Some((_, field, _, _, _)) = skin_slider_meta(row) else { return };
+        let rounded = ((val * 100.0) + if val >= 0.0 { 0.5 } else { -0.5 }) as i32 as f32 / 100.0;
+        let t = self.shared.borrow_mut().body_packs.store_skin_tune_field(field, rounded);
+        let now = g.now_ms();
+        if !throttled || now.saturating_sub(self.last_skin_gpu_ms) >= 120 {
+            self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+            self.last_skin_gpu_ms = now;
+            self.pending_skin_upload = None;
+        } else {
+            self.pending_skin_upload = Some(field);
+        }
+        let v = skin_tune_value(t, field);
+        if let Some(p) = menu.page_mut() {
+            if let Some(r8) = p.rows.get_mut(8) {
+                r8.detail = String::from(body_packs::current_skin_tone().label());
+            }
+            if let Some(rs) = p.rows.get_mut(row) {
+                rs.detail = format!("{v:.2}");
+            }
+        }
+        self.sync_screen(g, menu);
+    }
 }
 
 impl MenuHandler for ReplaceMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         self.shared.borrow_mut().find_preset_used(g);
-        Ok(Page::new(PAGE_MAIN, TR.t("main.title"), self.main_rows()))
+        let mut p = Page::new(PAGE_MAIN, TR.t("main.title"), self.main_rows());
+        let (top, view) = page_to_screen_view_with_top(&p);
+        self.studio_top = top;
+        self.screen.show(g, view);
+        if !self.screen.failed() {
+            p = p.drawn_by_mod();
+            studio_mouse::set_active(true);
+        }
+        Ok(p)
     }
 
     fn closed(&mut self, g: &Game<'_>) {
+        self.close_studio_overlays(g);
         self.clear_highlight(g);
     }
 
@@ -6791,6 +7248,15 @@ impl MenuHandler for ReplaceMenu {
         let row = menu.page().filter(|p| p.id == PAGE_NEARBY).map(|p| p.selected());
         if row.is_some() || self.highlight.is_some() {
             self.update_highlight(g, row);
+        }
+        // Flush any throttled GPU skin-tone upload once the 60 ms window elapses.
+        if let Some(field) = self.pending_skin_upload {
+            let now = g.now_ms();
+            if now.saturating_sub(self.last_skin_gpu_ms) >= 120 {
+                self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                self.last_skin_gpu_ms = now;
+                self.pending_skin_upload = None;
+            }
         }
         // Smooth horizontal marquee scrolling for long highlighted custom model names on `PAGE_TO_GLB`.
         if let Some(sel) = menu.page().filter(|p| p.id == PAGE_TO_GLB).map(|p| p.selected()) {
@@ -6809,6 +7275,7 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(pg) = menu.page_mut() {
                     pg.set_rows(rows);
                 }
+                self.sync_screen(g, menu);
             } else if needs_scroll && now.saturating_sub(self.glb_marquee_ms) >= 260 {
                 self.glb_marquee_ms = now;
                 self.glb_marquee_step = self.glb_marquee_step.wrapping_add(1);
@@ -6816,11 +7283,158 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(pg) = menu.page_mut() {
                     pg.set_rows(rows);
                 }
+                self.sync_screen(g, menu);
+            }
+        }
+        // 60 FPS Appearance Menu 2.0 mouse cursor + hover + graphical slider drag + wheel + RMB reset.
+        if !self.screen.is_shown() {
+            return;
+        }
+        let mf = studio_mouse::poll_frame();
+        self.screen
+            .set_cursor(g, f64::from(mf.sx), f64::from(mf.sy), mf.draw_overlay_cursor);
+        if !mf.active {
+            if !mf.l_down {
+                self.studio_drag.clear();
+                if let Some(field) = self.pending_skin_upload.take() {
+                    self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                    self.last_skin_gpu_ms = g.now_ms();
+                }
+            }
+            return;
+        }
+        let Some((page_id, total_rows)) = menu.page().map(|p| (p.id, p.rows.len())) else {
+            return;
+        };
+        let visible_rows = total_rows.saturating_sub(self.studio_top).min(screen::ROWS);
+
+        // Continue active mouse slider drag smoothly even if cursor drifts vertically.
+        if let Some(drag_row) = self.studio_drag.row {
+            if mf.l_down && page_id == PAGE_BODY_PACKS {
+                if let Some((_, field, min, max, _)) = skin_slider_meta(drag_row) {
+                    let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                    let cur_norm = studio_ui::slider_norm(cur, min, max);
+                    let norm = self.studio_drag.update(mf.sx, cur_norm, mf.shift);
+                    let val = studio_ui::slider_from_norm(norm, min, max);
+                    if (val - cur).abs() >= 0.005 {
+                        self.apply_skin_slider_value(g, menu, drag_row, val, true);
+                    }
+                }
+                return;
+            } else {
+                self.studio_drag.clear();
+                if let Some(field) = self.pending_skin_upload.take() {
+                    self.shared.borrow_mut().body_packs.flush_skin_tune_upload(g, field);
+                    self.last_skin_gpu_ms = g.now_ms();
+                }
+            }
+        }
+
+        let hit_vis = studio_mouse::PanelLayout::hit_row(mf.sx, mf.sy, visible_rows);
+        let hit_global = hit_vis.map(|v| self.studio_top + v);
+
+        // Hover highlights row cleanly on mouse motion.
+        if mf.moved {
+            if let Some(row_idx) = hit_global {
+                let cur_sel = menu.page().map_or(usize::MAX, |p| p.selected());
+                if cur_sel != row_idx {
+                    if let Some(p) = menu.page_mut() {
+                        p.select(row_idx);
+                    }
+                    self.sync_screen(g, menu);
+                }
+            }
+        }
+
+        // Left-click: start continuous drag on graphical slider track, or activate non-slider row.
+        if mf.l_clicked {
+            if let Some(row_idx) = hit_global {
+                if let Some(p) = menu.page_mut() {
+                    p.select(row_idx);
+                }
+                if page_id == PAGE_BODY_PACKS {
+                    if let Some((_, field, min, max, _)) = skin_slider_meta(row_idx) {
+                        let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                        let cur_norm = studio_ui::slider_norm(cur, min, max);
+                        if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
+                            let norm = self.studio_drag.begin(row_idx, mf.sx, cur_norm, mf.shift);
+                            let val = studio_ui::slider_from_norm(norm, min, max);
+                            self.apply_skin_slider_value(g, menu, row_idx, val, false);
+                        } else {
+                            let _ = self.studio_drag.begin(row_idx, mf.sx, cur_norm, true);
+                            self.sync_screen(g, menu);
+                        }
+                        return;
+                    }
+                }
+                let toggle_next = menu.page().and_then(|p| {
+                    p.rows.get(row_idx).and_then(|r| match r.kind {
+                        viper::menu::RowKind::Toggle(on) => Some(!on),
+                        _ => None,
+                    })
+                });
+                let ev = if let Some(next_on) = toggle_next {
+                    Event::Toggled { page: page_id, row: row_idx, on: next_on }
+                } else {
+                    Event::Selected { page: page_id, row: row_idx }
+                };
+                let _ = self.event(g, menu, ev);
+                return;
+            }
+        }
+
+        // Right-click on a graphical slider resets it to its MatchHead / matte default!
+        if mf.r_clicked && page_id == PAGE_BODY_PACKS {
+            if let Some(row_idx) = hit_global {
+                if let Some((_, _, _, _, vanilla)) = skin_slider_meta(row_idx) {
+                    self.apply_skin_slider_value(g, menu, row_idx, vanilla, false);
+                    return;
+                }
+            }
+        }
+
+        // Mouse wheel: nudge hovered slider by +/-0.01, or scroll list selection.
+        if mf.wheel_steps != 0 {
+            if page_id == PAGE_BODY_PACKS {
+                if let Some(row_idx) = hit_global {
+                    if let Some((_, field, _, _, _)) = skin_slider_meta(row_idx) {
+                        if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
+                            let delta = (mf.wheel_steps as f32) * 0.01;
+                            let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                            self.apply_skin_slider_value(g, menu, row_idx, cur + delta, false);
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = menu.page_mut() {
+                let n = p.rows.len();
+                if n > 0 {
+                    let cur = p.selected() as isize;
+                    let next = (cur - mf.wheel_steps as isize).clamp(0, (n - 1) as isize) as usize;
+                    if next != p.selected() {
+                        p.select(next);
+                        self.sync_screen(g, menu);
+                    }
+                }
             }
         }
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        let closed = matches!(event, Event::Closed);
+        let res = self.handle_menu_event(g, menu, event);
+        if closed {
+            self.close_studio_overlays(g);
+        } else {
+            self.sync_screen(g, menu);
+        }
+        res
+    }
+}
+
+impl ReplaceMenu {
+    fn handle_menu_event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         match event {
             Event::Toggled { page: PAGE_MAIN, row: MAIN_ENABLED, on } => {
                 if !on {
@@ -6865,6 +7479,9 @@ impl MenuHandler for ReplaceMenu {
                 let mut s = self.shared.borrow_mut();
                 s.protagonist.revert(g);
                 s.body_packs.clear_all();
+                if s.persist_body_packs {
+                    save_body_packs_state(g, &s.body_packs);
+                }
                 s.restore_native_swap(g);
                 s.restore_entity_swaps(g);
                 fallback_d3d12::clear();
@@ -6910,27 +7527,72 @@ impl MenuHandler for ReplaceMenu {
                 let mut s = self.shared.borrow_mut();
                 s.saved = None;
                 s.saved_protagonist = None;
+                s.config_rules.clear();
+                s.replacer.set_rules(g, Vec::new());
+                s.replacer.set_enabled(g, false);
                 drop(s);
+                self.refresh_main(menu);
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
             }
 
             // Body Packs (Hybrid / Full) submenu
             Event::Toggled { page: PAGE_BODY_PACKS, row: 1, on } => {
-                self.shared.borrow_mut().body_packs.full_mode = on;
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.body_packs.full_mode = on;
+                    if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                        save_body_packs_state(g, &s.body_packs);
+                    }
+                }
                 if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
                     *p = self.body_packs_page();
+                    p.select(sel);
                 }
             }
             Event::Toggled { page: PAGE_BODY_PACKS, row: 5, on } => {
                 body_packs::set_tex_debug(Some(on), None);
                 if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
                     *p = self.body_packs_page();
+                    p.select(sel);
                 }
             }
             Event::Toggled { page: PAGE_BODY_PACKS, row: 6, on } => {
                 body_packs::set_tex_debug(None, Some(on));
                 if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
                     *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 7, on } => {
+                body_packs::set_skin_micro_pores(on);
+                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
+            Event::Toggled { page: PAGE_BODY_PACKS, row: 17, on } => {
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.persist_body_packs = on;
+                    write_persist_body_packs(g, on);
+                    if on && !s.body_packs.snapshot_persistent().is_empty() {
+                        save_body_packs_state(g, &s.body_packs);
+                    }
+                }
+                let _ = g.notify(if on {
+                    "Persist Body Packs: ON (auto-applies across saves & restarts)"
+                } else {
+                    "Persist Body Packs: OFF (body packs will not auto-apply on load)"
+                });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
                 }
             }
             Event::Selected { page: PAGE_BODY_PACKS, row } => {
@@ -6940,7 +7602,12 @@ impl MenuHandler for ReplaceMenu {
                         let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
                     }
                     2 => {
-                        self.shared.borrow_mut().body_packs.clear_all();
+                        let mut s = self.shared.borrow_mut();
+                        s.body_packs.clear_all();
+                        if s.persist_body_packs {
+                            save_body_packs_state(g, &s.body_packs);
+                        }
+                        drop(s);
                         let _ = g.notify("Restored vanilla meshes for all Body Packs");
                     }
                     3 => {
@@ -6951,8 +7618,84 @@ impl MenuHandler for ReplaceMenu {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
                     }
-                    r if r >= 7 => {
-                        let idx = r - 7;
+                    8 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
+                        let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
+                    }
+                    9..=13 => {
+                        if let Some((_, field, _, _, _)) = skin_slider_meta(row) {
+                            let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.05, true);
+                            let val = skin_tune_value(t, field);
+                            if let Some(p) = menu.page_mut() {
+                                if let Some(r8) = p.rows.get_mut(8) {
+                                    r8.detail = String::from(body_packs::current_skin_tone().label());
+                                }
+                                if let Some(rs) = p.rows.get_mut(row) {
+                                    rs.detail = format!("{val:.2}");
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    14 => {
+                        let t = body_packs::current_skin_tune();
+                        let pack_id = {
+                            let s = self.shared.borrow();
+                            String::from(
+                                body_packs::TargetSlot::ALL
+                                    .iter()
+                                    .find_map(|&slot| s.body_packs.active_folder_for(slot))
+                                    .unwrap_or("none"),
+                            )
+                        };
+                        viper::log!(
+                            "[SKIN_TONE_MATCH] pack={} luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+                            pack_id,
+                            t.luma,
+                            t.r,
+                            t.g,
+                            t.b,
+                            t.rough,
+                        );
+                        let _ = g.notify(&format!(
+                            "Skin Tone Logged: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+                            t.luma, t.r, t.g, t.b, t.rough
+                        ));
+                        return Ok(());
+                    }
+                    15 => {
+                        let next = {
+                            let mut s = self.shared.borrow_mut();
+                            let n = s.body_packs.cycle_skin_mode();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            n
+                        };
+                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    }
+                    16 => {
+                        let on = {
+                            let mut s = self.shared.borrow_mut();
+                            let on = s.body_packs.toggle_wear_vanilla_clothing();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            on
+                        };
+                        let _ = g.notify(if on {
+                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                        } else {
+                            "Vanilla Clothing: OFF (classic nude mode)"
+                        });
+                    }
+                    18 => {
+                        clear_saved_body_packs(g);
+                        self.shared.borrow_mut().body_packs.clear_pending_startup();
+                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
+                    }
+                    r if r >= 19 => {
+                        let idx = r - 19;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -6963,14 +7706,51 @@ impl MenuHandler for ReplaceMenu {
                     _ => {}
                 }
                 if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
                     *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
+            Event::Side { page: PAGE_BODY_PACKS, right } => {
+                studio_mouse::hide_cursor();
+                let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
+                if sel == 8 {
+                    let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
+                    let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_packs_page();
+                        p.select(8);
+                    }
+                } else if sel == 15 {
+                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_packs_page();
+                        p.select(15);
+                    }
+                } else if sel == 16 {
+                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                    let _ = g.notify(if on {
+                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                    } else {
+                        "Vanilla Clothing: OFF (classic nude mode)"
+                    });
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_packs_page();
+                        p.select(16);
+                    }
+                } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
+                    let steps = self.studio_side.step(right, g.now_ms(), 1.0);
+                    let delta = (steps * 0.01).clamp(-0.04, 0.04);
+                    let cur = skin_tune_value(body_packs::current_skin_tune(), field);
+                    self.apply_skin_slider_value(g, menu, sel, cur + delta, false);
                 }
             }
             Event::Selected { page: PAGE_BODY_PACK_DETAIL, row } => {
                 let idx = self.selected_body_pack;
                 let msg = {
                     let mut s = self.shared.borrow_mut();
-                    match row {
+                    let res = match row {
                         0 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::CurrentPlayer),
                         1 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Lucia),
                         2 => s.body_packs.apply_pack(g, idx, body_packs::TargetSlot::Jason),
@@ -6992,7 +7772,11 @@ impl MenuHandler for ReplaceMenu {
                             Ok(String::from("Restored Nearest NPC to vanilla"))
                         }
                         _ => Ok(String::new()),
+                    };
+                    if s.persist_body_packs && matches!(row, 0 | 1 | 2 | 4 | 5 | 6) && res.is_ok() {
+                        save_body_packs_state(g, &s.body_packs);
                     }
+                    res
                 };
                 match msg {
                     Ok(m) if !m.is_empty() => {
@@ -7426,6 +8210,7 @@ impl MenuHandler for ReplaceMenu {
                         0 => {
                             s.facial_target = s.facial_target.next();
                             s.facial.enabled = s.facial_target != FacialTarget::Off;
+                            morph_targets::set_manual_jaw_open(if s.facial.enabled { s.facial.pose.jaw_open * s.facial.pose.intensity } else { 0.0 });
                         }
                         1 => {
                             let cur = s.facial.preset;
@@ -7436,6 +8221,7 @@ impl MenuHandler for ReplaceMenu {
                                 .unwrap_or(0);
                             let next = FacialPreset::ALL[idx];
                             s.facial.set_preset(next);
+                            morph_targets::set_manual_jaw_open(if s.facial.enabled { s.facial.pose.jaw_open * s.facial.pose.intensity } else { 0.0 });
                         }
                         2 => {
                             const STEPS: &[f32] = &[0.0, 0.25, 0.5, 0.75, 1.0];
@@ -7443,6 +8229,7 @@ impl MenuHandler for ReplaceMenu {
                             let idx = STEPS.iter().position(|&v| (v - cur).abs() < 0.05).map(|i| (i + 1) % STEPS.len()).unwrap_or(1);
                             s.facial.pose.jaw_open = STEPS[idx];
                             s.facial.preset = FacialPreset::Custom;
+                            morph_targets::set_manual_jaw_open(s.facial.pose.jaw_open * s.facial.pose.intensity.max(0.01));
                         }
                         3 => {
                             const STEPS: &[f32] = &[-1.0, -0.5, 0.0, 0.5, 1.0];
@@ -7509,6 +8296,30 @@ mod tests {
     #[test]
     fn mod_version_matches_the_package() {
         assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn appearance_menu_studio_slider_view_encodes_graphical_slider_rows() {
+        let mut rows = Vec::new();
+        for i in 0..15 {
+            rows.push(Row::action(format!("Row {i}")).detail(format!("d{i}")));
+        }
+        rows[9] = Row::action("Skin Brightness")
+            .detail("0.82")
+            .description("Live brightness");
+        let mut p = Page::new(PAGE_BODY_PACKS, "Body Packs", rows);
+        p.select(9);
+        let (top, v) = page_to_screen_view_with_top(&p);
+        assert_eq!(v.title, "BODY PACKS");
+        assert!(v.hints.contains("Drag slider"), "hints={}", v.hints);
+        assert_eq!(v.counter, "10/15");
+        // Row 9 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
+        let vis_idx = 9 - top;
+        let line = v.rows.lines().nth(vis_idx).expect("visible slider line");
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 5, "slider line={line}");
+        assert_eq!(cols[0], "Skin Brightness");
+        assert_eq!(cols[2], "s");
     }
 
     #[test]

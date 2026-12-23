@@ -24,8 +24,7 @@ use viper::native_mesh::{
     ShaderTextureBackup, SoaTemplate, TextureBindings, bind_shader_group_texture_hashes,
     bind_shader_group_textures, bind_to_vertex_space, build_color_palette, build_native_vb,
     build_rage_meshlet_buf, drawable_first_shader_index, glb_joint_positions,
-    hide_ped_components_keep, inspect_geometry, inspect_model, instance_get_texture_view,
-    map_to_palette, model_palette, ped_draw_handler, ped_skeleton, plausible, render_data_ptrs,
+    hide_ped_components_keep, inspect_geometry, inspect_model, map_to_palette, model_palette, ped_draw_handler, ped_skeleton, plausible, render_data_ptrs,
     resolve_runtime_texture_ptr, restore_ped_components, set_all_geometry_shaders,
     sg_diffuse_shader, skeleton_bone_index, sort_triangles_spatially,
 };
@@ -37,15 +36,16 @@ use viper_rt::sys::WidePath;
 use crate::avatar_swap::{
     COMP_ENTRY_CLOTH_PTR, COMP_MAIN_STRIDE, DRAWABLE_BOX_MAX, DRAWABLE_BOX_MIN,
     DRAWABLE_CULL_SPHERE, GpuSkinSpec, LenderCandidate, MODEL_AABBS, RD_COMP_ENTRIES_MAIN,
-    RD_HAIR_ACTIVE_MASK, build_glb_fallback_parents, can_apply_own_palette,
-    collect_sg_texture_hashes, compute_expanded_drawable_bounds, compute_expanded_model_aabb,
-    find_exact_palette_maps, force_opaque_rgba8_alpha, grow_rd_active_bones_for_specs,
-    host_buffer_room, inspect_sg_summary, install_native_skin_remap_buffer,
-    is_uncovered_head_palette, layout_compatible, pal_mem_writable_unaligned,
-    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents, revert_rebuilt_rd_palette,
+    RD_HAIR_ACTIVE_MASK, addr_in_aligned_ranges, addr_in_ranges, build_glb_fallback_parents,
+    can_apply_own_palette, collect_sg_texture_hashes, compute_expanded_drawable_bounds,
+    compute_expanded_model_aabb, find_exact_palette_maps, force_opaque_rgba8_alpha,
+    grow_rd_active_bones_for_specs, host_buffer_room, inspect_sg_summary,
+    install_native_skin_remap_buffer, is_uncovered_head_palette, layout_compatible,
+    live_rd_comp_table_ranges, live_rd_meta_ranges, pal_mem_writable_unaligned,
+    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents,
     restore_active_bone_buffers, restore_gpu_skin_u16_backup, restore_gpu_skin_u32_backup,
-    restore_native_skin_remap_buffers, sanitize_ped_meta_entry, select_shader_lender,
-    should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
+    restore_native_skin_remap_buffers, revert_rebuilt_rd_palette, sanitize_ped_meta_entry,
+    select_shader_lender, should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
 };
 use crate::ped_tex;
 use crate::rest_pose::{patch_host_palette_in_place, retarget_limbs_to_gta_bind};
@@ -110,18 +110,7 @@ fn try_read<T: Copy>(addr: usize) -> Option<T> {
 #[inline]
 fn try_write<T: Copy>(addr: usize, val: T) -> bool {
     let size = core::mem::size_of::<T>();
-    if !valid_user_addr(addr) {
-        return false;
-    }
-    let Some(r) = viper_rt::sys::query(addr) else {
-        return false;
-    };
-    if !r.writable()
-        || !r
-            .base
-            .checked_add(r.size)
-            .is_some_and(|rend| addr >= r.base && addr.checked_add(size).is_some_and(|e| e <= rend))
-    {
+    if !valid_user_addr(addr) || !crate::live_ptrs::is_writable(addr, size) {
         return false;
     }
     unsafe { core::ptr::write_unaligned(addr as *mut T, val) };
@@ -921,6 +910,34 @@ fn strip_joint_prefix(name: &str) -> &str {
 ///
 /// Unlocks fingers (`SKEL_L/R_Finger00..43`), facial (`FB_Jaw`, `FB_L/R_Eyeball`, `FB_Tongue00..03`),
 /// and extended GTA VI `1.0.2.1` skeleton bones natively for every community `.glb`!
+/// Fallback bone chains for GTA VI skeleton variants where an upper neck or spine bone is absent
+/// (e.g. Lucia's skeleton has `SKEL_Neck0`/`1`/`2` + `SKEL_Head` but no `SKEL_Neck3`). Prevents
+/// upper-neck vertices from falling back to `SKEL_Pelvis`.
+fn fallback_bone_chain(stripped: &str) -> &'static [u32] {
+    const NECK3_FB: &[u32] = &[
+        joaat_lower("skel_neck2"),
+        joaat_lower("skel_neck1"),
+        joaat_lower("skel_neck0"),
+        nm::BONE_HEAD,
+    ];
+    const NECK2_FB: &[u32] = &[
+        joaat_lower("skel_neck1"),
+        joaat_lower("skel_neck0"),
+        nm::BONE_HEAD,
+    ];
+    const NECK1_FB: &[u32] = &[joaat_lower("skel_neck0"), nm::BONE_HEAD];
+    const SPINE5_FB: &[u32] = &[joaat_lower("skel_spine4"), joaat_lower("skel_spine3")];
+    const SPINE4_FB: &[u32] = &[joaat_lower("skel_spine3"), joaat_lower("skel_spine2")];
+    match joaat_lower(stripped) {
+        h if h == joaat_lower("skel_neck3") => NECK3_FB,
+        h if h == joaat_lower("skel_neck2") => NECK2_FB,
+        h if h == joaat_lower("skel_neck1") => NECK1_FB,
+        h if h == joaat_lower("skel_spine5") => SPINE5_FB,
+        h if h == joaat_lower("skel_spine4") => SPINE4_FB,
+        _ => &[],
+    }
+}
+
 pub fn resolve_glb_joints_direct<F>(
     joint_names: &[String],
     mut has_bone: F,
@@ -955,6 +972,11 @@ where
                 stats.retarget_hits += 1;
                 continue;
             }
+        }
+        if let Some(&fb) = fallback_bone_chain(stripped).iter().find(|&&id| has_bone(id)) {
+            ids.push(Some(fb));
+            stats.retarget_hits += 1;
+            continue;
         }
         ids.push(None);
         stats.unresolved += 1;
@@ -1161,23 +1183,36 @@ pub(crate) const ZERO_MASK_RGBA: [u8; 4] = [0, 0, 0, 0];
 
 /// Most retail head vertices read when looking for its lower neck ring.
 const NECK_MAX_HEAD_VERTS: usize = 40_000;
-/// Horizontal reach around the neck axis for both neck rings (m).
+/// Horizontal reach around the neck axis for the pack's neck ring (m).
 const NECK_RADIUS: f32 = 0.10;
-/// The pack's top ring may sit this far below / above the retail ring (m).
+/// Generous horizontal reach around `SKEL_Neck0` for retail head open boundary edges (m):
+/// `SKEL_Neck0` sits posteriorly on the cervical spine (`y ~ +0.028m` while `SKEL_Head` is at
+/// `y ~ -0.016m`), and retail head collar/trapezius rims can extend 11-16 cm forward/laterally.
+const NECK_RETAIL_RADIUS: f32 = 0.22;
 /// The pack's open top ring is searched this far below / above the Neck0 bone (m): wide enough
 /// for packs that open at the torso top, independent of where the retail loop sits.
 const NECK_SEARCH_BELOW: f32 = 0.15;
 const NECK_SEARCH_ABOVE: f32 = 0.12;
 /// The pack's open ring may be this much wider than the retail neck (a torso-top opening).
-const NECK_PACK_RADIUS_FACTOR: f32 = 1.3;
+const NECK_PACK_RADIUS_FACTOR: f32 = 1.8;
 /// The pack's top ring: open-edge vertices within this height of the highest one (m).
 const NECK_RING_BAND: f32 = 0.015;
 /// A ring vertex further than this from its retail target means the meshes don't match: no snap.
-/// (bobinson's 0.2.5 pack was refused at 4 cm.)
-const NECK_MAX_MOVE: f32 = 0.08;
+const NECK_MAX_MOVE: f32 = 0.10;
 /// Pack vertices below the ring follow it with a linear falloff over at least this height (m),
 /// and over 1.5x the largest move when that is more, so a bigger snap doesn't stretch one row.
 const NECK_BLEND: f32 = 0.04;
+
+/// Quantises a 3D bind-space position onto a 0.4 mm rounded grid so coincident UV/normal-split
+/// seam vertices (including `f16` retail GPU vertices) weld into a single topological vertex.
+#[inline]
+fn neck_pos_key(p: [f32; 3]) -> (i32, i32, i32) {
+    let q = |x: f32| {
+        let s = x * 2_500.0;
+        (if s >= 0.0 { s + 0.5 } else { s - 0.5 }) as i32
+    };
+    (q(p[0]), q(p[1]), q(p[2]))
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct NeckSnap {
@@ -1197,25 +1232,113 @@ fn hdir(p: [f32; 3], axis: [f32; 2]) -> Option<([f32; 2], f32)> {
     (r > 1e-5).then(|| ([d[0] / r, d[1] / r], r))
 }
 
-/// The retail head mesh's neck opening: its open boundary edges (used by one triangle only) near
-/// the neck axis, grouped into connected loops; the loop lowest on average is the neck (eye and
-/// mouth openings sit higher). `positions` are bind positions, `tris` index them.
+/// XY centroid of an edge loop (averaged over edge midpoints so denser segments don't bias it).
+pub(crate) fn loop_centroid_xy(edges: &[[[f32; 3]; 2]]) -> [f32; 2] {
+    if edges.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut sw = 0.0f32;
+    for e in edges {
+        let dx = e[1][0] - e[0][0];
+        let dy = e[1][1] - e[0][1];
+        let len = crate::fallback_raster::sqrt_f32(dx * dx + dy * dy).max(1e-5);
+        sx += 0.5 * (e[0][0] + e[1][0]) * len;
+        sy += 0.5 * (e[0][1] + e[1][1]) * len;
+        sw += len;
+    }
+    if sw > 1e-6 { [sx / sw, sy / sw] } else { [0.0, 0.0] }
+}
+
+/// Mean horizontal radius of an edge loop around `center`.
+fn loop_mean_radius_xy(edges: &[[[f32; 3]; 2]], center: [f32; 2]) -> f32 {
+    if edges.is_empty() {
+        return 0.0;
+    }
+    let mut sr = 0.0f32;
+    let mut cnt = 0usize;
+    for e in edges {
+        for p in [e[0], e[1]] {
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            sr += crate::fallback_raster::sqrt_f32(dx * dx + dy * dy);
+            cnt += 1;
+        }
+    }
+    sr / cnt.max(1) as f32
+}
+
+/// The retail head mesh's true geometric open boundary loops (neck, eye sockets, mouth) near
+/// the neck axis, grouped into connected loops. Coincident UV/normal-split vertices are welded
+/// by 3D position BEFORE edge counting so interior UV seams (down the back of the head/neck)
+/// are never mistaken for open boundary edges or break the neck rim into fragments.
 pub(crate) fn retail_neck_loops(positions: &[[f32; 3]], tris: &[[u32; 3]], axis: [f32; 2]) -> Vec<Vec<[[f32; 3]; 2]>> {
+    // 1. Weld coincident 3D vertices so UV/normal seams become interior (count >= 2) edges.
+    let mut key_to_wid: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
+    let mut v_to_wid: Vec<u32> = Vec::with_capacity(positions.len());
+    let mut wpos: Vec<[f32; 3]> = Vec::new();
+    let mut wcnt: Vec<u32> = Vec::new();
+    for &p in positions {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || p[0].abs() > 1e4 {
+            v_to_wid.push(u32::MAX);
+            continue;
+        }
+        let k = neck_pos_key(p);
+        let wid = match key_to_wid.get(&k).copied() {
+            Some(id) => {
+                let c = wcnt[id as usize] as f32;
+                let cur = &mut wpos[id as usize];
+                let inv = 1.0 / (c + 1.0);
+                cur[0] = (cur[0] * c + p[0]) * inv;
+                cur[1] = (cur[1] * c + p[1]) * inv;
+                cur[2] = (cur[2] * c + p[2]) * inv;
+                wcnt[id as usize] += 1;
+                id
+            }
+            None => {
+                let id = wpos.len() as u32;
+                key_to_wid.insert(k, id);
+                wpos.push(p);
+                wcnt.push(1);
+                id
+            }
+        };
+        v_to_wid.push(wid);
+    }
+
+    // 2. Count undirected edges on the welded topology.
     let mut count: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in tris {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+        let (Some(&wa), Some(&wb), Some(&wc)) = (
+            v_to_wid.get(t[0] as usize),
+            v_to_wid.get(t[1] as usize),
+            v_to_wid.get(t[2] as usize),
+        ) else {
+            continue;
+        };
+        if wa == u32::MAX || wb == u32::MAX || wc == u32::MAX {
+            continue;
+        }
+        for (a, b) in [(wa, wb), (wb, wc), (wc, wa)] {
             if a != b {
                 *count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
             }
         }
     }
-    let near = |v: u32| positions.get(v as usize).and_then(|&p| hdir(p, axis)).is_some_and(|(_, r)| r < NECK_RADIUS);
-    let open: Vec<(u32, u32)> = count.into_iter().filter(|&(e, c)| c == 1 && near(e.0) && near(e.1)).map(|(e, _)| e).collect();
-    // Connected components by shared vertex (vertices at the same spot count as shared).
-    let key = |v: u32| {
-        let p = positions[v as usize];
-        ((p[0] * 10_000.0) as i32, (p[1] * 10_000.0) as i32, (p[2] * 10_000.0) as i32)
+
+    let near = |w: u32| {
+        wpos.get(w as usize)
+            .and_then(|&p| hdir(p, axis))
+            .is_some_and(|(_, r)| r < NECK_RETAIL_RADIUS)
     };
+    let open: Vec<(u32, u32)> = count
+        .into_iter()
+        .filter(|&(e, c)| c == 1 && near(e.0) && near(e.1))
+        .map(|(e, _)| e)
+        .collect();
+
+    // 3. Connected components by shared welded vertex ID.
     let mut comp: Vec<usize> = (0..open.len()).collect();
     fn find(c: &mut [usize], i: usize) -> usize {
         let mut r = i;
@@ -1230,16 +1353,16 @@ pub(crate) fn retail_neck_loops(positions: &[[f32; 3]], tris: &[[u32; 3]], axis:
         }
         r
     }
-    let mut first: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
+    let mut first: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, &(a, b)) in open.iter().enumerate() {
         for v in [a, b] {
-            match first.get(&key(v)).copied() {
+            match first.get(&v).copied() {
                 Some(j) => {
                     let (ri, rj) = (find(&mut comp, i), find(&mut comp, j));
                     comp[ri] = rj;
                 }
                 None => {
-                    first.insert(key(v), i);
+                    first.insert(v, i);
                 }
             }
         }
@@ -1252,7 +1375,7 @@ pub(crate) fn retail_neck_loops(positions: &[[f32; 3]], tris: &[[u32; 3]], axis:
     groups
         .values()
         .filter(|g| g.len() >= 6)
-        .map(|g| g.iter().map(|&i| [positions[open[i].0 as usize], positions[open[i].1 as usize]]).collect())
+        .map(|g| g.iter().map(|&i| [wpos[open[i].0 as usize], wpos[open[i].1 as usize]]).collect())
         .collect()
 }
 
@@ -1297,35 +1420,160 @@ fn atan2_deg(y: f32, x: f32) -> f32 {
     if d < 0.0 { d + 360.0 } else { d }
 }
 
-/// Least coverage for a loop to count as the neck opening (degrees).
+/// Preferred coverage for a closed neck opening around its own XY centroid (degrees).
 const NECK_LOOP_MIN_COVERAGE: f32 = 300.0;
+/// Fallback coverage if the retail neck rim has a notch/gap (degrees).
+const NECK_LOOP_MIN_COVERAGE_FALLBACK: f32 = 240.0;
+/// Minimum horizontal radius for a loop to be a neck/collar opening (rejects eyes/nostrils).
+const NECK_LOOP_MIN_RADIUS: f32 = 0.030;
+/// Maximum XY offset between the loop's own centroid and `SKEL_Neck0` (m).
+const NECK_LOOP_MAX_AXIS_OFFSET: f32 = 0.12;
 
-/// The neck opening among `loops`: going at least [`NECK_LOOP_MIN_COVERAGE`] round the neck axis,
-/// the one whose mean height is closest to `neck_z` (the Neck0 bone). Returns it with its lowest
-/// height and coverage.
+/// The neck opening among `loops`: measured around each loop's OWN XY centroid (so posterior
+/// `SKEL_Neck0` on the cervical spine never makes a closed neck ring appear < 300 deg!), with
+/// mean radius >= [`NECK_LOOP_MIN_RADIUS`] and centroid within [`NECK_LOOP_MAX_AXIS_OFFSET`] of
+/// `axis`. Prefers full loops (>= 300 deg) and falls back to >= 240 deg; picks the one whose
+/// mean height is closest to `neck_z`. Returns it with its lowest height and coverage.
 pub(crate) fn pick_neck_loop(
     loops: Vec<Vec<[[f32; 3]; 2]>>,
     axis: [f32; 2],
     neck_z: f32,
 ) -> Option<(Vec<[[f32; 3]; 2]>, f32, f32)> {
-    let mean_z = |l: &Vec<[[f32; 3]; 2]>| l.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * l.len()).max(1) as f32;
-    loops
+    let scored: Vec<(Vec<[[f32; 3]; 2]>, f32, f32, f32, f32)> = loops
         .into_iter()
         .map(|l| {
-            let cov = loop_coverage_deg(&l, axis);
-            (l, cov)
+            let c = loop_centroid_xy(&l);
+            let cov = loop_coverage_deg(&l, c);
+            let mean_r = loop_mean_radius_xy(&l, c);
+            let mean_z =
+                l.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * l.len()).max(1) as f32;
+            let dx = c[0] - axis[0];
+            let dy = c[1] - axis[1];
+            let dist_axis = crate::fallback_raster::sqrt_f32(dx * dx + dy * dy);
+            (l, cov, mean_r, mean_z, dist_axis)
         })
-        .filter(|(_, cov)| *cov >= NECK_LOOP_MIN_COVERAGE)
-        .min_by(|a, b| {
-            (mean_z(&a.0) - neck_z)
-                .abs()
-                .partial_cmp(&(mean_z(&b.0) - neck_z).abs())
-                .unwrap_or(core::cmp::Ordering::Equal)
-        })
-        .map(|(l, cov)| {
-            let zmin = l.iter().flat_map(|e| [e[0][2], e[1][2]]).fold(f32::MAX, f32::min);
-            (l, zmin, cov)
-        })
+        .collect();
+
+    let select_with = |min_cov: f32| {
+        scored
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cov, mean_r, mean_z, dist_axis))| {
+                *cov >= min_cov
+                    && *mean_r >= NECK_LOOP_MIN_RADIUS
+                    && *dist_axis <= NECK_LOOP_MAX_AXIS_OFFSET
+                    && *mean_z >= neck_z - 0.20
+                    && *mean_z <= neck_z + 0.16
+            })
+            .min_by(|(_, a), (_, b)| {
+                (a.3 - neck_z)
+                    .abs()
+                    .partial_cmp(&(b.3 - neck_z).abs())
+                    .unwrap_or(core::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+    };
+
+    let best_idx = select_with(NECK_LOOP_MIN_COVERAGE)
+        .or_else(|| select_with(NECK_LOOP_MIN_COVERAGE_FALLBACK))?;
+    let (l, cov, _, _, _) = scored.into_iter().nth(best_idx)?;
+    let zmin = l.iter().flat_map(|e| [e[0][2], e[1][2]]).fold(f32::MAX, f32::min);
+    Some((l, zmin, cov))
+}
+
+/// Fallback for closed/capped retail head meshes (like GTA VI Lucia's `comp[3]` where only the
+/// eye sockets are open boundary loops and the bottom of the neck is capped/folded inward):
+/// extracts the outer contour of the retail head's lowest 2.5 cm neck band using 48 angular
+/// sectors around the band's XY midpoint (taking the outermost point per sector so interior cap
+/// vertices are ignored), returning `(edges, z_min, coverage_deg)`.
+pub(crate) fn retail_neck_cross_section_loop(
+    positions: &[[f32; 3]],
+    axis: [f32; 2],
+    neck_z: f32,
+) -> Option<(Vec<[[f32; 3]; 2]>, f32, f32)> {
+    const SECTORS: usize = 48;
+    // 1. Collect finite neck-zone vertices within the lower-neck vertical envelope.
+    let mut zone: Vec<[f32; 3]> = Vec::new();
+    let mut z_min = f32::MAX;
+    for &p in positions {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || p[0].abs() > 1e4 {
+            continue;
+        }
+        if p[2] < neck_z - 0.16 || p[2] > neck_z + 0.14 {
+            continue;
+        }
+        if hdir(p, axis).is_some_and(|(_, r)| r < NECK_RETAIL_RADIUS) {
+            z_min = z_min.min(p[2]);
+            zone.push(p);
+        }
+    }
+    if zone.len() < 16 || !z_min.is_finite() {
+        return None;
+    }
+
+    // 2. Lowest 2.5 cm band of the retail head's neck; compute XY midpoint from its AABB so
+    //    dense interior cap triangles don't pull the center off-axis.
+    let band_hi = z_min + 0.025;
+    let mut band: Vec<[f32; 3]> = Vec::new();
+    let (mut xlo, mut xhi, mut ylo, mut yhi) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &p in &zone {
+        if p[2] <= band_hi {
+            xlo = xlo.min(p[0]);
+            xhi = xhi.max(p[0]);
+            ylo = ylo.min(p[1]);
+            yhi = yhi.max(p[1]);
+            band.push(p);
+        }
+    }
+    if band.len() < 12 {
+        return None;
+    }
+    let center = [0.5 * (xlo + xhi), 0.5 * (ylo + yhi)];
+    let dx = center[0] - axis[0];
+    let dy = center[1] - axis[1];
+    if crate::fallback_raster::sqrt_f32(dx * dx + dy * dy) > NECK_LOOP_MAX_AXIS_OFFSET {
+        return None;
+    }
+
+    // 3. Pick the outermost point in each of 48 angular sectors (outer neck wall, not inner cap).
+    let mut bins: [Option<(f32, [f32; 3])>; SECTORS] = [None; SECTORS];
+    for &p in &band {
+        let Some((d, r)) = hdir(p, center) else { continue };
+        let deg = atan2_deg(d[1], d[0]);
+        let bi = ((deg / 360.0) * SECTORS as f32) as usize % SECTORS;
+        if bins[bi].is_none_or(|(br, _)| r > br) {
+            bins[bi] = Some((r, p));
+        }
+    }
+    let mut radii: Vec<f32> = bins.iter().filter_map(|b| b.map(|(r, _)| r)).collect();
+    if radii.len() < 24 {
+        return None;
+    }
+    radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let med_r = radii[radii.len() / 2];
+    if med_r < NECK_LOOP_MIN_RADIUS {
+        return None;
+    }
+
+    let pts: Vec<[f32; 3]> = bins
+        .iter()
+        .filter_map(|b| *b)
+        .filter(|&(r, _)| r >= med_r * 0.35 && r <= med_r * 1.8)
+        .map(|(_, p)| p)
+        .collect();
+    if pts.len() < 12 {
+        return None;
+    }
+    let mut edges: Vec<[[f32; 3]; 2]> = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        edges.push([pts[i], pts[(i + 1) % pts.len()]]);
+    }
+    let cov = loop_coverage_deg(&edges, center);
+    if cov < NECK_LOOP_MIN_COVERAGE_FALLBACK {
+        return None;
+    }
+    let loop_zmin = pts.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+    Some((edges, loop_zmin, cov))
 }
 
 /// Radius and height of the retail loop in direction `dir` around the neck axis: the loop edge
@@ -1351,6 +1599,853 @@ fn loop_point_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> (f32
         }
     }
     best.map_or((0.0, 0.0), |b| (b.1, b.2))
+}
+
+/// Returns `(edge_index, t)` of the ray-segment intersection from `axis` along `dir` with `edges`
+/// (matching [`loop_point_at`]), so exact retail vertex attributes (like bone weights!) can be
+/// linearly interpolated along the exact edge `(A, B)` at parameter `t`.
+fn loop_hit_at(edges: &[[[f32; 3]; 2]], axis: [f32; 2], dir: [f32; 2]) -> Option<(usize, f32)> {
+    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+    let mut best: Option<(f32, usize, f32)> = None;
+    for (ei, e) in edges.iter().enumerate() {
+        let (Some((da, _)), Some((db, _))) = (hdir(e[0], axis), hdir(e[1], axis)) else { continue };
+        let ca = cross(da, dir);
+        let cb = cross(dir, db);
+        let cab = cross(da, db);
+        let dot_mid = (da[0] + db[0]) * dir[0] + (da[1] + db[1]) * dir[1];
+        if cab.abs() > 1e-6 && ca * cab >= 0.0 && cb * cab >= 0.0 && dot_mid > 0.0 {
+            let t = (ca / (ca + cb)).clamp(0.0, 1.0);
+            return Some((ei, t));
+        }
+        for (d, ep_t) in [(da, 0.0f32), (db, 1.0f32)] {
+            let dot = d[0] * dir[0] + d[1] * dir[1];
+            if best.is_none_or(|b| dot > b.0) {
+                best = Some((dot, ei, ep_t));
+            }
+        }
+    }
+    best.map(|(_, ei, t)| (ei, t))
+}
+
+/// Strict allowlist of GTA VI upper-body/neck/clavicle bone IDs allowed to be transferred onto
+/// a Hybrid body pack's neck collar from a retail head or vanilla body mesh. Prevents facial,
+/// cloth, muscle, or helper/twist bones (e.g. `0x5b481bcd`, `0x593d2cf9`) from ever pulling
+/// the neck collar or shoulders off the body!
+pub(crate) fn is_valid_neck_collar_bone(bid: u32) -> bool {
+    bid == nm::BONE_NECK0
+        || bid == nm::BONE_HEAD
+        || bid == joaat_lower("skel_neck1")
+        || bid == joaat_lower("skel_neck2")
+        || bid == joaat_lower("skel_spine2")
+        || bid == joaat_lower("skel_spine3")
+        || bid == joaat_lower("skel_spine4")
+        || bid == joaat_lower("skel_spine5")
+        || bid == joaat_lower("skel_l_clavicle")
+        || bid == joaat_lower("skel_r_clavicle")
+        || bid == joaat_lower("rb_neck_1")
+        || bid == joaat_lower("rb_l_collar")
+        || bid == joaat_lower("rb_r_collar")
+}
+
+/// Filters a decoded 4-bone weight tuple strictly to bones that exist in the live ped's skeleton
+/// (`is_in_skel(bid)`), re-normalizing the surviving weights to sum to `1.0`. Preserves real
+/// GTA VI neck/collar/trapezius bone hashes (e.g. `0x5b481bcd`, `0x593d2cf9`) from Lucia's/Jason's
+/// own vanilla body (`comp[6]`/`comp[4]`, `st20=4`) while rejecting zero/invalid bone IDs.
+pub(crate) fn filter_skeleton_weights<F: Fn(u32) -> bool>(
+    raw: &[(u32, f32); 4],
+    is_in_skel: F,
+) -> Option<[(u32, f32); 4]> {
+    let mut out = [(0u32, 0.0f32); 4];
+    let mut k_out = 0usize;
+    let mut sum = 0.0f32;
+    for &(bid, w) in raw {
+        if bid != 0 && w > 1e-4 && w.is_finite() && is_in_skel(bid) {
+            if let Some(existing) = out[..k_out].iter_mut().find(|s| s.0 == bid) {
+                existing.1 += w;
+            } else if k_out < 4 {
+                out[k_out] = (bid, w);
+                k_out += 1;
+            }
+            sum += w;
+        }
+    }
+    if k_out == 0 || sum <= 1e-4 {
+        return None;
+    }
+    for s in &mut out[..k_out] {
+        s.1 /= sum;
+    }
+    Some(out)
+}
+
+/// Exact retail bone weights `(bone_id, weight)` decoded from a kept retail head/neck VB.
+/// Supports 4-bone (`ch16`/`ch20`) and optional 8-bone (`ch17`/`ch21`) RAGE9 SoA layouts,
+/// normalizing the top-4 resolved `(bone_id, weight)` pairs to sum to `1.0`.
+#[allow(clippy::too_many_arguments)]
+fn decode_retail_vert_weights(
+    vb_cpu: usize,
+    off16: usize,
+    st16: u8,
+    off20: usize,
+    st20: u8,
+    off17: usize,
+    st17: u8,
+    off21: usize,
+    st21: u8,
+    vi: usize,
+    pal_bone_ids: &[u32],
+) -> Option<[(u32, f32); 4]> {
+    if !plausible(vb_cpu) || pal_bone_ids.is_empty() {
+        return None;
+    }
+    let read_w4 = |off: usize, st: u8| -> Option<[f32; 4]> {
+        match st {
+            4 => {
+                let b = try_read::<[u8; 4]>(vb_cpu + off + vi * 4)?;
+                Some([b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, b[3] as f32 / 255.0])
+            }
+            8 => {
+                let b = try_read::<[u16; 4]>(vb_cpu + off + vi * 8)?;
+                Some([
+                    b[0] as f32 / 65535.0,
+                    b[1] as f32 / 65535.0,
+                    b[2] as f32 / 65535.0,
+                    b[3] as f32 / 65535.0,
+                ])
+            }
+            16 => try_read::<[f32; 4]>(vb_cpu + off + vi * 16),
+            _ => None,
+        }
+    };
+    let read_j4 = |off: usize, st: u8| -> Option<[usize; 4]> {
+        match st {
+            4 => {
+                let b = try_read::<[u8; 4]>(vb_cpu + off + vi * 4)?;
+                Some([b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize])
+            }
+            8 => {
+                let b = try_read::<[u16; 4]>(vb_cpu + off + vi * 8)?;
+                Some([b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize])
+            }
+            16 => {
+                let b = try_read::<[u32; 4]>(vb_cpu + off + vi * 16)?;
+                Some([b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize])
+            }
+            _ => None,
+        }
+    };
+    let raw_w0 = read_w4(off16, st16)?;
+    let raw_j0 = read_j4(off20, st20)?;
+    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(8);
+    let mut push4 = |rw: [f32; 4], rj: [usize; 4]| {
+        for k in 0..4 {
+            let w = rw[k];
+            if w > 1e-4 && w.is_finite() {
+                if let Some(&bid) = pal_bone_ids.get(rj[k]) {
+                    if bid != 0 {
+                        if let Some(s) = acc.iter_mut().find(|s| s.0 == bid) {
+                            s.1 += w;
+                        } else {
+                            acc.push((bid, w));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    push4(raw_w0, raw_j0);
+    if st17 > 0 && st21 > 0 && off17 != 0 && off21 != 0 {
+        if let (Some(rw1), Some(rj1)) = (read_w4(off17, st17), read_j4(off21, st21)) {
+            push4(rw1, rj1);
+        }
+    }
+    if acc.is_empty() {
+        return None;
+    }
+    acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+    let mut out = [(0u32, 0.0f32); 4];
+    let mut sum = 0.0f32;
+    for (k, &(bid, w)) in acc.iter().take(4).enumerate() {
+        out[k] = (bid, w);
+        sum += w;
+    }
+    if sum <= 1e-4 {
+        return None;
+    }
+    for s in &mut out {
+        s.1 /= sum;
+    }
+    Some(out)
+}
+
+/// Blends two sparse `(bone_id, weight)` lists at `(1 - t) * a + t * b`, returning top-4 normalized.
+pub(crate) fn interp_bone_weights(
+    a: &[(u32, f32); 4],
+    b: &[(u32, f32); 4],
+    t: f32,
+) -> [(u32, f32); 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(8);
+    for &(bid, w) in a {
+        let ww = w * (1.0 - t);
+        if bid != 0 && ww > 1e-5 {
+            if let Some(slot) = acc.iter_mut().find(|s| s.0 == bid) {
+                slot.1 += ww;
+            } else {
+                acc.push((bid, ww));
+            }
+        }
+    }
+    for &(bid, w) in b {
+        let ww = w * t;
+        if bid != 0 && ww > 1e-5 {
+            if let Some(slot) = acc.iter_mut().find(|s| s.0 == bid) {
+                slot.1 += ww;
+            } else {
+                acc.push((bid, ww));
+            }
+        }
+    }
+    acc.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(core::cmp::Ordering::Equal));
+    let mut out = [(0u32, 0.0f32); 4];
+    let mut sum = 0.0f32;
+    for (k, &(bid, w)) in acc.iter().take(4).enumerate() {
+        out[k] = (bid, w);
+        sum += w;
+    }
+    if sum > 1e-5 {
+        for slot in &mut out {
+            slot.1 /= sum;
+        }
+    }
+    out
+}
+
+/// Exact retail neck-ring weight transfer:
+/// - Copies the EXACT interpolated retail `c2.g0` bone weights `(1-t)*W(A) + t*W(B)` onto every
+///   snapped VaM top-ring vertex (`alpha = 1.0`) so both meshes evaluate the exact same LBS matrix
+///   sum at the collar (0.0 mm seam opening under ANY head pitch/yaw/roll/shrug!).
+/// - Smoothly blends those retail neck weights into the VaM body weights over a 6 cm C1 smoothstep
+///   collar band below the ring (with radial smoothstep taper before the deltoid cap).
+pub(crate) fn transfer_retail_neck_weights(
+    pos_bind: &[[f32; 3]],
+    closed_loop: &[[[f32; 3]; 2]],
+    edge_weights: &[([(u32, f32); 4], [(u32, f32); 4])],
+    ring_verts: &[u32],
+    joint_ids: &[Option<u32>],
+    skin_joints: &mut [[u16; 4]],
+    skin_weights: &mut [[f32; 4]],
+) -> usize {
+    if closed_loop.is_empty()
+        || closed_loop.len() != edge_weights.len()
+        || ring_verts.is_empty()
+        || pos_bind.len() != skin_joints.len()
+        || pos_bind.len() != skin_weights.len()
+    {
+        return 0;
+    }
+    let retail_center = loop_centroid_xy(closed_loop);
+    let mut max_ring_r = NECK_RADIUS;
+    let mut ring_z_sum = 0.0f32;
+    let mut ring_cnt = 0usize;
+    let mut is_ring = vec![false; pos_bind.len()];
+    let mut ring_samples: Vec<([f32; 2], f32, [(u16, f32); 4])> = Vec::with_capacity(ring_verts.len());
+
+    let map_to_joints = |bw: &[(u32, f32); 4]| -> Option<[(u16, f32); 4]> {
+        let mut out = [(0u16, 0.0f32); 4];
+        let mut sum = 0.0f32;
+        let mut k_out = 0usize;
+        for &(bid, w) in bw {
+            if bid != 0 && w > 1e-5 {
+                if let Some(ji) = joint_ids.iter().position(|&id| id == Some(bid)) {
+                    if k_out < 4 {
+                        out[k_out] = (ji as u16, w);
+                        sum += w;
+                        k_out += 1;
+                    }
+                }
+            }
+        }
+        if sum <= 1e-4 {
+            return None;
+        }
+        for s in &mut out[..k_out] {
+            s.1 /= sum;
+        }
+        Some(out)
+    };
+
+    let mut updated = 0usize;
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi >= pos_bind.len() {
+            continue;
+        }
+        is_ring[vi] = true;
+        let p = pos_bind[vi];
+        ring_z_sum += p[2];
+        ring_cnt += 1;
+        let Some((dir, pr)) = hdir(p, retail_center) else { continue };
+        max_ring_r = max_ring_r.max(pr);
+        let Some((ei, t)) = loop_hit_at(closed_loop, retail_center, dir) else { continue };
+        let (wa, wb) = &edge_weights[ei];
+        let interp = interp_bone_weights(wa, wb, t);
+        if let Some(jw) = map_to_joints(&interp) {
+            skin_joints[vi] = [jw[0].0, jw[1].0, jw[2].0, jw[3].0];
+            skin_weights[vi] = [jw[0].1, jw[1].1, jw[2].1, jw[3].1];
+            ring_samples.push((dir, p[2], jw));
+            updated += 1;
+        }
+    }
+    if ring_samples.is_empty() || ring_cnt == 0 {
+        return updated;
+    }
+
+    // Smoothly fade transferred retail neck weights into VaM body weights over 6 cm below collar.
+    let weight_blend = 0.06f32;
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.55).max(NECK_RADIUS * 1.45);
+    let r_span = (r_outer - r_inner).max(0.025);
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if is_ring[i] {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, retail_center) else { continue };
+        if r >= r_outer {
+            continue;
+        }
+        let Some(&(_, local_z, ref target_jw)) = ring_samples.iter().max_by(|a, b| {
+            let da = a.0[0] * dir[0] + a.0[1] * dir[1];
+            let db = b.0[0] * dir[0] + b.0[1] * dir[1];
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if p[2] > local_z + 0.02 || p[2] <= local_z - weight_blend {
+            continue;
+        }
+        let dz = (local_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / weight_blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let alpha = w_z * w_r;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(8);
+        for k in 0..4 {
+            let j = skin_joints[i][k];
+            let w = skin_weights[i][k] * (1.0 - alpha);
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        for &(j, tw) in target_jw {
+            let w = tw * alpha;
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        let mut nj = [0u16; 4];
+        let mut nw = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for (k, &(j, w)) in acc.iter().take(4).enumerate() {
+            nj[k] = j;
+            nw[k] = w;
+            sum += w;
+        }
+        if sum > 1e-5 {
+            for k in 0..4 {
+                nw[k] /= sum;
+            }
+            skin_joints[i] = nj;
+            skin_weights[i] = nw;
+            updated += 1;
+        }
+    }
+    let _ = ring_z_sum;
+    updated
+}
+
+/// Exact Rockstar vanilla-body neck weight transfer:
+/// Samples Lucia's/Jason's own vanilla body (`comp[6]`/`comp[4]`, `st20=4`) upper-neck vertices
+/// (`pos_bind`, `[(bone_id, weight); 4]`) via inverse-distance-squared k-NN (k=4) and writes the
+/// exact interpolated Rockstar bone weights onto every snapped VaM top-ring vertex (`alpha=1.0`),
+/// fading smoothly over a 6 cm C1 smoothstep collar band below (with radial taper before deltoid).
+pub(crate) fn transfer_vanilla_body_neck_weights(
+    pos_bind: &[[f32; 3]],
+    vanilla_samples: &[([f32; 3], [(u32, f32); 4])],
+    ring_verts: &[u32],
+    neck_center: [f32; 2],
+    joint_ids: &[Option<u32>],
+    skin_joints: &mut [[u16; 4]],
+    skin_weights: &mut [[f32; 4]],
+) -> usize {
+    if vanilla_samples.is_empty()
+        || ring_verts.is_empty()
+        || pos_bind.len() != skin_joints.len()
+        || pos_bind.len() != skin_weights.len()
+    {
+        return 0;
+    }
+
+    let sample_at = |p: [f32; 3]| -> Option<[(u16, f32); 4]> {
+        // 4 nearest vanilla body neck vertices (IDW 1 / (d2 + 1e-6)).
+        let mut best: [(f32, usize); 4] = [(f32::MAX, usize::MAX); 4];
+        for (si, &(sp, _)) in vanilla_samples.iter().enumerate() {
+            let dx = p[0] - sp[0];
+            let dy = p[1] - sp[1];
+            let dz = p[2] - sp[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best[3].0 {
+                best[3] = (d2, si);
+                let mut j = 3;
+                while j > 0 && best[j].0 < best[j - 1].0 {
+                    best.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        if best[0].1 == usize::MAX || best[0].0 > 0.08 * 0.08 {
+            return None;
+        }
+        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(12);
+        for &(d2, si) in &best {
+            if si == usize::MAX || d2 > 0.08 * 0.08 {
+                continue;
+            }
+            let iw = 1.0 / (d2 + 1e-6);
+            for &(bid, w) in &vanilla_samples[si].1 {
+                if bid != 0 && w > 1e-4 {
+                    if let Some(ji) = joint_ids.iter().position(|&id| id == Some(bid)) {
+                        let j16 = ji as u16;
+                        let contrib = iw * w;
+                        if let Some(s) = acc.iter_mut().find(|s| s.0 == j16) {
+                            s.1 += contrib;
+                        } else {
+                            acc.push((j16, contrib));
+                        }
+                    }
+                }
+            }
+        }
+        if acc.is_empty() {
+            return None;
+        }
+        acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        let mut out = [(0u16, 0.0f32); 4];
+        let mut sum = 0.0f32;
+        for (k, &(j, w)) in acc.iter().take(4).enumerate() {
+            out[k] = (j, w);
+            sum += w;
+        }
+        if sum <= 1e-5 {
+            return None;
+        }
+        for s in &mut out {
+            s.1 /= sum;
+        }
+        Some(out)
+    };
+
+    let mut is_ring = vec![false; pos_bind.len()];
+    let mut max_ring_r = NECK_RADIUS;
+    let mut ring_samples: Vec<([f32; 2], f32, [(u16, f32); 4])> = Vec::with_capacity(ring_verts.len());
+    let mut updated = 0usize;
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi >= pos_bind.len() {
+            continue;
+        }
+        is_ring[vi] = true;
+        let p = pos_bind[vi];
+        if let Some((dir, pr)) = hdir(p, neck_center) {
+            max_ring_r = max_ring_r.max(pr);
+            if let Some(jw) = sample_at(p) {
+                skin_joints[vi] = [jw[0].0, jw[1].0, jw[2].0, jw[3].0];
+                skin_weights[vi] = [jw[0].1, jw[1].1, jw[2].1, jw[3].1];
+                ring_samples.push((dir, p[2], jw));
+                updated += 1;
+            }
+        }
+    }
+    if ring_samples.is_empty() {
+        return updated;
+    }
+
+    // Smoothly blend vanilla-body neck weights into VaM body weights over 6 cm below the collar.
+    let weight_blend = 0.06f32;
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.55).max(NECK_RADIUS * 1.45);
+    let r_span = (r_outer - r_inner).max(0.025);
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if is_ring[i] {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, neck_center) else { continue };
+        if r >= r_outer {
+            continue;
+        }
+        let Some(&(_, local_z, ref fallback_jw)) = ring_samples.iter().max_by(|a, b| {
+            let da = a.0[0] * dir[0] + a.0[1] * dir[1];
+            let db = b.0[0] * dir[0] + b.0[1] * dir[1];
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if p[2] > local_z + 0.02 || p[2] <= local_z - weight_blend {
+            continue;
+        }
+        let dz = (local_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / weight_blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let alpha = w_z * w_r;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let target_jw = sample_at(p).unwrap_or(*fallback_jw);
+        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(8);
+        for k in 0..4 {
+            let j = skin_joints[i][k];
+            let w = skin_weights[i][k] * (1.0 - alpha);
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        for &(j, tw) in &target_jw {
+            let w = tw * alpha;
+            if w > 1e-5 {
+                if let Some(s) = acc.iter_mut().find(|s| s.0 == j) {
+                    s.1 += w;
+                } else {
+                    acc.push((j, w));
+                }
+            }
+        }
+        acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        let mut nj = [0u16; 4];
+        let mut nw = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for (k, &(j, w)) in acc.iter().take(4).enumerate() {
+            nj[k] = j;
+            nw[k] = w;
+            sum += w;
+        }
+        if sum > 1e-5 {
+            for k in 0..4 {
+                nw[k] /= sum;
+            }
+            skin_joints[i] = nj;
+            skin_weights[i] = nw;
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Decodes a RAGE9 ped vertex normal from channel 4 (`fmt4 == 41` packed octahedral frame or
+/// `fmt4 == 24` signed 10_10_10_2) into a bind-frame unit vector `[nx, ny, nz]`.
+pub(crate) fn decode_packed_normal_frame(word: u32, fmt: u8) -> Option<[f32; 3]> {
+    let v = match fmt {
+        41 => {
+            let qu = word & 0x3ff;
+            let qv = (word >> 10) & 0x3ff;
+            let uu = qu as f32 / 511.5 - 1.0;
+            let vv = qv as f32 / 511.5 - 1.0;
+            let zz = 1.0 - uu.abs() - vv.abs();
+            let one = |x: f32| if x < 0.0 { -1.0f32 } else { 1.0f32 };
+            let (xx, yy) = if zz < 0.0 {
+                ((1.0 - vv.abs()) * one(uu), (1.0 - uu.abs()) * one(vv))
+            } else {
+                (uu, vv)
+            };
+            [xx, yy, zz]
+        }
+        24 => {
+            let sx = (((word & 0x3ff) as i32) << 22) >> 22;
+            let sy = ((((word >> 10) & 0x3ff) as i32) << 22) >> 22;
+            let sz = ((((word >> 20) & 0x3ff) as i32) << 22) >> 22;
+            [sx as f32, sy as f32, sz as f32]
+        }
+        _ => return None,
+    };
+    let len = crate::fallback_raster::sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if !len.is_finite() || len < 1e-4 {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// Transfers exact Rockstar vanilla-body (`comp[6]`/`comp[4]`) vertex normals onto the snapped
+/// VaM collar ring (`alpha = 1.0`) via IDW k-NN (k=4, 8 cm max radius) and blends smoothly into
+/// VaM's welded smooth normals over a 3 cm C1 smoothstep band below the collar.
+pub(crate) fn transfer_vanilla_body_neck_normals(
+    pos_bind: &[[f32; 3]],
+    vanilla_normals: &[([f32; 3], [f32; 3])],
+    ring_verts: &[u32],
+    neck_center: [f32; 2],
+    norm_bind: &mut [[f32; 3]],
+) -> usize {
+    if vanilla_normals.is_empty() || ring_verts.is_empty() || pos_bind.len() != norm_bind.len() {
+        return 0;
+    }
+    let sample_at = |p: [f32; 3]| -> Option<[f32; 3]> {
+        let mut best: [(f32, usize); 4] = [(f32::MAX, usize::MAX); 4];
+        for (si, &(sp, _)) in vanilla_normals.iter().enumerate() {
+            let dx = p[0] - sp[0];
+            let dy = p[1] - sp[1];
+            let dz = p[2] - sp[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best[3].0 {
+                best[3] = (d2, si);
+                let mut j = 3;
+                while j > 0 && best[j].0 < best[j - 1].0 {
+                    best.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        if best[0].1 == usize::MAX || best[0].0 > 0.08 * 0.08 {
+            return None;
+        }
+        let mut acc = [0.0f32; 3];
+        for &(d2, si) in &best {
+            if si == usize::MAX || d2 > 0.08 * 0.08 {
+                continue;
+            }
+            let iw = 1.0 / (d2 + 1e-6);
+            let sn = vanilla_normals[si].1;
+            acc[0] += sn[0] * iw;
+            acc[1] += sn[1] * iw;
+            acc[2] += sn[2] * iw;
+        }
+        let len = crate::fallback_raster::sqrt_f32(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+        if !len.is_finite() || len < 1e-4 {
+            return None;
+        }
+        Some([acc[0] / len, acc[1] / len, acc[2] / len])
+    };
+
+    let mut is_ring = vec![false; pos_bind.len()];
+    let mut max_ring_r = NECK_RADIUS;
+    let mut ring_samples: Vec<([f32; 2], f32, [f32; 3])> = Vec::with_capacity(ring_verts.len());
+    let mut updated = 0usize;
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi >= pos_bind.len() {
+            continue;
+        }
+        is_ring[vi] = true;
+        let p = pos_bind[vi];
+        if let Some((dir, pr)) = hdir(p, neck_center) {
+            max_ring_r = max_ring_r.max(pr);
+            if let Some(rn) = sample_at(p) {
+                norm_bind[vi] = rn;
+                ring_samples.push((dir, p[2], rn));
+                updated += 1;
+            }
+        }
+    }
+    if ring_samples.is_empty() {
+        return updated;
+    }
+
+    // Smoothly blend Rockstar neck normals into VaM normals over 5 cm below the collar so the
+    // specular & diffuse shading transition across the neck/body seam is completely gradual.
+    let normal_blend = 0.05f32;
+    let r_inner = max_ring_r * 1.08;
+    let r_outer = (max_ring_r * 1.55).max(NECK_RADIUS * 1.45);
+    let r_span = (r_outer - r_inner).max(0.02);
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if is_ring[i] {
+            continue;
+        }
+        let Some((dir, r)) = hdir(p, neck_center) else { continue };
+        if r >= r_outer {
+            continue;
+        }
+        let Some(&(_, local_z, fallback_n)) = ring_samples.iter().max_by(|a, b| {
+            let da = a.0[0] * dir[0] + a.0[1] * dir[1];
+            let db = b.0[0] * dir[0] + b.0[1] * dir[1];
+            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if p[2] > local_z + 0.015 || p[2] <= local_z - normal_blend {
+            continue;
+        }
+        let dz = (local_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / normal_blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let alpha = w_z * w_r;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let target_n = sample_at(p).unwrap_or(fallback_n);
+        let cur = norm_bind[i];
+        let bx = cur[0] * (1.0 - alpha) + target_n[0] * alpha;
+        let by = cur[1] * (1.0 - alpha) + target_n[1] * alpha;
+        let bz = cur[2] * (1.0 - alpha) + target_n[2] * alpha;
+        let bl = crate::fallback_raster::sqrt_f32(bx * bx + by * by + bz * bz);
+        if bl.is_finite() && bl > 1e-4 {
+            norm_bind[i] = [bx / bl, by / bl, bz / bl];
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Extrudes a single 1-ring deep-inward anti-daylight bevel (`+3 mm` up, `-10 mm` radially inward,
+/// clamped to `r >= 0.020 m`) from the snapped VaM neck collar boundary. Sits ~8–10 mm strictly
+/// INSIDE Lucia's tapered retail neck so it can NEVER protrude as external fins, while blocking
+/// any sub-millimeter T-junction daylight slit with skin-shaded, Rockstar-weighted geometry!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extrude_deep_inward_neck_bevel(
+    pos_bind: &mut Vec<[f32; 3]>,
+    norm_bind: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    skin_joints: &mut Vec<[u16; 4]>,
+    skin_weights: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+    ring_verts: &[u32],
+    neck_center: [f32; 2],
+) -> (usize, usize) {
+    let n_orig = pos_bind.len();
+    if ring_verts.len() < 3
+        || indices.len() < 3
+        || norm_bind.len() != n_orig
+        || uvs.len() != n_orig
+        || skin_joints.len() != n_orig
+        || skin_weights.len() != n_orig
+    {
+        return (0, 0);
+    }
+    let mut is_ring = vec![false; n_orig];
+    for &v in ring_verts {
+        if (v as usize) < n_orig {
+            is_ring[v as usize] = true;
+        }
+    }
+    // Collect all directed half-edges `(u, v)` belonging to triangles where both endpoints are on
+    // the neck collar ring; a directed edge `u -> v` whose reverse `v -> u` is absent is an open
+    // boundary edge on the collar rim.
+    let mut directed: alloc::collections::BTreeSet<(u32, u32)> = alloc::collections::BTreeSet::new();
+    let mut ring_edges: Vec<(u32, u32)> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        let edges = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+        for (a, b) in edges {
+            if (a as usize) < n_orig && (b as usize) < n_orig && is_ring[a as usize] && is_ring[b as usize] {
+                directed.insert((a, b));
+                ring_edges.push((a, b));
+            }
+        }
+    }
+    let open_edges: Vec<(u32, u32)> = ring_edges
+        .into_iter()
+        .filter(|&(a, b)| !directed.contains(&(b, a)))
+        .collect();
+    if open_edges.is_empty() {
+        return (0, 0);
+    }
+
+    const BEVEL_UP: f32 = 0.003;
+    const BEVEL_IN: f32 = 0.010;
+    const MIN_RADIUS: f32 = 0.020;
+
+    let mut clone_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut added_verts = 0usize;
+    for &(u, v) in &open_edges {
+        for orig in [u, v] {
+            if clone_map.contains_key(&orig) {
+                continue;
+            }
+            let oi = orig as usize;
+            let p = pos_bind[oi];
+            let dx = p[0] - neck_center[0];
+            let dy = p[1] - neck_center[1];
+            let r = crate::fallback_raster::sqrt_f32(dx * dx + dy * dy);
+            let (nx, ny) = if r > 1e-4 {
+                let new_r = (r - BEVEL_IN).max(MIN_RADIUS).min(r);
+                let s = new_r / r;
+                (neck_center[0] + dx * s, neck_center[1] + dy * s)
+            } else {
+                (p[0], p[1])
+            };
+            let new_idx = pos_bind.len() as u32;
+            pos_bind.push([nx, ny, p[2] + BEVEL_UP]);
+            norm_bind.push(norm_bind[oi]);
+            uvs.push(uvs[oi]);
+            skin_joints.push(skin_joints[oi]);
+            skin_weights.push(skin_weights[oi]);
+            clone_map.insert(orig, new_idx);
+            added_verts += 1;
+        }
+    }
+
+    let mut added_tris = 0usize;
+    for &(u, v) in &open_edges {
+        if let (Some(&u2), Some(&v2)) = (clone_map.get(&u), clone_map.get(&v)) {
+            // Outward-facing winding matching the original mesh triangle `(u, v, w_below)`:
+            // `(v, u, u2)` and `(v, u2, v2)`.
+            indices.extend_from_slice(&[v, u, u2, v, u2, v2]);
+            added_tris += 2;
+        }
+    }
+    (added_verts, added_tris)
+}
+
+/// Human-readable name for common upper-body/neck GTA VI bone hashes (diagnostic logging).
+fn neck_bone_label(bid: u32) -> alloc::string::String {
+    if bid == nm::BONE_NECK0 {
+        return String::from("SKEL_Neck0");
+    }
+    if bid == nm::BONE_HEAD {
+        return String::from("SKEL_Head");
+    }
+    for name in [
+        "SKEL_Neck1",
+        "SKEL_Neck2",
+        "SKEL_Spine2",
+        "SKEL_Spine3",
+        "SKEL_Spine4",
+        "SKEL_Spine5",
+        "SKEL_L_Clavicle",
+        "SKEL_R_Clavicle",
+        "SKEL_L_UpperArm",
+        "SKEL_R_UpperArm",
+        "RB_Neck_1",
+        "RB_L_Collar",
+        "RB_R_Collar",
+    ] {
+        if bid == joaat_lower(name) {
+            return String::from(name);
+        }
+    }
+    format!("{bid:#x}")
 }
 
 /// Distance from `p` to the nearest edge of the loop.
@@ -1416,50 +2511,200 @@ pub(crate) fn snap_neck_ring(
     axis: [f32; 2],
     neck_z: f32,
 ) -> Result<NeckSnap, String> {
-    // 1. The retail head's open neck edge loop (see `retail_neck_loop`).
+    snap_neck_ring_with_tuck(pos, indices, retail_loop, axis, neck_z, 0.0, 0.0)
+        .map(|(st, _, _, _)| st)
+}
+
+/// Smoothstep `0..1 -> 0..1` with zero derivative at both endpoints (prevents creases).
+#[inline]
+fn neck_smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Closes an open retail neck edge chain (e.g. Lucia's 24-edge `c2.g0` loop covering 338°) by
+/// connecting its two degree-1 endpoints with a closing chord so `loop_point_at` interpolates
+/// smoothly around all 360° instead of snapping to the nearest endpoint across the back gap.
+pub(crate) fn close_neck_loop_360(edges: &[[[f32; 3]; 2]]) -> Vec<[[f32; 3]; 2]> {
+    let mut out = edges.to_vec();
+    if edges.len() < 4 {
+        return out;
+    }
+    let mut deg: BTreeMap<(i32, i32, i32), (usize, [f32; 3])> = BTreeMap::new();
+    for e in edges {
+        for &p in e {
+            let k = neck_pos_key(p);
+            deg.entry(k)
+                .and_modify(|entry| entry.0 += 1)
+                .or_insert((1, p));
+        }
+    }
+    let endpoints: Vec<[f32; 3]> = deg
+        .values()
+        .filter(|&&(d, _)| d == 1)
+        .map(|&(_, p)| p)
+        .collect();
+    if endpoints.len() == 2 {
+        let a = endpoints[0];
+        let b = endpoints[1];
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        if dist2 > 1e-6 && dist2 < 0.12 * 0.12 {
+            out.push([a, b]);
+        }
+    }
+    out
+}
+
+/// Like [`snap_neck_ring`], with optional collar tuck (`tuck_up` in +Z, `tuck_in` radially inward)
+/// so the pack's top neck rim nests cleanly inside a retail head collar with zero hairline gap
+/// during head pitch/yaw/roll. Uses closed 360° loop interpolation, per-azimuth vertical + radial
+/// C1 smoothstep falloff (never skipping 2nd-ring trapezius vertices sitting above average `ring_z`),
+/// monotonic non-folding Z clamping, and gentle Taubin smoothing on interior blended vertices.
+/// Returns `(NeckSnap, ring_verts, blend_height, displaced_verts)`.
+pub(crate) fn snap_neck_ring_with_tuck(
+    pos: &mut [[f32; 3]],
+    indices: &[u32],
+    retail_loop: &[[[f32; 3]; 2]],
+    axis: [f32; 2],
+    neck_z: f32,
+    tuck_up: f32,
+    tuck_in: f32,
+) -> Result<(NeckSnap, Vec<u32>, f32, Vec<u32>), String> {
+    // 1. The retail head's open neck edge loop, closed to a full 360° contour if open at the back.
     if retail_loop.len() < 6 {
         return Err(String::from("the retail head's lower neck edge loop is too small"));
     }
-    let z_min = retail_loop.iter().flat_map(|e| [e[0][2], e[1][2]]).fold(f32::MAX, f32::min);
-    let target = |dir: [f32; 2]| -> (f32, f32) { loop_point_at(retail_loop, axis, dir) };
+    let closed_loop = close_neck_loop_360(retail_loop);
+    let retail_center = loop_centroid_xy(&closed_loop);
+    let target = |dir: [f32; 2]| -> (f32, f32) { loop_point_at(&closed_loop, retail_center, dir) };
 
-    // 2. The pack's open top ring: boundary-edge vertices around the neck near that height.
+    // 2. The pack's open top ring: true geometric boundary-edge vertices (welded by 3D position so
+    // vertical UV seams down the back of the neck are ignored) around the neck near that height.
+    let mut key_to_wid: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
+    let mut v_to_wid: Vec<u32> = Vec::with_capacity(pos.len());
+    let mut wid_verts: Vec<Vec<u32>> = Vec::new();
+    for (i, &p) in pos.iter().enumerate() {
+        let k = neck_pos_key(p);
+        let wid = match key_to_wid.get(&k).copied() {
+            Some(id) => {
+                wid_verts[id as usize].push(i as u32);
+                id
+            }
+            None => {
+                let id = wid_verts.len() as u32;
+                key_to_wid.insert(k, id);
+                wid_verts.push(vec![i as u32]);
+                id
+            }
+        };
+        v_to_wid.push(wid);
+    }
     let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in indices.chunks_exact(3) {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-        }
-    }
-    // Found independently of the retail loop's height: around the Neck0 bone.
-    let _ = z_min;
-    let in_zone = |p: [f32; 3]| {
-        p[2] > neck_z - NECK_SEARCH_BELOW
-            && p[2] < neck_z + NECK_SEARCH_ABOVE
-            && hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR)
-    };
-    let mut ring_v: Vec<u32> = Vec::new();
-    for (&(a, b), &c) in &edges {
-        if c != 1 {
+        let (Some(&wa), Some(&wb), Some(&wc)) = (
+            v_to_wid.get(t[0] as usize),
+            v_to_wid.get(t[1] as usize),
+            v_to_wid.get(t[2] as usize),
+        ) else {
             continue;
-        }
-        for v in [a, b] {
-            if let Some(&p) = pos.get(v as usize) {
-                if in_zone(p) && !ring_v.contains(&v) {
-                    ring_v.push(v);
-                }
+        };
+        for (a, b) in [(wa, wb), (wb, wc), (wc, wa)] {
+            if a != b {
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
             }
         }
     }
-    // Only the topmost open loop is the neck opening (a lower open edge is some other seam).
-    let z_top = ring_v.iter().map(|&v| pos[v as usize][2]).fold(f32::MIN, f32::max);
-    ring_v.retain(|&v| pos[v as usize][2] >= z_top - NECK_RING_BAND);
-    // Seam duplicates sitting on a ring vertex move with it.
-    let q = |p: [f32; 3]| ((p[0] * 10_000.0) as i32, (p[1] * 10_000.0) as i32, (p[2] * 10_000.0) as i32);
-    let ring_keys: Vec<(i32, i32, i32)> = ring_v.iter().map(|&v| q(pos[v as usize])).collect();
-    for (i, &p) in pos.iter().enumerate() {
-        if in_zone(p) && ring_keys.contains(&q(p)) && !ring_v.contains(&(i as u32)) {
-            ring_v.push(i as u32);
+    let in_zone = |p: [f32; 3]| {
+        p[2] > neck_z - NECK_SEARCH_BELOW
+            && p[2] < neck_z + NECK_SEARCH_ABOVE
+            && (hdir(p, axis).is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR)
+                || hdir(p, retail_center)
+                    .is_some_and(|(_, r)| r < NECK_RADIUS * NECK_PACK_RADIUS_FACTOR))
+    };
+    // Collect all open boundary edges in the neck zone, group them into connected boundary loops
+    // (by welded vertex ID), and pick the single highest connected loop (>= 6 verts). This cleanly
+    // captures 100% of a sloped human neck opening (even if front collarbone is 3–4 cm lower than
+    // back of neck) while never pulling in a lower open seam or bottom cylinder edge!
+    let mut b_adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&(wa, wb), &c) in &edges {
+        if c != 1 {
+            continue;
         }
+        let pa = wid_verts[wa as usize].first().and_then(|&v| pos.get(v as usize)).copied();
+        let pb = wid_verts[wb as usize].first().and_then(|&v| pos.get(v as usize)).copied();
+        if let (Some(pa), Some(pb)) = (pa, pb) {
+            if in_zone(pa) && in_zone(pb) {
+                b_adj.entry(wa).or_default().push(wb);
+                b_adj.entry(wb).or_default().push(wa);
+            }
+        }
+    }
+    let mut visited: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut best_comp_verts: Vec<u32> = Vec::new();
+    let mut best_comp_mean_z = f32::MIN;
+    for &start in b_adj.keys() {
+        if visited.contains_key(&start) {
+            continue;
+        }
+        let mut stack = vec![start];
+        visited.insert(start, true);
+        let mut comp_wids: Vec<u32> = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp_wids.push(u);
+            if let Some(nbrs) = b_adj.get(&u) {
+                for &v in nbrs {
+                    if !visited.contains_key(&v) {
+                        visited.insert(v, true);
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        if comp_wids.len() < 6 {
+            continue;
+        }
+        let mut verts: Vec<u32> = Vec::new();
+        let mut sz = 0.0f32;
+        for w in comp_wids {
+            for &v in &wid_verts[w as usize] {
+                if let Some(&p) = pos.get(v as usize) {
+                    if !verts.contains(&v) {
+                        verts.push(v);
+                        sz += p[2];
+                    }
+                }
+            }
+        }
+        let mean_z = sz / verts.len().max(1) as f32;
+        if verts.len() >= 6 && mean_z > best_comp_mean_z {
+            best_comp_mean_z = mean_z;
+            best_comp_verts = verts;
+        }
+    }
+    let mut ring_v = best_comp_verts;
+    if ring_v.len() < 6 {
+        // Fallback: Z-band filter if boundary edges were fragmented into small open chains.
+        let mut fallback: Vec<u32> = Vec::new();
+        for (&(wa, wb), &c) in &edges {
+            if c != 1 {
+                continue;
+            }
+            for w in [wa, wb] {
+                for &v in &wid_verts[w as usize] {
+                    if let Some(&p) = pos.get(v as usize) {
+                        if in_zone(p) && !fallback.contains(&v) {
+                            fallback.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let z_top = fallback.iter().map(|&v| pos[v as usize][2]).fold(f32::MIN, f32::max);
+        fallback.retain(|&v| pos[v as usize][2] >= z_top - NECK_RING_BAND);
+        ring_v = fallback;
     }
     if ring_v.len() < 6 {
         return Err(format!(
@@ -1470,18 +2715,39 @@ pub(crate) fn snap_neck_ring(
         ));
     }
 
+    // Center of the pack's own neck ring so radial ray directions match 1:1 with `retail_center`
+    // even when `SKEL_Neck0` sits posteriorly on the spine or the pack neck is slightly offset.
+    let pack_center = {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for &v in &ring_v {
+            sx += pos[v as usize][0];
+            sy += pos[v as usize][1];
+        }
+        [sx / ring_v.len() as f32, sy / ring_v.len() as f32]
+    };
+
     // 3. Targets for the ring, refusing a mismatch.
-    let mut moves: Vec<(u32, [f32; 2], [f32; 3])> = Vec::with_capacity(ring_v.len());
+    //    Store `(v, dir, delta, orig_z, target_z)` so each blended vertex below uses the local
+    //    azimuth's own ring height rather than the global average `ring_z`.
+    let mut moves: Vec<(u32, [f32; 2], [f32; 3], f32, f32)> = Vec::with_capacity(ring_v.len());
     let mut max_move = 0.0f32;
+    let mut max_ring_r = NECK_RADIUS;
     for &v in &ring_v {
         let p = pos[v as usize];
-        let Some((dir, _)) = hdir(p, axis) else { continue };
+        let Some((dir, pr)) = hdir(p, pack_center).or_else(|| hdir(p, retail_center)) else { continue };
+        max_ring_r = max_ring_r.max(pr);
         let (r, z) = target(dir);
-        let t = [axis[0] + dir[0] * r, axis[1] + dir[1] * r, z];
+        let r_tuck = (r - tuck_in).max(0.015);
+        let t = [
+            retail_center[0] + dir[0] * r_tuck,
+            retail_center[1] + dir[1] * r_tuck,
+            z + tuck_up,
+        ];
         let d = [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
         let m = crate::fallback_raster::sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         max_move = max_move.max(m);
-        moves.push((v, dir, d));
+        moves.push((v, dir, d, p[2], t[2]));
     }
     if max_move > NECK_MAX_MOVE {
         return Err(format!(
@@ -1490,51 +2756,354 @@ pub(crate) fn snap_neck_ring(
             NECK_MAX_MOVE * 100.0,
         ));
     }
-    let blend = NECK_BLEND.max(max_move * 1.5);
-    let ring_z = moves.iter().map(|&(v, _, _)| pos[v as usize][2]).sum::<f32>() / moves.len().max(1) as f32;
+    let blend = NECK_BLEND.max(max_move * 1.8).clamp(0.06, 0.11);
+    let ring_z = moves.iter().map(|&(_, _, _, oz, _)| oz).sum::<f32>() / moves.len().max(1) as f32;
 
-    // 4. Falloff band below the ring (computed from the unmoved positions).
+    // 4. Per-azimuth C1-smooth vertical + radial falloff band below the ring (computed from
+    //    unmoved positions). Crucially:
+    //    - Uses per-azimuth `local_ring_z` and allows `p[2] >= local_ring_z` (up to +4 cm) with
+    //      `dz = (local_ring_z - p[2]).max(0.0)` so 2nd-ring trapezius vertices sitting slightly
+    //      above the average neck height are NEVER skipped (eliminates V-shaped side dimple/fold!).
+    //    - Tapers radially via smoothstep from `r_inner` -> `r_outer` (before the deltoid cap).
     let mut blended = 0usize;
-    let mut band: Vec<(usize, [f32; 3])> = Vec::new();
+    let mut band: Vec<(usize, [f32; 3], f32, f32)> = Vec::new();
+    let r_inner = max_ring_r * 1.05;
+    let r_outer = (max_ring_r * 1.65).max(NECK_RADIUS * 1.55);
+    let r_span = (r_outer - r_inner).max(0.025);
     for (i, &p) in pos.iter().enumerate() {
         if ring_v.contains(&(i as u32)) {
             continue;
         }
-        let dz = ring_z - p[2];
-        if !(0.0..blend).contains(&dz) {
+        let Some((dir, r)) = hdir(p, pack_center).or_else(|| hdir(p, retail_center)) else { continue };
+        if r >= r_outer {
             continue;
         }
-        let Some((dir, r)) = hdir(p, axis) else { continue };
-        if r > NECK_RADIUS * 1.2 {
-            continue;
+        // Smooth angularly-weighted displacement, local ring Z, and local target Z.
+        let mut sum_w = 0.0f32;
+        let mut sum_d = [0.0f32; 3];
+        let mut sum_oz = 0.0f32;
+        let mut sum_tz = 0.0f32;
+        for &(_, mdir, md, moz, mtz) in &moves {
+            let dot = mdir[0] * dir[0] + mdir[1] * dir[1];
+            if dot > 0.5 {
+                let w = (dot - 0.5) * (dot - 0.5);
+                sum_w += w;
+                sum_d[0] += md[0] * w;
+                sum_d[1] += md[1] * w;
+                sum_d[2] += md[2] * w;
+                sum_oz += moz * w;
+                sum_tz += mtz * w;
+            }
         }
-        let best = moves
-            .iter()
-            .max_by(|a, b| {
+        let (d, local_ring_z, local_target_z) = if sum_w > 1e-6 {
+            (
+                [sum_d[0] / sum_w, sum_d[1] / sum_w, sum_d[2] / sum_w],
+                sum_oz / sum_w,
+                sum_tz / sum_w,
+            )
+        } else {
+            let Some(m) = moves.iter().max_by(|a, b| {
                 let da = a.1[0] * dir[0] + a.1[1] * dir[1];
                 let db = b.1[0] * dir[0] + b.1[1] * dir[1];
                 da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
-            })
-            .map(|m| m.2);
-        if let Some(d) = best {
-            let f = 1.0 - dz / blend;
-            band.push((i, [d[0] * f, d[1] * f, d[2] * f]));
+            }) else {
+                continue;
+            };
+            (m.2, m.3, m.4)
+        };
+        if p[2] > local_ring_z + 0.04 || p[2] <= local_ring_z - blend {
+            continue;
+        }
+        let dz = (local_ring_z - p[2]).max(0.0);
+        let w_z = 1.0 - neck_smoothstep(dz / blend);
+        let w_r = if r <= r_inner {
+            1.0
+        } else {
+            1.0 - neck_smoothstep((r - r_inner) / r_span)
+        };
+        let f = w_z * w_r;
+        if f > 1e-4 {
+            band.push((i, [d[0] * f, d[1] * f, d[2] * f], r, local_target_z));
         }
     }
-    for (i, d) in band {
-        let p = &mut pos[i];
-        *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-        blended += 1;
+    let mut is_ring_wid = vec![false; wid_verts.len()];
+    for &v in &ring_v {
+        if let Some(&w) = v_to_wid.get(v as usize) {
+            is_ring_wid[w as usize] = true;
+        }
     }
-    for &(v, _, d) in &moves {
+    let mut is_blended_wid = vec![false; wid_verts.len()];
+    let mut displaced_verts: Vec<u32> = Vec::with_capacity(band.len() + ring_v.len());
+    let fold_guard_r = max_ring_r * 1.15;
+    for &(i, d, r, local_target_z) in &band {
+        let p = &mut pos[i];
+        let mut nz = p[2] + d[2];
+        // Prevent any 2nd-ring vertex near the neck from poking above or folding over the collar.
+        if r < fold_guard_r && nz > local_target_z - 0.001 {
+            nz = local_target_z - 0.001;
+        }
+        *p = [p[0] + d[0], p[1] + d[1], nz];
+        blended += 1;
+        displaced_verts.push(i as u32);
+        if let Some(&w) = v_to_wid.get(i) {
+            if !is_ring_wid[w as usize] {
+                is_blended_wid[w as usize] = true;
+            }
+        }
+    }
+    for &(v, _, d, _, _) in &moves {
         let p = &mut pos[v as usize];
         *p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+        displaced_verts.push(v);
     }
+
+    // 5. Gentle 3-pass welded Taubin smoothing (lambda=+0.35, mu=-0.30) strictly on the interior
+    //    blended collarbone/trapezius vertices (top neck ring + outer body stay 100% pinned!) so
+    //    no faceted shoulder ridge or quad pinch remains while preserving volume and UV seams.
+    let smooth_wids: Vec<usize> = (0..wid_verts.len())
+        .filter(|&w| is_blended_wid[w])
+        .collect();
+    if !smooth_wids.is_empty() {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); wid_verts.len()];
+        for t in indices.chunks_exact(3) {
+            let (Some(&wa), Some(&wb), Some(&wc)) = (
+                v_to_wid.get(t[0] as usize),
+                v_to_wid.get(t[1] as usize),
+                v_to_wid.get(t[2] as usize),
+            ) else {
+                continue;
+            };
+            let (wa, wb, wc) = (wa as usize, wb as usize, wc as usize);
+            for (u, v) in [(wa, wb), (wb, wc), (wc, wa)] {
+                if u != v {
+                    if is_blended_wid[u] && !adj[u].contains(&v) {
+                        adj[u].push(v);
+                    }
+                    if is_blended_wid[v] && !adj[v].contains(&u) {
+                        adj[v].push(u);
+                    }
+                }
+            }
+        }
+        let mut wid_pos: Vec<[f32; 3]> = wid_verts
+            .iter()
+            .map(|vs| {
+                let mut acc = [0.0f32; 3];
+                for &vi in vs {
+                    let p = pos[vi as usize];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                }
+                let inv = 1.0 / vs.len().max(1) as f32;
+                [acc[0] * inv, acc[1] * inv, acc[2] * inv]
+            })
+            .collect();
+        let mut next_pos: Vec<(usize, [f32; 3])> = Vec::with_capacity(smooth_wids.len());
+        for _pass in 0..3 {
+            for &factor in &[0.35f32, -0.30f32] {
+                next_pos.clear();
+                for &w in &smooth_wids {
+                    let nbrs = &adj[w];
+                    if nbrs.is_empty() {
+                        continue;
+                    }
+                    let cur = wid_pos[w];
+                    let mut avg = [0.0f32; 3];
+                    for &nb in nbrs {
+                        let np = wid_pos[nb];
+                        avg[0] += np[0];
+                        avg[1] += np[1];
+                        avg[2] += np[2];
+                    }
+                    let inv = 1.0 / nbrs.len() as f32;
+                    next_pos.push((
+                        w,
+                        [
+                            cur[0] + factor * (avg[0] * inv - cur[0]),
+                            cur[1] + factor * (avg[1] * inv - cur[1]),
+                            cur[2] + factor * (avg[2] * inv - cur[2]),
+                        ],
+                    ));
+                }
+                for &(w, p) in &next_pos {
+                    wid_pos[w] = p;
+                }
+            }
+        }
+        for &w in &smooth_wids {
+            let p = wid_pos[w];
+            for &vi in &wid_verts[w] {
+                pos[vi as usize] = p;
+            }
+        }
+    }
+
     let residual = moves
         .iter()
-        .map(|&(v, _, _)| dist_to_loop(pos[v as usize], retail_loop))
+        .map(|&(v, _, _, _, _)| dist_to_loop(pos[v as usize], &closed_loop))
         .fold(0.0f32, f32::max);
-    Ok(NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move })
+    Ok((
+        NeckSnap { ring: moves.len(), retail_ring: retail_loop.len(), residual, ring_z, blended, max_move },
+        ring_v,
+        blend,
+        displaced_verts,
+    ))
+}
+
+/// Recomputes area-weighted smooth vertex normals (welded across UV seams) strictly for
+/// `displaced_verts` and their 1-ring triangle neighbours, preserving author-sculpted normals
+/// everywhere else on the body. Eliminates collarbone/neck shading pinches after neck welding.
+pub(crate) fn recompute_normals_around_verts(
+    pos: &[[f32; 3]],
+    indices: &[u32],
+    normals: &mut [[f32; 3]],
+    displaced_verts: &[u32],
+) -> usize {
+    let n = pos.len();
+    if n == 0 || normals.len() != n || displaced_verts.is_empty() {
+        return 0;
+    }
+    let mut is_disp = vec![false; n];
+    for &v in displaced_verts {
+        if (v as usize) < n {
+            is_disp[v as usize] = true;
+        }
+    }
+    let mut update_mask = is_disp.clone();
+    for t in indices.chunks_exact(3) {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a < n && b < n && c < n && (is_disp[a] || is_disp[b] || is_disp[c]) {
+            update_mask[a] = true;
+            update_mask[b] = true;
+            update_mask[c] = true;
+        }
+    }
+    let mut fresh = normals.to_vec();
+    recompute_smooth_normals_welded(pos, indices, &mut fresh);
+    let mut updated = 0usize;
+    for i in 0..n {
+        if update_mask[i] {
+            normals[i] = fresh[i];
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Blends the skin weights of the snapped top neck ring (and smoothly fades over `blend` below)
+/// toward the valid GTA VI neck bone(s) (`SKEL_Neck0`/`1`/`2`/`Head`) matching each vertex's
+/// snapped height `z`, so the snapped neck collar tracks retail head pitch/yaw/roll in lockstep.
+pub(crate) fn align_neck_ring_weights(
+    pos_bind: &[[f32; 3]],
+    ring_verts: &[u32],
+    blend_height: f32,
+    axis: [f32; 2],
+    glb_joints_bind: &[[f32; 3]],
+    joint_ids: &[Option<u32>],
+    skin_joints: &mut [[u16; 4]],
+    skin_weights: &mut [[f32; 4]],
+) -> usize {
+    let want_ids = [
+        nm::BONE_NECK0,
+        joaat_lower("skel_neck1"),
+        joaat_lower("skel_neck2"),
+        nm::BONE_HEAD,
+    ];
+    let mut neck_chain: Vec<(u16, f32)> = Vec::new();
+    for bid in want_ids {
+        if let Some(ji) = joint_ids.iter().position(|&id| id == Some(bid)) {
+            if let Some(&gp) = glb_joints_bind.get(ji) {
+                if gp[2].is_finite() {
+                    neck_chain.push((ji as u16, gp[2]));
+                }
+            }
+        }
+    }
+    if neck_chain.is_empty() || ring_verts.is_empty() {
+        return 0;
+    }
+    neck_chain.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
+
+    let ring_z = ring_verts
+        .iter()
+        .filter_map(|&v| pos_bind.get(v as usize).map(|p| p[2]))
+        .sum::<f32>()
+        / ring_verts.len().max(1) as f32;
+
+    let blend_vert = |vi: usize, alpha: f32, sj: &mut [[u16; 4]], sw: &mut [[f32; 4]]| {
+        let z = pos_bind[vi][2];
+        // Pick primary (+ secondary) neck bone for height `z`.
+        let (b0, w0, b1, w1) = if z <= neck_chain[0].1 || neck_chain.len() == 1 {
+            (neck_chain[0].0, 1.0f32, neck_chain[0].0, 0.0f32)
+        } else if z >= neck_chain[neck_chain.len() - 1].1 {
+            let last = neck_chain[neck_chain.len() - 1].0;
+            (last, 1.0, last, 0.0)
+        } else {
+            let mut seg = (neck_chain[0].0, 1.0f32, neck_chain[0].0, 0.0f32);
+            for win in neck_chain.windows(2) {
+                if z >= win[0].1 && z <= win[1].1 {
+                    let span = (win[1].1 - win[0].1).max(1e-4);
+                    let t = ((z - win[0].1) / span).clamp(0.0, 1.0);
+                    seg = (win[0].0, 1.0 - t, win[1].0, t);
+                    break;
+                }
+            }
+            seg
+        };
+        let mut acc: BTreeMap<u16, f32> = BTreeMap::new();
+        for k in 0..4 {
+            if sw[vi][k] > 1e-5 {
+                *acc.entry(sj[vi][k]).or_insert(0.0) += sw[vi][k] * (1.0 - alpha);
+            }
+        }
+        *acc.entry(b0).or_insert(0.0) += w0 * alpha;
+        if w1 > 1e-5 {
+            *acc.entry(b1).or_insert(0.0) += w1 * alpha;
+        }
+        let mut pairs: Vec<(u16, f32)> = acc.into_iter().filter(|&(_, w)| w > 1e-5).collect();
+        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        pairs.truncate(4);
+        let sum: f32 = pairs.iter().map(|&(_, w)| w).sum();
+        if sum > 1e-6 {
+            let mut nj = [0u16; 4];
+            let mut nw = [0.0f32; 4];
+            for (k, (j, w)) in pairs.into_iter().enumerate() {
+                nj[k] = j;
+                nw[k] = w / sum;
+            }
+            sj[vi] = nj;
+            sw[vi] = nw;
+        }
+    };
+
+    let mut touched = 0usize;
+    let n = pos_bind.len().min(skin_joints.len()).min(skin_weights.len());
+    for &v in ring_verts {
+        let vi = v as usize;
+        if vi < n {
+            blend_vert(vi, 0.85, skin_joints, skin_weights);
+            touched += 1;
+        }
+    }
+    let bh = blend_height.max(0.03);
+    for vi in 0..n {
+        if ring_verts.contains(&(vi as u32)) {
+            continue;
+        }
+        let dz = ring_z - pos_bind[vi][2];
+        if !(0.0..bh).contains(&dz) {
+            continue;
+        }
+        if hdir(pos_bind[vi], axis).is_some_and(|(_, r)| r < NECK_RADIUS * 1.4) {
+            let alpha = 0.65 * (1.0 - dz / bh);
+            if alpha > 0.05 {
+                blend_vert(vi, alpha, skin_joints, skin_weights);
+                touched += 1;
+            }
+        }
+    }
+    touched
 }
 
 /// Hosts sharing GPU palette maps, and the one palette they all hold.
@@ -1662,10 +3231,27 @@ pub fn compute_keep_indices(
     hosts_used: &[usize],
     mode: PackMode,
 ) -> Vec<usize> {
+    compute_keep_indices_with_clothing(roles, hosts_used, &[], mode)
+}
+
+/// Like [`compute_keep_indices`], plus preserves every visible non-skin vanilla clothing component
+/// in `kept_clothing` (`!has_skin`, `Role != HeadOrHair`) while keeping unused `has_skin` vanilla
+/// body components hidden!
+pub fn compute_keep_indices_with_clothing(
+    roles: &[(usize, ComponentRole)],
+    hosts_used: &[usize],
+    kept_clothing: &[usize],
+    mode: PackMode,
+) -> Vec<usize> {
     let mut keep = Vec::new();
     for &h in hosts_used {
         if !keep.contains(&h) {
             keep.push(h);
+        }
+    }
+    for &c in kept_clothing {
+        if !keep.contains(&c) {
+            keep.push(c);
         }
     }
     if mode == PackMode::Hybrid {
@@ -1717,6 +3303,7 @@ pub struct WatchdogState {
     pub reapply_count: u32,
     pub consecutive_failures: u32,
     pub last_attempt_ms: u64,
+    pub last_failed_sig: u64,
     pub pending_sig: u64,
     pub pending_since_ms: u64,
 }
@@ -1753,11 +3340,16 @@ impl WatchdogState {
                 return WatchdogDecision::BackoffWait;
             }
         }
+        // Never infinite-loop on an outfit that already failed 3 consecutive times: stay idle
+        // until the outfit signature changes (or the user switches mode / re-applies)!
+        if self.consecutive_failures >= 3 && cur_sig == self.last_failed_sig {
+            return WatchdogDecision::BackoffWait;
+        }
         let min_gap_ms: u64 = match self.consecutive_failures {
             0 => 0,
-            1 => 250,
-            2 => 600,
-            _ => 1500,
+            1 => 500,
+            2 => 1500,
+            _ => 3000,
         };
         if min_gap_ms > 0 && now_ms.saturating_sub(self.last_attempt_ms) < min_gap_ms {
             return WatchdogDecision::BackoffWait;
@@ -1771,6 +3363,7 @@ impl WatchdogState {
     pub fn note_success(&mut self, sig: u64, was_reapply: bool) {
         self.last_sig = sig;
         self.consecutive_failures = 0;
+        self.last_failed_sig = 0;
         self.pending_sig = 0;
         self.pending_since_ms = 0;
         if was_reapply {
@@ -1778,8 +3371,10 @@ impl WatchdogState {
         }
     }
 
-    pub fn note_failure(&mut self) {
+    pub fn note_failure(&mut self, sig: u64, finished_ms: u64) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_failed_sig = sig;
+        self.last_attempt_ms = finished_ms;
     }
 }
 
@@ -1943,8 +3538,10 @@ pub(crate) fn strip_limb_torso_weight_bleed(
             .map(|p| p[0].abs())
             .unwrap_or(fore_x + 0.20);
 
-        let ramp_start = sh_x + 0.02;
-        let ramp_span = 0.04;
+        // Start past the 6 cm shoulder/deltoid blend zone so legitimate A-pose shoulder-torso
+        // blends (e.g. vam2gta6's skin_fit) stay smooth while forearm/mid-arm leaks are stripped.
+        let ramp_start = sh_x + 0.07;
+        let ramp_span = 0.05;
         let min_arm_z = sh_z - 0.30;
 
         for i in 0..n {
@@ -2242,6 +3839,7 @@ struct HostPatch {
     model: usize,
     orig_geom_count: u16,
     installed_header: u64,
+    vb_fingerprint_off: usize,
     installed_vb_head: [u8; 64],
 }
 
@@ -2253,7 +3851,8 @@ impl HostPatch {
         if hdr != self.installed_header {
             return false;
         }
-        let Some(head) = try_read::<[u8; 64]>(self.vb_cpu) else {
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
+        let Some(head) = try_read::<[u8; 64]>(fp_addr) else {
             return false;
         };
         head == self.installed_vb_head
@@ -2262,11 +3861,12 @@ impl HostPatch {
     /// [`Self::live`] with plain reads, for while the outfit is unchanged (the drawables holding
     /// these buffers are the ones the ped wears).
     fn live_plain(&self) -> bool {
+        let fp_addr = self.vb_cpu.saturating_add(self.vb_fingerprint_off);
         plausible(self.meshlet_data)
             && plausible(self.vb_cpu)
             && unsafe {
                 core::ptr::read_unaligned((self.meshlet_data + nm::MD_HEADER) as *const u64) == self.installed_header
-                    && core::ptr::read_unaligned(self.vb_cpu as *const [u8; 64]) == self.installed_vb_head
+                    && core::ptr::read_unaligned(fp_addr as *const [u8; 64]) == self.installed_vb_head
             }
     }
 
@@ -2306,16 +3906,495 @@ struct SavedModelPalette {
     comp_idx: usize,
 }
 
+/// Bounded deferred-retirement queue for `RuntimeTexture`s so old GPU textures stay alive for a
+/// short render-thread grace window (250 ms) after their replacement is bound, and are then
+/// unheld + released — keeping RAGE9's 64-slot `fwTextureRequest` pool strictly bounded (`<= 4`
+/// live slots even across 10,000+ slider drags!).
+pub(crate) struct TextureRetireQueue<T> {
+    items: Vec<(T, u64)>,
+}
+
+impl<T> Default for TextureRetireQueue<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<T> TextureRetireQueue<T> {
+    pub fn push_and_cap(&mut self, item: T, retire_at_ms: u64, max_keep: usize) -> Vec<T> {
+        self.items.push((item, retire_at_ms));
+        let mut overflow = Vec::new();
+        while self.items.len() > max_keep {
+            overflow.push(self.items.remove(0).0);
+        }
+        overflow
+    }
+
+    pub fn drain_ready(&mut self, now_ms: u64) -> Vec<T> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if now_ms >= self.items[i].1 {
+                ready.push(self.items.remove(i).0);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+fn release_runtime_tex(g: &Game<'_>, rt: RuntimeTexture) {
+    if let Some(d) = rt.dict(g) {
+        d.hold(g, false);
+    }
+    rt.release(g);
+}
+
+/// Volatile-index-independent host signature for `CachedBodyPackBuild`.
+/// Captures everything that affects VB/MD/palette/UV generation (`stock_pal`, buffer room, `vdecl`
+/// channel layout/formats/quantization, `st20`, skin/diff/cloth/writable flags) while intentionally
+/// ignoring the volatile component index (`cand.idx`) so hair/accessory shifts (`[6,4,5,8]` ->
+/// `[7,5,6,9]`) hit the <5 ms fast cache!
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostBuildSig {
+    stock_pal_hash: u64,
+    room_vb: usize,
+    room_md: usize,
+    vdecl_hash: u64,
+    st20: u8,
+    has_skin: bool,
+    has_diff: bool,
+    has_cloth: bool,
+    pal_writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BodyPackBuildKey {
+    mode: PackMode,
+    skin_mode: crate::vanilla_skin::SkinMode,
+    model_key: u64,
+    can_clone_drawable: bool,
+    wear_vanilla_clothing: bool,
+    clothing_sig: u64,
+    genital_rig_enabled: bool,
+    host_sigs: Vec<HostBuildSig>,
+}
+
+fn fnv1a_u32s(vals: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in vals {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn fnv1a_vdecl_template(tpl: &SoaTemplate) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &tpl.strides {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in &tpl.formats {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &w in &tpl.header_u32[24..32] {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+struct BuiltPart {
+    ci: usize,
+    order_len: usize,
+    tris: usize,
+    vb: viper::native_mesh::BuiltSoaVb,
+    md_words: Vec<u32>,
+    md_hdr: u64,
+    part_merged_pal: Option<Vec<u32>>,
+    slot_bones: Vec<(usize, u16)>,
+    worst_cost: f32,
+    stock_worst_cost: f32,
+    top_bones: Vec<String>,
+    is_vanilla_skin: bool,
+    /// Optional shader-group donor candidate index (`ci`) when `Vanilla Skin (Hybrid)` swaps
+    /// shader groups between a legs donor and a redundant garment host via `pack_sg_overrides`.
+    vanilla_sg_donor_ci: Option<usize>,
+    seam_splits: usize,
+    /// Bind-pose reference positions/normals, soft-tissue region bitmasks, and triangle indices
+    /// exposed via the VIper Bus `mr_get_body_surface` contract (`MrBodySurfaceDesc`).
+    soft_pos_bind: Vec<[f32; 3]>,
+    soft_nrm_bind: Vec<[f32; 3]>,
+    soft_region_mask: Vec<u8>,
+    soft_tri_indices: Vec<u32>,
+}
+
+impl BuiltPart {
+    fn clone_part(&self) -> Self {
+        Self {
+            ci: self.ci,
+            order_len: self.order_len,
+            tris: self.tris,
+            vb: viper::native_mesh::BuiltSoaVb {
+                bytes: self.vb.bytes.clone(),
+                vert_count: self.vb.vert_count,
+                channel_offsets: self.vb.channel_offsets,
+            },
+            md_words: self.md_words.clone(),
+            md_hdr: self.md_hdr,
+            part_merged_pal: self.part_merged_pal.clone(),
+            slot_bones: self.slot_bones.clone(),
+            worst_cost: self.worst_cost,
+            stock_worst_cost: self.stock_worst_cost,
+            top_bones: self.top_bones.clone(),
+            is_vanilla_skin: self.is_vanilla_skin,
+            vanilla_sg_donor_ci: self.vanilla_sg_donor_ci,
+            seam_splits: self.seam_splits,
+            soft_pos_bind: self.soft_pos_bind.clone(),
+            soft_nrm_bind: self.soft_nrm_bind.clone(),
+            soft_region_mask: self.soft_region_mask.clone(),
+            soft_tri_indices: self.soft_tri_indices.clone(),
+        }
+    }
+}
+
+/// Cached GPU-ready geometry/UV/meshlet build artifacts for instant (<5 ms) reapply when hair,
+/// tattoos, mirror, shower, bed, sleep, or Appearance Menu rebuilds `CPedStreamRenderGfx`.
+struct CachedBodyPackBuild {
+    key: BodyPackBuildKey,
+    built_parts: Vec<BuiltPart>,
+    debug_bounds: ([f32; 3], [f32; 3]),
+    vs_lo: [f32; 3],
+    vs_hi: [f32; 3],
+    was_simplified: bool,
+    genital_rig: crate::soft_surface::GenitalRigBuildResult,
+}
+
 struct LoadedPackAssets {
     folder_name: String,
+    source_dir: String,
     asset: GlbAsset,
+    /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
+    vmsk_genitalia: Option<Vec<bool>>,
+    /// Optional raw `u16` per-vertex `masks.bin` (`VMSK` v1) region bitmask for soft-tissue classification.
+    vmsk_raw_bits: Option<Vec<u16>>,
+    /// FNV-1a hash of `vam_detail_mask.json` used for `cached_build` (live hot-reload on reapply!).
+    custom_mask_hash: u64,
+    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
+    /// and re-upload live in-game without restarting.
+    raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
+    diffuse_gen: u32,
+    /// Unmodified spec RGBA8 `(w, h, pixels)` kept so `Skin Matte / Roughness` can re-calibrate
+    /// and re-upload live in-game without restarting.
+    raw_spec_rgba: Option<(u32, u32, Vec<u8>)>,
+    spec_gen: u32,
     tex_diffuse: Option<RuntimeTexture>,
+    pending_diffuse: Option<RuntimeTexture>,
+    /// Set when a slider changes while `pending_diffuse` is still decoding on RAGE9's worker thread.
+    diffuse_dirty: bool,
     tex_bump: Option<RuntimeTexture>,
     tex_spec: Option<RuntimeTexture>,
+    pending_spec: Option<RuntimeTexture>,
+    /// Set when the roughness slider changes while `pending_spec` is still decoding on RAGE9's worker thread.
+    spec_dirty: bool,
+    /// Procedural seamless 256x256 tileable organic skin micro-pore normal map (`HASH_DETAIL_BUMP`).
+    tex_detail_pores: Option<RuntimeTexture>,
+    retired_textures: TextureRetireQueue<RuntimeTexture>,
     /// `[0]=flat grey [128,128,128,255]`, `[1]=flat normal [128,128,255,255]`, `[2]=zero [0,0,0,255]`
     tex_neutral: [Option<RuntimeTexture>; 3],
     pbr_count: u8,
     held_dicts: bool,
+    /// Cached `md_per_tri(raw_asset)` so reapplies don't rebuild a 28k-tri meshlet pack just to estimate budget.
+    cached_mpt0: Option<f32>,
+    /// Cached GPU-ready `BuiltPart`s for zero-freeze reapply on ped render-data rebuilds.
+    cached_build: Option<CachedBodyPackBuild>,
+}
+
+/// RAII pool of live VRAM `(vb_sga, md_sga)` buffers extracted from a previous `PedPackSwap` so a
+/// fast-cache reapply can reuse them with ZERO `sga::CreateBuffer` calls; any unconsumed buffers
+/// are automatically freed via `deferred_delete_sga_buffer` on drop!
+struct ReusableSgaPool {
+    key: BodyPackBuildKey,
+    bufs: Vec<Option<(usize, usize)>>,
+}
+
+impl Drop for ReusableSgaPool {
+    fn drop(&mut self) {
+        for pair in self.bufs.drain(..).flatten() {
+            unsafe {
+                if pair.0 != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(pair.0);
+                }
+                if pair.1 != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(pair.1);
+                }
+            }
+        }
+    }
+}
+
+/// 16-byte-aligned fixed-size heap buffer for cloned RAGE9 drawable structs (safe for SSE `movaps`).
+#[repr(C, align(16))]
+struct AlignedBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> AlignedBuf<N> {
+    fn zeroed() -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::new(Self([0u8; N]))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    #[inline]
+    unsafe fn write_val<T: Copy>(&mut self, off: usize, val: T) {
+        if off + core::mem::size_of::<T>() <= N {
+            core::ptr::write_unaligned(self.0.as_mut_ptr().add(off) as *mut T, val);
+        }
+    }
+}
+
+/// Per-ped private clone of a host `rmcDrawable -> grmLod -> grmModel -> grmGeometry ->
+/// (grcVertexBuffer + VCL + grmMeshletData + m_BoneIds + m_AABBs + m_ShaderIdx)` chain backed by
+/// native `sga::CreateBuffer` (`0x140AD0AD0`) GPU buffers.
+///
+/// Returned exclusively for the target ped inside `ped_tex::get_comp_hook` (`*out_drw = drw_ptr`)
+/// so the game's shared streamed `rmcDrawable` / `grcVertexBuffer` / `MeshletData` / `m_BoneIds`
+/// remain 100% untouched for all nearby NPCs!
+struct ClonedHostDrawable {
+    comp_idx: usize,
+    drw: alloc::boxed::Box<AlignedBuf<0x100>>,
+    _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
+    _model_arr: alloc::boxed::Box<[usize; 1]>,
+    _model: alloc::boxed::Box<AlignedBuf<0x48>>,
+    _geom_arr: alloc::boxed::Box<[usize; 1]>,
+    _geom: alloc::boxed::Box<AlignedBuf<0x80>>,
+    _vb: alloc::boxed::Box<AlignedBuf<0x80>>,
+    _vcl: alloc::boxed::Box<AlignedBuf<0x180>>,
+    _md: alloc::boxed::Box<AlignedBuf<0x20>>,
+    _aabbs: alloc::boxed::Box<AlignedBuf<0x40>>,
+    shader_idx: alloc::boxed::Box<[u16; 1]>,
+    _bone_ids: alloc::boxed::Box<[u32]>,
+    new_vb_sga: usize,
+    new_md_sga: usize,
+}
+
+impl ClonedHostDrawable {
+    #[inline]
+    fn drw_ptr(&self) -> usize {
+        self.drw.as_ptr()
+    }
+
+    fn set_shader_idx(&mut self, sh: u16) {
+        self.shader_idx[0] = sh;
+    }
+
+    fn set_bucket_masks(&mut self, bmask: [u32; 4]) {
+        unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
+    }
+
+    fn set_shader_group(&mut self, sg: usize) {
+        if plausible(sg) {
+            unsafe { self.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
+        }
+    }
+
+    /// Attempts to build a fully isolated per-ped drawable clone for `cand`.
+    /// Returns `None` (without mutating anything) if `sga::CreateBuffer` is unavailable or fails.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        comp_idx: usize,
+        orig_drw: usize,
+        orig_model: usize,
+        orig_geom: usize,
+        orig_vb: usize,
+        orig_vcl: usize,
+        orig_md: usize,
+        orig_md_buf: usize,
+        vb_bytes: &[u8],
+        vb_offsets: &[u32; 52],
+        vb_vert_count: u32,
+        md_words: &[u32],
+        md_hdr: u64,
+        bone_ids: &[u32],
+        sym_lo: [f32; 3],
+        sym_hi: [f32; 3],
+        existing_sga: Option<(usize, usize)>,
+    ) -> Option<Self> {
+        if !plausible(orig_drw)
+            || !plausible(orig_model)
+            || !plausible(orig_geom)
+            || !plausible(orig_vb)
+            || !plausible(orig_vcl)
+            || !plausible(orig_md)
+            || !plausible(orig_md_buf)
+            || !readable(orig_drw, 0x100)
+            || !readable(orig_model, 0x48)
+            || !readable(orig_geom, 0x80)
+            || !readable(orig_vb, 0x80)
+            || !readable(orig_vcl, 0x180)
+            || !readable(orig_md, 0x20)
+        {
+            return None;
+        }
+        let orig_lod0 = try_read::<usize>(orig_drw + nm::DRAWABLE_LODS)?;
+        if !plausible(orig_lod0) || !readable(orig_lod0, 0x20) {
+            return None;
+        }
+
+        let md_bytes = unsafe {
+            core::slice::from_raw_parts(md_words.as_ptr() as *const u8, md_words.len() * 4)
+        };
+        let (new_vb_sga, new_md_sga) = if let Some((vb_sga, md_sga)) = existing_sga.filter(|&(v, m)| plausible(v) && plausible(m)) {
+            (vb_sga, md_sga)
+        } else {
+            let vb_sga = unsafe { sga_flush::create_sga_buffer_like(orig_vb, vb_bytes) }?;
+            let md_sga = match unsafe { sga_flush::create_sga_buffer_like(orig_md_buf, md_bytes) } {
+                Some(b) => b,
+                None => {
+                    unsafe { let _ = sga_flush::deferred_delete_sga_buffer(vb_sga); }
+                    return None;
+                }
+            };
+            (vb_sga, md_sga)
+        };
+
+        // Clone VCL and patch channel offsets + vertex count.
+        let mut vcl = AlignedBuf::<0x180>::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(orig_vcl as *const u8, vcl.0.as_mut_ptr(), 0x180) };
+        let orig_vcl_cnt = try_read::<u32>(orig_vcl + nm::VCL_VERT_COUNT).unwrap_or(0);
+        for (ch, &off) in vb_offsets.iter().enumerate() {
+            if off != 0 {
+                unsafe { vcl.write_val(nm::VCL_OFFSETS + ch * 4, off) };
+            }
+        }
+        unsafe {
+            vcl.write_val(
+                nm::VCL_VERT_COUNT,
+                (vb_vert_count << 10) | (orig_vcl_cnt & 0x3FF),
+            );
+        }
+
+        // Clone grcVertexBuffer: [0..0x40] from new_vb_sga, [0x40..0x80] from orig_vb, +0x40 = cloned VCL.
+        let mut vb = AlignedBuf::<0x80>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_vb as *const u8, vb.0.as_mut_ptr(), 0x80);
+            core::ptr::copy_nonoverlapping(new_vb_sga as *const u8, vb.0.as_mut_ptr(), 0x40);
+            vb.write_val(nm::VB_CHANNEL_LAYOUT, vcl.as_ptr());
+        }
+
+        // Clone grmMeshletData: +0x00 = new_md_sga, +0x08 = md_hdr.
+        let mut md = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_md as *const u8, md.0.as_mut_ptr(), 0x20);
+            md.write_val(nm::MD_BUFFER, new_md_sga);
+            md.write_val(nm::MD_HEADER, md_hdr);
+        }
+
+        // Clone grmGeometry: +GEOM_VB = cloned vb, +GEOM_MESHLET = cloned md.
+        let mut geom = AlignedBuf::<0x80>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_geom as *const u8, geom.0.as_mut_ptr(), 0x80);
+            geom.write_val(nm::GEOM_VB, vb.as_ptr());
+            geom.write_val(nm::GEOM_MESHLET, md.as_ptr());
+        }
+        let geom_arr = alloc::boxed::Box::new([geom.as_ptr()]);
+
+        // Clone expanded AABB, shader index, and bone palette.
+        let mut aabbs = AlignedBuf::<0x40>::zeroed();
+        let (omin, omax) = try_read::<usize>(orig_model + MODEL_AABBS)
+            .filter(|&p| plausible(p) && readable(p, 32))
+            .and_then(|p| Some((try_read::<[f32; 4]>(p)?, try_read::<[f32; 4]>(p + 16)?)))
+            .unwrap_or(([-1.0, -1.0, -1.0, 0.0], [1.0, 1.0, 1.0, 0.0]));
+        let (nmin, nmax) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
+            .unwrap_or(([sym_lo[0], sym_lo[1], sym_lo[2], 0.0], [sym_hi[0], sym_hi[1], sym_hi[2], 0.0]));
+        unsafe {
+            aabbs.write_val(0, nmin);
+            aabbs.write_val(16, nmax);
+        }
+
+        let orig_sh = drawable_first_shader_index(orig_drw).unwrap_or(0);
+        let shader_idx = alloc::boxed::Box::new([orig_sh]);
+        let bone_ids_box: alloc::boxed::Box<[u32]> = bone_ids.to_vec().into_boxed_slice();
+
+        // Clone grmModel: 1 geom, private AABBs, private shader index, private bone palette.
+        let mut model = AlignedBuf::<0x48>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_model as *const u8, model.0.as_mut_ptr(), 0x48);
+            model.write_val(nm::MODEL_GEOMS, geom_arr.as_ptr() as usize);
+            model.write_val(nm::MODEL_GEOM_COUNT, 1u16);
+            model.write_val(MODEL_AABBS, aabbs.as_ptr());
+            model.write_val(nm::MODEL_SHADER_IDX, shader_idx.as_ptr() as usize);
+            if !bone_ids_box.is_empty() {
+                model.write_val(MODEL_BONE_PALETTE, bone_ids_box.as_ptr() as usize);
+                model.write_val(nm::MODEL_MATRIX_COUNT, bone_ids_box.len() as u16);
+            }
+        }
+        let model_arr = alloc::boxed::Box::new([model.as_ptr()]);
+
+        // Clone grmLod: 1 model.
+        let mut lod0 = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_lod0 as *const u8, lod0.0.as_mut_ptr(), 0x20);
+            lod0.write_val(nm::LOD_MODELS, model_arr.as_ptr() as usize);
+            lod0.write_val(nm::LOD_COUNT, 1u16);
+        }
+
+        // Clone rmcDrawable: point all 4 LOD slots to cloned lod0 and expand cull bounds.
+        let mut drw = AlignedBuf::<0x100>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_drw as *const u8, drw.0.as_mut_ptr(), 0x100);
+            for l in 0..4usize {
+                drw.write_val(nm::DRAWABLE_LODS + l * 8, lod0.as_ptr());
+            }
+        }
+        if let (Some(osph), Some(dmin), Some(dmax)) = (
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_CULL_SPHERE),
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_BOX_MIN),
+            try_read::<[f32; 4]>(orig_drw + DRAWABLE_BOX_MAX),
+        ) {
+            if let Some((nsph, nmin, nmax)) =
+                compute_expanded_drawable_bounds(osph, dmin, dmax, sym_lo, sym_hi)
+            {
+                unsafe {
+                    drw.write_val(DRAWABLE_CULL_SPHERE, nsph);
+                    drw.write_val(DRAWABLE_BOX_MIN, nmin);
+                    drw.write_val(DRAWABLE_BOX_MAX, nmax);
+                }
+            }
+        }
+
+        Some(Self {
+            comp_idx,
+            drw,
+            _lod0: lod0,
+            _model_arr: model_arr,
+            _model: model,
+            _geom_arr: geom_arr,
+            _geom: geom,
+            _vb: vb,
+            _vcl: vcl,
+            _md: md,
+            _aabbs: aabbs,
+            shader_idx,
+            _bone_ids: bone_ids_box,
+            new_vb_sga,
+            new_md_sga,
+        })
+    }
 }
 
 struct PedPackSwap {
@@ -2324,7 +4403,11 @@ struct PedPackSwap {
     rd_ptr: usize,
     entries_ptr: usize,
     hosts: Vec<usize>,
+    /// Subset of component indices whose live shader groups are bound to VaM textures and should
+    /// be monitored/rebound by `tick_swap_textures()` (NEVER includes untouched vanilla skin hosts!).
+    vam_tex_hosts: Vec<usize>,
     parts: Vec<HostPatch>,
+    cloned_drws: Vec<ClonedHostDrawable>,
     host_sgs: Vec<usize>,
     extra_hashes: Vec<u32>,
     sga_bufs: Vec<(usize, &'static str)>,
@@ -2377,20 +4460,42 @@ struct PedPackSwap {
     upkeep_perf: crate::avatar_swap::UpkeepPerf,
     tex_bound: bool,
     used_ped_tex_hooks: bool,
+    alt_logged: usize,
+    clone_verified_logged: bool,
     bone_stats: DirectBoneStats,
     swapped_verts: usize,
     swapped_tris: usize,
+    build_key: Option<BodyPackBuildKey>,
+    was_fast_cache_hit: bool,
 }
 
 impl PedPackSwap {
+    /// Extracts live VRAM `(vb_sga, md_sga)` buffers for reuse across a fast-cache reapply,
+    /// zeroing the slots on `self.cloned_drws` so `restore_for_ped` won't delete them.
+    fn take_reusable_sga(&mut self) -> Option<ReusableSgaPool> {
+        let key = self.build_key.take()?;
+        if self.cloned_drws.is_empty() {
+            return None;
+        }
+        let mut bufs = Vec::with_capacity(self.cloned_drws.len());
+        for c in &mut self.cloned_drws {
+            let pair = (c.new_vb_sga, c.new_md_sga);
+            c.new_vb_sga = 0;
+            c.new_md_sga = 0;
+            bufs.push(Some(pair));
+        }
+        Some(ReusableSgaPool { key, bufs })
+    }
     fn is_live(&self) -> bool {
-        !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+        (!self.parts.is_empty() || !self.cloned_drws.is_empty())
+            && self.parts.iter().all(HostPatch::live)
     }
 
     /// [`Self::is_live`] without system calls while the render data and outfit are unchanged.
     fn is_live_fast(&self, cur_dh: usize, outfit_unchanged: bool) -> bool {
         if outfit_unchanged && self.is_same_render_data(cur_dh) {
-            !self.parts.is_empty() && self.parts.iter().all(HostPatch::live_plain)
+            (!self.parts.is_empty() || !self.cloned_drws.is_empty())
+                && self.parts.iter().all(HostPatch::live_plain)
         } else {
             self.is_live()
         }
@@ -2417,7 +4522,11 @@ impl PedPackSwap {
     /// reverts the NEW `CPedRenderData`'s cached `pmaps` from `merged_u16` back to `orig_u16` so
     /// the subsequent reapply finds `pmaps=1/1`!
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
+        // Clear published soft-body surface under the seqlock FIRST before freeing any GPU buffers!
+        crate::soft_surface::clear_surface(self.ped_addr);
+        let was_live = self.is_live();
         if self.used_ped_tex_hooks {
+            ped_tex::set_alt_suppress(0, &[]);
             ped_tex::set_pack_sg_map(&[]);
             ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
             for &sg in &self.host_sgs {
@@ -2425,16 +4534,33 @@ impl PedPackSwap {
             }
             self.used_ped_tex_hooks = false;
         }
+        for c in self.cloned_drws.drain(..) {
+            unsafe {
+                if c.new_vb_sga != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
+                }
+                if c.new_md_sga != 0 {
+                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
+                }
+            }
+        }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
+        let live_rds = if plausible(cur_dh) {
+            render_data_ptrs(cur_dh)
+        } else {
+            Vec::new()
+        };
         let same_rd = self.is_same_render_data(cur_dh);
         if same_rd {
             for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
-                let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+                if live_rds.contains(&rdp) {
+                    let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+                }
             }
         } else {
             self.saved_hair_masks.clear();
         }
-        if self.is_live() {
+        if was_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 let _ = try_write(drw + DRAWABLE_CULL_SPHERE, [orig[0], orig[1], orig[2], orig[3]]);
                 let _ = try_write(drw + DRAWABLE_BOX_MIN, [orig[4], orig[5], orig[6], orig[7]]);
@@ -2458,30 +4584,54 @@ impl PedPackSwap {
                 if same_rd {
                     for (pm, orig) in sp.pmaps {
                         if readable(pm, orig.len() * 2) {
-                            for (k, &bi) in orig.iter().enumerate() {
-                                let _ = try_write(pm + k * 2, bi);
+                            let ok_to_revert = sp.merged_u16.is_empty()
+                                || (orig.len() == sp.merged_u16.len()
+                                    && (0..orig.len()).all(|k| {
+                                        try_read::<u16>(pm + k * 2) == Some(sp.merged_u16[k])
+                                    }));
+                            if ok_to_revert {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    let _ = try_write(pm + k * 2, bi);
+                                }
                             }
                         }
                     }
-                } else if plausible(cur_dh) && !sp.merged_u16.is_empty() && sp.orig_u16.len() == sp.merged_u16.len() {
-                    // Outfit was rebuilt while `model->palette` still held `merged`: RAGE9 built
-                    // the NEW `CPedRenderData`'s `pmaps` AND its GPU skin remap from `merged`.
-                    // Revert both (the remap was left pointing at the merged bones, which the
-                    // next install then saved as "original": spikes on the vanilla body).
-                    let (p, r) = unsafe {
-                        revert_rebuilt_rd_palette(
-                            cur_dh,
-                            sp.comp_idx,
-                            &sp.orig_u16,
-                            &sp.merged_u16,
-                            &self.skel_parents,
-                            &self.glb_fallback_parents,
-                            self.pelvis_bi,
-                            &mut revert_flush,
-                        )
-                    };
-                    reverted.0 += p;
-                    reverted.1 += r;
+                } else {
+                    // Even when RAGE9 allocates a fresh `CPedRenderData` (e.g. hairstyle change),
+                    // `dh`'s cached `pmaps` may survive at the same addresses holding `merged_u16`.
+                    // Revert any still-live `pmaps` whose contents match `merged_u16` back to
+                    // `orig`, AND revert any rebuilt `CPedRenderData` palette maps on `cur_dh`!
+                    for (pm, orig) in &sp.pmaps {
+                        if !sp.merged_u16.is_empty()
+                            && orig.len() == sp.merged_u16.len()
+                            && readable(*pm, orig.len() * 2)
+                        {
+                            let matches_merged = (0..orig.len())
+                                .all(|k| try_read::<u16>(*pm + k * 2) == Some(sp.merged_u16[k]));
+                            if matches_merged {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    let _ = try_write(*pm + k * 2, bi);
+                                }
+                                reverted.0 += 1;
+                            }
+                        }
+                    }
+                    if plausible(cur_dh) && !sp.merged_u16.is_empty() && sp.orig_u16.len() == sp.merged_u16.len() {
+                        let (p, r) = unsafe {
+                            revert_rebuilt_rd_palette(
+                                cur_dh,
+                                sp.comp_idx,
+                                &sp.orig_u16,
+                                &sp.merged_u16,
+                                &self.skel_parents,
+                                &self.glb_fallback_parents,
+                                self.pelvis_bi,
+                                &mut revert_flush,
+                            )
+                        };
+                        reverted.0 += p;
+                        reverted.1 += r;
+                    }
                 }
                 if readable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                     for (k, &id) in sp.orig_ids.iter().enumerate() {
@@ -2495,7 +4645,13 @@ impl PedPackSwap {
                     reverted.0,
                     reverted.1,
                 );
-                let _ = sga_flush::flush_buffers(&revert_flush, "body_pack_restore_remap_revert");
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Mutating its internal `gbuf_pieces` resource
+                // in-place causes RAGE9's deferred-delete worker (`+0x53faebf -> +0x866e36 -> +0x3bf4`)
+                // to assert (`0x80000003`) when the buffer is later replaced or destroyed!
+                for &(buf, _) in &revert_flush {
+                    let _ = sga_flush::flush_buffer_quiet(buf, "body_pack_restore_remap_revert");
+                }
             }
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
@@ -2520,14 +4676,30 @@ impl PedPackSwap {
                 p.restore();
             }
             if same_rd {
+                // CRITICAL: ONLY restore `saved_meta` / `saved_comp_flags` / `saved_hidden_masks`
+                // into addresses that belong to a CURRENTLY LIVE `CPedRenderData` table!
+                // When RAGE9 resizes or swaps `RD_META_ARRAY` (`cc * 16` bytes) during rapid
+                // clothing previews, `Game_Alloc` immediately recycles the freed `cc * 16` slab
+                // for `rd->m_hairLists` (`+0xE0`) or `rd->m_hairAssetNames` (`+0xF8`). Writing
+                // saved metadata into that stale pointer overwrote `m_hairLists[4].m_handles` /
+                // `m_hairAssetNames[4].m_items` with `comp[4]`'s 16-byte metadata, crashing
+                // `CPedRenderData_CleanupHair` -> `Game_Free` (`0x80000003` at `+0x3bf4`)!
+                let meta_ranges = live_rd_meta_ranges(&live_rds);
+                let table_ranges = live_rd_comp_table_ranges(&live_rds);
                 for (dst, orig) in self.saved_meta.drain(..) {
-                    let _ = try_write(dst, orig);
+                    if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges) {
+                        let _ = try_write(dst, orig);
+                    }
                 }
                 for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    let _ = try_write(addr, orig_f);
+                    if addr_in_ranges(addr, 1, &table_ranges) {
+                        let _ = try_write(addr, orig_f);
+                    }
                 }
                 for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    let _ = try_write(rdp + nm::RD_HIDDEN_MASK, orig_hm);
+                    if live_rds.contains(&rdp) {
+                        let _ = try_write(rdp + nm::RD_HIDDEN_MASK, orig_hm);
+                    }
                 }
             }
             if !self.sga_bufs.is_empty() {
@@ -2579,6 +4751,7 @@ impl PedPackSwap {
         self.saved_hidden_masks.clear();
         self.saved_comp_flags.clear();
         self.hosts.clear();
+        self.vam_tex_hosts.clear();
         self.host_sgs.clear();
         self.comp_guard = None;
     }
@@ -2629,10 +4802,126 @@ fn read_worn_body_signature(ped: &Ped<'_>) -> u64 {
     hash_body_signature(comp_count, &ptrs, hidden)
 }
 
+/// Returns `true` iff `spicy-manager` is loaded on the VIper Bus and exposes `spicy_has_genital_solver`
+/// reporting active GPU-skinned genital physics (so standalone `model-replacement` users stay 100%
+/// skinned to `SKEL_Pelvis` with zero distortion).
+fn spicy_genital_solver_active(g: &Game<'_>) -> bool {
+    let exports = g.exports();
+    let Some(exp) = exports.iter().find(|e| e.name == "spicy_has_genital_solver") else {
+        return false;
+    };
+    match g.call_export(&exp.module, &exp.name, &viper::Args::new()) {
+        Ok(res) => {
+            if let Some(b) = res.get(0).and_then(|v| v.as_bool()) {
+                b
+            } else if let Some(i) = res.int(0) {
+                i != 0
+            } else {
+                true
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Picks up to `max_bones` (18) guaranteed-live, unused spare bone tags from the ped's primary
+/// `crSkeletonData` (`sub0`) that are NOT used by VaM body skinning, NOT used by any kept
+/// head/hair/accessory/clothing component, and NOT descendants of `SKEL_Head` / `SKEL_Neck0`.
+/// Prefers leaf bones (no children in `parents`) so driving `obj[slot]` in `crSkeleton::Update`
+/// has zero side effects on any other bone!
+fn pick_spare_genital_bones(
+    skel: usize,
+    live_bones: &[bool],
+    parents: &[Option<usize>],
+    excluded_bone_ids: &[u32],
+    max_bones: usize,
+) -> Vec<u32> {
+    if !plausible(skel) || !readable(skel, 0x1DC) || max_bones == 0 {
+        return Vec::new();
+    }
+    let primary = try_read::<i32>(skel + nm::SKEL_PRIMARY_BONES).unwrap_or(0);
+    let sub0 = try_read::<usize>(skel + nm::SKEL_DATA_ARRAY).unwrap_or(0);
+    if primary <= 0 || !plausible(sub0) || !readable(sub0, 0x70) {
+        return Vec::new();
+    }
+    let nb = (try_read::<u16>(sub0 + nm::SKEL_DATA_NUM_BONES).unwrap_or(0) as usize)
+        .min(primary as usize)
+        .min(live_bones.len());
+    let bones_ptr = try_read::<usize>(sub0 + nm::SKEL_DATA_BONES).unwrap_or(0);
+    if nb == 0 || !plausible(bones_ptr) || !readable(bones_ptr, nb * nm::BONE_DATA_STRIDE) {
+        return Vec::new();
+    }
+
+    // Build `has_child` and `under_head` bitmaps over `parents`.
+    let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
+    let neck_bi = skeleton_bone_index(skel, nm::BONE_NECK0).map(|i| i as usize);
+    let mut has_child = vec![false; parents.len().max(nb)];
+    for &p in parents {
+        if let Some(pi) = p {
+            if pi < has_child.len() {
+                has_child[pi] = true;
+            }
+        }
+    }
+    let is_under_head = |mut bi: usize| -> bool {
+        for _ in 0..48 {
+            if Some(bi) == head_bi || Some(bi) == neck_bi {
+                return true;
+            }
+            match parents.get(bi).copied().flatten() {
+                Some(p) if p != bi => bi = p,
+                _ => break,
+            }
+        }
+        false
+    };
+
+    let mut leaf_picks: Vec<u32> = Vec::with_capacity(max_bones);
+    let mut nonleaf_picks: Vec<u32> = Vec::with_capacity(max_bones);
+
+    for bi in 1..nb {
+        if !live_bones.get(bi).copied().unwrap_or(false) {
+            continue;
+        }
+        if is_under_head(bi) {
+            continue;
+        }
+        let bid = try_read::<u32>(bones_ptr + bi * nm::BONE_DATA_STRIDE + nm::BONE_DATA_ID_OFF)
+            .unwrap_or(0);
+        if bid == 0 || bid == nm::BONE_PELVIS || excluded_bone_ids.contains(&bid) {
+            continue;
+        }
+        if leaf_picks.contains(&bid) || nonleaf_picks.contains(&bid) {
+            continue;
+        }
+        if skeleton_bone_index(skel, bid) != Some(bi as i32) {
+            continue;
+        }
+        if !has_child[bi] {
+            leaf_picks.push(bid);
+            if leaf_picks.len() >= max_bones {
+                break;
+            }
+        } else if nonleaf_picks.len() < max_bones {
+            nonleaf_picks.push(bid);
+        }
+    }
+
+    for bid in nonleaf_picks {
+        if leaf_picks.len() >= max_bones {
+            break;
+        }
+        leaf_picks.push(bid);
+    }
+    leaf_picks
+}
+
 fn install_pack_on_ped(
     ped: &Ped<'_>,
-    loaded: &LoadedPackAssets,
+    loaded: &mut LoadedPackAssets,
     mode: PackMode,
+    mut reusable_sga: Option<ReusableSgaPool>,
+    genital_rig_enabled: bool,
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
@@ -2662,11 +4951,11 @@ fn install_pack_on_ped(
     }
 
     // 1. Direct 560+ GTA VI bone resolution (joaat_lower first, retarget fallback).
-    let (joint_ids, bone_stats) = resolve_glb_joints_direct(&raw_asset.joint_names, |id| {
+    let (mut joint_ids, bone_stats) = resolve_glb_joints_direct(&raw_asset.joint_names, |id| {
         skeleton_bone_index(skel, id).is_some()
     });
     let pelvis_idx = skeleton_bone_index(skel, nm::BONE_PELVIS).map(|i| i as usize);
-    let targets: Vec<Option<usize>> = joint_ids
+    let mut targets: Vec<Option<usize>> = joint_ids
         .iter()
         .map(|opt| {
             opt.and_then(|id| skeleton_bone_index(skel, id))
@@ -2688,10 +4977,15 @@ fn install_pack_on_ped(
 
     let mut all_pairs: Vec<([f32; 3], [f32; 3])> = Vec::new();
     let mut core_pairs: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    let mut seen_fit_bids: Vec<u32> = Vec::new();
     for (j, &bidx_opt) in targets.iter().enumerate() {
         if let Some(bid) = joint_ids.get(j).copied().flatten() {
+            if seen_fit_bids.contains(&bid) {
+                continue;
+            }
             if let (Some(&gp), Some(bidx)) = (glb_joints.get(j), bidx_opt) {
                 if let Some(Some(bp)) = binds.get(bidx).copied() {
+                    seen_fit_bids.push(bid);
                     all_pairs.push((gp, bp));
                     if bid != nm::BONE_ROOT && viper::glb::body_bone_name(bid).is_some() {
                         core_pairs.push((gp, bp));
@@ -2735,7 +5029,7 @@ fn install_pack_on_ped(
     );
 
     // Collect unique GTA VI bone IDs actually weighted by >= 1 vertex!
-    let asset_bone_ids: Vec<u32> = joint_ids
+    let mut asset_bone_ids: Vec<u32> = joint_ids
         .iter()
         .map(|opt| match opt {
             Some(bid) if skeleton_bone_index(skel, *bid).is_some() => *bid,
@@ -2788,13 +5082,41 @@ fn install_pack_on_ped(
         vpv: f32,
     }
 
+    struct ClothingCompInfo {
+        idx: usize,
+        gd: viper::native_mesh::GeometryDesc,
+        vcl: usize,
+        vert_cap: u32,
+        stock_pal_hash: u64,
+    }
+    let wear_vanilla_clothing = crate::clothing_fit::wear_vanilla_clothing();
+    let mut clothing_comps: Vec<ClothingCompInfo> = Vec::new();
     let mut roles: Vec<(usize, ComponentRole)> = Vec::with_capacity(comp_count);
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
     let mut uncovered_head_comp: Option<usize> = None;
-    // Hybrid: the retail head/neck geometry kept on the character `(vb cpu, pos offset, verts)`,
-    // read to close the neck seam onto its lower ring.
-    let mut kept_head_geoms: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+    // Hybrid: the retail head/neck geometry kept on the character, including blend weight/index
+    // channels + bone palette so we can transfer EXACT retail neck-ring bone weights onto the
+    // snapped VaM collar (0.0 mm seam opening under ANY head pitch/yaw/roll/shrug!).
+    struct KeptHeadGeom {
+        comp_idx: usize,
+        geom_idx: usize,
+        vb_cpu: usize,
+        off0: usize,
+        off16: usize,
+        st16: u8,
+        off20: usize,
+        st20: u8,
+        off17: usize,
+        st17: u8,
+        off21: usize,
+        st21: u8,
+        n: usize,
+        md_buf: usize,
+        skin: bool,
+        pal_bone_ids: Vec<u32>,
+    }
+    let mut kept_head_geoms: Vec<KeptHeadGeom> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
     let head_bind_z = head_bi
@@ -2919,25 +5241,75 @@ fn install_pack_on_ped(
         }
 
         if mode == PackMode::Hybrid && role == ComponentRole::HeadOrHair {
-            if visible && pos_stride == 8 && plausible(gd.vb_gpu_addr) {
-                let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
-                let n = (vert_cap as usize).min(NECK_MAX_HEAD_VERTS);
-                if n > 0 && readable(gd.vb_gpu_addr, off0 + n * 8) {
-                    // Only the head's SKIN mesh has the neck edge (hair, lashes, accessories
-                    // have open edges of their own).
-                    let mut hsgs = Vec::new();
-                    if let Some(sgp) = try_read::<usize>(entry + nm::COMP_SG_HD) {
-                        if plausible(sgp) {
-                            hsgs.push(sgp);
-                        }
+            if visible {
+                // Only the head's SKIN mesh has the neck edge (hair, lashes, accessories
+                // have open edges of their own).
+                let mut hsgs = Vec::new();
+                if let Some(sgp) = try_read::<usize>(entry + nm::COMP_SG_HD) {
+                    if plausible(sgp) {
+                        hsgs.push(sgp);
                     }
-                    if let Some(dsg) = try_read::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) {
-                        if plausible(dsg) {
-                            hsgs.push(dsg);
-                        }
+                }
+                if let Some(dsg) = try_read::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) {
+                    if plausible(dsg) {
+                        hsgs.push(dsg);
                     }
-                    let skin = inspect_sg_summary(&hsgs).2;
-                    kept_head_geoms.push((gd.vb_gpu_addr, off0, n, gd.meshlet_buf, skin));
+                }
+                let skin = inspect_sg_summary(&hsgs).2;
+                let gcnt = (md.geom_count as usize).min(8);
+                for gi in 0..gcnt {
+                    let gptr = if gi == 0 {
+                        geom
+                    } else if plausible(geoms) && readable(geoms + gi * 8, 8) {
+                        try_read::<usize>(geoms + gi * 8).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let Some(ggd) = (if gi == 0 { Some(gd) } else { inspect_geometry(gptr) }) else {
+                        continue;
+                    };
+                    if !ggd.has_meshlets() || !plausible(ggd.vb) || !plausible(ggd.vb_gpu_addr) || !plausible(ggd.meshlet_buf) {
+                        continue;
+                    }
+                    let gvcl = try_read::<usize>(ggd.vb + nm::VB_CHANNEL_LAYOUT).unwrap_or(0);
+                    if !plausible(gvcl) {
+                        continue;
+                    }
+                    let gpos_stride = try_read::<u8>(gvcl + nm::VCL_STRIDES).unwrap_or(0);
+                    if gpos_stride != 8 {
+                        continue;
+                    }
+                    let gvert_cap = try_read::<u32>(gvcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10;
+                    let off0 = try_read::<u32>(gvcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                    let off16 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
+                    let st16 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 16).unwrap_or(0);
+                    let off20 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
+                    let st20 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 20).unwrap_or(0);
+                    let off17 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 17 * 4).unwrap_or(0) as usize;
+                    let st17 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 17).unwrap_or(0);
+                    let off21 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 21 * 4).unwrap_or(0) as usize;
+                    let st21 = try_read::<u8>(gvcl + nm::VCL_STRIDES + 21).unwrap_or(0);
+                    let n = (gvert_cap as usize).min(NECK_MAX_HEAD_VERTS);
+                    if n > 0 && readable(ggd.vb_gpu_addr, off0 + n * 8) {
+                        kept_head_geoms.push(KeptHeadGeom {
+                            comp_idx: i,
+                            geom_idx: gi,
+                            vb_cpu: ggd.vb_gpu_addr,
+                            off0,
+                            off16,
+                            st16,
+                            off20,
+                            st20,
+                            off17,
+                            st17,
+                            off21,
+                            st21,
+                            n,
+                            md_buf: ggd.meshlet_buf,
+                            skin,
+                            pal_bone_ids: stock_pal.clone(),
+                        });
+                    }
                 }
             }
             continue;
@@ -2948,42 +5320,6 @@ fn install_pack_on_ped(
         if st20 == 4 && stock_pal.len() > 256 {
             continue;
         }
-
-        let orig_pal_u16: Vec<u16> = stock_pal
-            .iter()
-            .map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16)
-            .collect();
-        let pmaps = find_exact_palette_maps(dh, &orig_pal_u16);
-        let orig_pal_ptr = try_read::<usize>(model + MODEL_BONE_PALETTE).unwrap_or(0);
-        let pal_writable = plausible(orig_pal_ptr)
-            && viper_rt::sys::query(orig_pal_ptr).is_some_and(|r| {
-                r.writable()
-                    && r.base.checked_add(r.size).is_some_and(|rend| {
-                        orig_pal_ptr >= r.base
-                            && orig_pal_ptr
-                                .checked_add(stock_pal.len() * 4)
-                                .is_some_and(|e| e <= rend)
-                    })
-            })
-            && pmaps
-                .iter()
-                .any(|&pm| pal_mem_writable_unaligned(pm, stock_pal.len() * 2));
-        // Always compute TRUE `stock_pal` mapping & per-joint costs FIRST so dominant-bone
-        // triangle groups naturally route to their native anatomical host (`comp[7]` upper body,
-        // `comp[5]` lower body, `comp[6]` legs/hands) with ZERO `pmap` mutation whenever possible!
-        let (map_vec, cost_vec) = {
-            let (m, _) = map_to_palette(skel, &stock_pal, &targets, &parents, &binds);
-            let c: Vec<f32> = targets
-                .iter()
-                .map(|t| map_to_palette(skel, &stock_pal, core::slice::from_ref(t), &parents, &binds).1)
-                .collect();
-            (m, c)
-        };
-        let full_merged_pal = if !pmaps.is_empty() && pal_writable {
-            patch_host_palette_in_place(&stock_pal, &needed_pal)
-        } else {
-            None
-        };
 
         let mut sgs = Vec::new();
         for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
@@ -3000,6 +5336,15 @@ fn install_pack_on_ped(
         }
         let has_cloth = plausible(try_read::<usize>(entry + COMP_ENTRY_CLOTH_PTR).unwrap_or(0));
         let (has_diff, tex_cnt, has_skin) = inspect_sg_summary(&sgs);
+        if wear_vanilla_clothing && visible && !has_skin && role != ComponentRole::HeadOrHair && vert_cap >= 16 {
+            clothing_comps.push(ClothingCompInfo {
+                idx: i,
+                gd,
+                vcl,
+                vert_cap,
+                stock_pal_hash: fnv1a_u32s(&stock_pal),
+            });
+        }
         let vpv = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }
             .map_or(100.0, |t| vb_bytes_per_vertex(&t));
 
@@ -3010,11 +5355,11 @@ fn install_pack_on_ped(
             gd,
             vcl,
             stock_pal,
-            pmaps,
-            pal_writable,
-            full_merged_pal,
-            map: map_vec,
-            cost: cost_vec,
+            pmaps: Vec::new(),
+            pal_writable: false,
+            full_merged_pal: None,
+            map: Vec::new(),
+            cost: Vec::new(),
             sgs,
             visible,
             has_cloth,
@@ -3025,6 +5370,38 @@ fn install_pack_on_ped(
             room,
             vpv,
         });
+    }
+
+    // Resolve palette maps for ALL viable candidates in ONE batched scan of `*(rd + 0x90)`
+    // instead of 6 separate scans, and defer expensive `map_to_palette` (`85 × 6` calls) until
+    // a fast-cache miss!
+    if !cands.is_empty() {
+        let orig_pals_u16: Vec<Vec<u16>> = cands
+            .iter()
+            .map(|c| {
+                c.stock_pal
+                    .iter()
+                    .map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16)
+                    .collect()
+            })
+            .collect();
+        let all_pmaps = crate::avatar_swap::find_exact_palette_maps_batch(dh, &orig_pals_u16);
+        for (c, pmaps) in cands.iter_mut().zip(all_pmaps.into_iter()) {
+            let orig_pal_ptr = try_read::<usize>(c.model + MODEL_BONE_PALETTE).unwrap_or(0);
+            let pal_writable = plausible(orig_pal_ptr)
+                && crate::live_ptrs::is_writable(orig_pal_ptr, c.stock_pal.len() * 4)
+                && pmaps
+                    .iter()
+                    .any(|&pm| pal_mem_writable_unaligned(pm, c.stock_pal.len() * 2));
+            let full_merged_pal = if !pmaps.is_empty() && pal_writable {
+                patch_host_palette_in_place(&c.stock_pal, &needed_pal)
+            } else {
+                None
+            };
+            c.pmaps = pmaps;
+            c.pal_writable = pal_writable;
+            c.full_merged_pal = full_merged_pal;
+        }
     }
 
     viper::log!(
@@ -3038,6 +5415,21 @@ fn install_pack_on_ped(
             "no viable {:?} host components on ped={ped_addr:#x} (comp_count={comp_count})",
             mode
         ));
+    }
+
+    // Step 2a (Vanilla Clothing): NEVER hijack a non-skin vanilla clothing component (`!has_skin`)
+    // as a body-pack host when real `ped_standard_skin` body hosts exist!
+    if wear_vanilla_clothing && cands.iter().any(|c| c.has_skin) {
+        let before = cands.len();
+        cands.retain(|c| c.has_skin);
+        if cands.len() < before {
+            let kept_cloth_ids: Vec<usize> = clothing_comps.iter().map(|c| c.idx).collect();
+            viper::log!(
+                "body_packs: clothing_fit: preserved {} vanilla clothing comp(s) {kept_cloth_ids:?} (filtered {} non-skin cand(s) from body hosts)",
+                clothing_comps.len(),
+                before - cands.len(),
+            );
+        }
     }
 
     // Rank cleanest own_palette non-cloth body hosts first (DiffuseTex, st20==4, !has_cloth, visible, !has_skin, largest room).
@@ -3063,7 +5455,14 @@ fn install_pack_on_ped(
         build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
     };
     let total_tris = raw_asset.indices.len() / 3;
-    let mpt0 = md_per_tri(raw_asset);
+    let mpt0 = match loaded.cached_mpt0 {
+        Some(v) => v,
+        None => {
+            let v = md_per_tri(raw_asset);
+            loaded.cached_mpt0 = Some(v);
+            v
+        }
+    };
     let vpt0 = raw_asset.positions.len() as f32 / total_tris.max(1) as f32;
     let host_infos: Vec<HostFilterInfo> = cands
         .iter()
@@ -3097,7 +5496,138 @@ fn install_pack_on_ped(
         );
     }
 
-    let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
+    // Install `ped_tex` render-thread hooks early so `can_clone_drawable` is known for both the
+    // fast-cache key AND `Vanilla Skin (Hybrid)` cloned-host waist splitting.
+    let used_ped_tex_hooks = match ped_tex::install() {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
+            false
+        }
+    };
+    let can_clone_drawable = used_ped_tex_hooks
+        && ped_tex::can_use_cloned_host_drawable(
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    if !can_clone_drawable {
+        viper::log!(
+            "body_packs: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
+            ped_tex::get_comp_hook_active(),
+            ped_tex::alt_hook_active(),
+        );
+    }
+
+    let skin_mode = crate::vanilla_skin::current_skin_mode();
+    let clothing_sig: u64 = if wear_vanilla_clothing {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for cc in &clothing_comps {
+            for b in cc.vert_cap.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in cc.stock_pal_hash.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    } else {
+        0
+    };
+    let build_key = BodyPackBuildKey {
+        mode,
+        skin_mode,
+        model_key,
+        can_clone_drawable,
+        wear_vanilla_clothing,
+        clothing_sig,
+        genital_rig_enabled,
+        host_sigs: cands
+            .iter()
+            .map(|c| {
+                let vdecl_hash = unsafe { SoaTemplate::from_live(c.gd.vdecl, c.gd.vb) }
+                    .map(|t| fnv1a_vdecl_template(&t))
+                    .unwrap_or(0);
+                HostBuildSig {
+                    stock_pal_hash: fnv1a_u32s(&c.stock_pal),
+                    room_vb: c.room.0,
+                    room_md: c.room.1,
+                    vdecl_hash,
+                    st20: c.st20,
+                    has_skin: c.has_skin,
+                    has_diff: c.has_diff,
+                    has_cloth: c.has_cloth,
+                    pal_writable: c.pal_writable,
+                }
+            })
+            .collect(),
+    };
+
+    let live_custom_mask_bytes = if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
+        let dir_u16 = dir_to_u16_with_slash(&loaded.source_dir);
+        let p = WidePath::join(&[&dir_u16], "vam_detail_mask.json");
+        viper_rt::sys::read_file(&p, 4 * 1024 * 1024)
+    } else {
+        None
+    };
+    let live_custom_mask_hash =
+        crate::vanilla_skin::hash_mask_bytes(live_custom_mask_bytes.as_deref());
+    if live_custom_mask_hash != loaded.custom_mask_hash {
+        loaded.cached_build = None;
+        loaded.custom_mask_hash = live_custom_mask_hash;
+    }
+
+    let cached_hit: Option<(
+        Vec<BuiltPart>,
+        ([f32; 3], [f32; 3]),
+        [f32; 3],
+        [f32; 3],
+        bool,
+        crate::soft_surface::GenitalRigBuildResult,
+    )> = loaded
+        .cached_build
+        .as_ref()
+        .filter(|cb| cb.key == build_key)
+        .map(|cb| {
+            let parts: Vec<BuiltPart> = cb.built_parts.iter().map(BuiltPart::clone_part).collect();
+            (
+                parts,
+                cb.debug_bounds,
+                cb.vs_lo,
+                cb.vs_hi,
+                cb.was_simplified,
+                cb.genital_rig.clone(),
+            )
+        });
+
+    let was_fast_cache_hit = cached_hit.is_some();
+    let (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified, genital_rig_res) =
+        if let Some((bp, db, vlo, vhi, ws, gr)) = cached_hit {
+        let cv: usize = bp.iter().map(|p| p.order_len).sum();
+        let ct: usize = bp.iter().map(|p| p.tris).sum();
+        viper::log!(
+            "body_packs: fast-cache hit for '{}' ({} part(s), {}v/{}t, mode={:?}, skin={}) — skipped CPU rebuild",
+            loaded.folder_name,
+            bp.len(),
+            cv,
+            ct,
+            mode,
+            skin_mode.label(),
+        );
+        (bp, db, vlo, vhi, ws, gr)
+    } else {
+    // Compute TRUE `stock_pal` mapping & per-joint costs lazily ONLY on a cache miss!
+    for c in &mut cands {
+        let (m, _) = map_to_palette(skel, &c.stock_pal, &targets, &parents, &binds);
+        let cost: Vec<f32> = targets
+            .iter()
+            .map(|t| map_to_palette(skel, &c.stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+            .collect();
+        c.map = m;
+        c.cost = cost;
+    }
+    let budgets = |cands: &[Cand], mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
         (0..cands.len())
             .map(|ci| {
                 let (vb, md, _) = cands[ci].room;
@@ -3108,7 +5638,7 @@ fn install_pack_on_ped(
             .collect()
     };
 
-    let room_tris: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
+    let room_tris: usize = budgets(&cands, mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
     let simplified_holder;
     let was_simplified;
     let asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
@@ -3158,7 +5688,7 @@ fn install_pack_on_ped(
             );
         }
     }
-    let glb_joints_bind: Vec<[f32; 3]> = glb_joints.iter().map(|&p| map.apply(p)).collect();
+    let mut glb_joints_bind: Vec<[f32; 3]> = glb_joints.iter().map(|&p| map.apply(p)).collect();
     let recognised: Vec<bool> = joint_ids.iter().map(Option::is_some).collect();
     let mut skin_joints: Vec<[u16; 4]> = (0..n)
         .map(|i| asset.joints.get(i).copied().unwrap_or([0; 4]))
@@ -3215,6 +5745,14 @@ fn install_pack_on_ped(
         rp_stats.leg_scale,
     );
 
+    let has_tex = loaded.tex_diffuse.is_some();
+    let palette = (!has_tex && !asset.colors.is_empty()).then(|| build_color_palette(&asset.colors));
+    let mut uvs: Vec<[f32; 2]> = match palette.as_ref() {
+        Some((_, slots)) => slots.iter().map(|&k| [(k as f32 + 0.5) / 256.0, 0.5]).collect(),
+        None => asset.uvs.clone(),
+    };
+    let mut work_indices: Vec<u32> = asset.indices.clone();
+
     // Hybrid: close the neck seam onto the retail head's lower neck ring (the converter cannot see
     // the retail head; MR can read it from the character).
     if mode == PackMode::Hybrid && !kept_head_geoms.is_empty() {
@@ -3224,23 +5762,72 @@ fn install_pack_on_ped(
         if let Some(nb) = neck_bind {
             let axis = [nb[0], nb[1]];
             let neck_z = nb[2];
-            let any_skin = kept_head_geoms.iter().any(|g| g.4);
-            // Open edge loops of the kept head's skin mesh; the neck opening is picked below.
+            // Open edge loops of ALL substantial kept head meshes (`n >= 500`, so Lucia's 8983v
+            // head+neck mesh `c[2]` is never skipped even if `skin` heuristic is false!).
+            // If no open neck loop is found, run `retail_neck_cross_section_loop` ONLY on
+            // geometries whose `gz_min <= neck_z + 0.06` so upper-face/eyelid meshes (e.g.
+            // `c3.g0` at `z=0.518..0.559`) never hijack the neck seam!
             let mut loops: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
-            for &(vb, off0, n, md_buf, skin) in &kept_head_geoms {
-                if any_skin && !skin {
+            let mut neck_reaching_pts: Vec<[f32; 3]> = Vec::new();
+            let mut retail_vert_weights: BTreeMap<(i32, i32, i32), [(u32, f32); 4]> = BTreeMap::new();
+            let mut geom_diag: Vec<String> = Vec::new();
+            let mut neck_w_fmt = (0u8, 0u8, 0u8, 0u8);
+            let has_large_head = kept_head_geoms.iter().any(|g| g.n >= 500);
+            for hg in &kept_head_geoms {
+                let (comp_idx, geom_idx, vb, off0, n, md_buf, skin) =
+                    (hg.comp_idx, hg.geom_idx, hg.vb_cpu, hg.off0, hg.n, hg.md_buf, hg.skin);
+                if has_large_head && n < 500 {
                     continue;
                 }
+                let mut gz_min = f32::MAX;
+                let mut gz_max = f32::MIN;
                 let retail: Vec<[f32; 3]> = (0..n)
                     .map(|i| {
                         let v = viper::native_mesh::decode_position(vb, off0, i);
                         if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                            [v[2], v[1], v[0]]
+                            let b = [v[2], v[1], v[0]];
+                            gz_min = gz_min.min(b[2]);
+                            gz_max = gz_max.max(b[2]);
+                            b
                         } else {
                             [1.0e6; 3]
                         }
                     })
                     .collect();
+                geom_diag.push(format!(
+                    "c{comp_idx}.g{geom_idx}({n}v,skin={},z={gz_min:.3}..{gz_max:.3})",
+                    skin as u8
+                ));
+                if gz_min <= neck_z + 0.06 {
+                    neck_reaching_pts.extend_from_slice(&retail);
+                    neck_w_fmt = (hg.st16, hg.st20, hg.st17, hg.st21);
+                    // Capture exact retail skeleton bone weights for every neck-zone vertex so we
+                    // can transfer them 1:1 onto the snapped VaM collar ring!
+                    if (hg.st16 == 4 || hg.st16 == 8 || hg.st16 == 16)
+                        && (hg.st20 == 4 || hg.st20 == 8 || hg.st20 == 16)
+                        && !hg.pal_bone_ids.is_empty()
+                    {
+                        for (vi, &bp) in retail.iter().enumerate() {
+                            if bp[2] <= neck_z + 0.10 && bp[2] >= neck_z - 0.12 {
+                                if let Some(w) = decode_retail_vert_weights(
+                                    vb,
+                                    hg.off16,
+                                    hg.st16,
+                                    hg.off20,
+                                    hg.st20,
+                                    hg.off17,
+                                    hg.st17,
+                                    hg.off21,
+                                    hg.st21,
+                                    vi,
+                                    &hg.pal_bone_ids,
+                                ) {
+                                    retail_vert_weights.entry(neck_pos_key(bp)).or_insert(w);
+                                }
+                            }
+                        }
+                    }
+                }
                 let md_cpu = try_read::<usize>(md_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
                 let md_words = try_read::<u32>(md_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
                 if !plausible(md_cpu) || md_words == 0 || md_words > 4_000_000 || !readable(md_cpu, md_words * 4) {
@@ -3251,32 +5838,346 @@ fn install_pack_on_ped(
                 loops.extend(retail_neck_loops(&retail, &tris, axis));
             }
             let n_loops = loops.len();
-            let (best_loop, loop_zmin, loop_cov) = pick_neck_loop(loops, axis, neck_z).unwrap_or((Vec::new(), 0.0, 0.0));
+            let diag_summary: Vec<String> = loops
+                .iter()
+                .take(6)
+                .map(|l| {
+                    let c = loop_centroid_xy(l);
+                    let cov = loop_coverage_deg(l, c);
+                    let mr = loop_mean_radius_xy(l, c);
+                    let mz = l.iter().map(|e| e[0][2] + e[1][2]).sum::<f32>() / (2 * l.len()).max(1) as f32;
+                    let dx = c[0] - axis[0];
+                    let dy = c[1] - axis[1];
+                    let da = crate::fallback_raster::sqrt_f32(dx * dx + dy * dy);
+                    format!("(e={},z={:.3},r={:.3},cov={:.0},off={:.3})", l.len(), mz, mr, cov, da)
+                })
+                .collect();
+            let (best_loop, loop_zmin, loop_cov, used_cap_fallback) =
+                match pick_neck_loop(loops, axis, neck_z) {
+                    Some((l, z, c)) => (l, z, c, false),
+                    None => match retail_neck_cross_section_loop(&neck_reaching_pts, axis, neck_z) {
+                        Some((l, z, c)) => (l, z, c, true),
+                        None => (Vec::new(), 0.0, 0.0, false),
+                    },
+                };
             viper::log!(
-                "body_packs: neck seam: retail head {} open loop(s) from {} mesh(es); chosen: {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3})",
+                "body_packs: neck seam: retail head {} open loop(s) from [{}]; chosen({}): {} edges, min z {:.3}, covers {:.0} deg (neck bone z {:.3}) [loops: {}]",
                 n_loops,
-                if any_skin { "skin" } else { "all head" },
+                geom_diag.join(" "),
+                if used_cap_fallback { "closed_cap_section" } else { "open_loop" },
                 best_loop.len(),
                 loop_zmin,
                 loop_cov,
                 neck_z,
+                diag_summary.join(" "),
             );
-            match snap_neck_ring(&mut pos_bind, &asset.indices, &best_loop, axis, neck_z) {
-                Ok(st) => viper::log!(
-                    "body_packs: neck seam: snapped {} top-ring vert(s) onto the retail head's open neck edge loop ({} edges, z={:.3}), blended {} below, max move {:.1} mm, max residual {:.1} mm",
-                    st.ring, st.retail_ring, st.ring_z, st.blended, st.max_move * 1000.0, st.residual * 1000.0,
-                ),
+            // Exact flush collar snap (`0.0 mm` vertical, `0.0 mm` radial) + exact Rockstar
+            // vanilla-body (`comp[6]`/`comp[4]`, `st20=4`) neck bone weights AND vertex normals,
+            // backed by a 1-ring deep-inward (`+3 mm` up / `-10 mm` radial) anti-daylight bevel!
+            let (tuck_up, tuck_in) = (0.0f32, 0.0f32);
+            match snap_neck_ring_with_tuck(
+                &mut pos_bind,
+                &asset.indices,
+                &best_loop,
+                axis,
+                neck_z,
+                tuck_up,
+                tuck_in,
+            ) {
+                Ok((st, ring_verts, blend_h, displaced_verts)) => {
+                    let nrm_updated = recompute_normals_around_verts(
+                        &pos_bind,
+                        &asset.indices,
+                        &mut norm_bind,
+                        &displaced_verts,
+                    );
+                    let closed_loop = close_neck_loop_360(&best_loop);
+                    let retail_center = loop_centroid_xy(&closed_loop);
+
+                    // 1. Sample Lucia's/Jason's OWN vanilla body (`cands`, e.g. `comp[6]`/`comp[4]`
+                    //    with standard `st20=4`, `pal=199`) upper-neck vertices (`z >= neck_z - 0.08`)
+                    //    BEFORE replacing them! Rockstar authored these exact weights & normals to
+                    //    fuse 100% seamlessly to `c2.g0` under every animation in GTA VI.
+                    let mut vanilla_neck_samples: Vec<([f32; 3], [(u32, f32); 4])> = Vec::new();
+                    let mut vanilla_neck_normals: Vec<([f32; 3], [f32; 3])> = Vec::new();
+                    let mut extra_bones_added = 0usize;
+                    let mut top_vanilla_bones: Vec<u32> = Vec::new();
+                    for cand in &cands {
+                        if !cand.has_skin || cand.stock_pal.is_empty() || !plausible(cand.gd.vb_gpu_addr) {
+                            continue;
+                        }
+                        let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                        let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+                        let st4 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 4).unwrap_or(0);
+                        let vdecl = try_read::<usize>(cand.gd.geom + nm::GEOM_VDECL).unwrap_or(0);
+                        let fmt4 = if plausible(vdecl) {
+                            try_read::<u8>(vdecl + nm::VDECL_FORMATS + 4).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let off16 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
+                        let st16 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 16).unwrap_or(0);
+                        let off20 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
+                        let st20 = cand.st20;
+                        let off17 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 17 * 4).unwrap_or(0) as usize;
+                        let st17 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 17).unwrap_or(0);
+                        let off21 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 21 * 4).unwrap_or(0) as usize;
+                        let st21 = try_read::<u8>(cand.vcl + nm::VCL_STRIDES + 21).unwrap_or(0);
+                        let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
+                        let vn = vc.min(NECK_MAX_HEAD_VERTS);
+                        if vn == 0 || !readable(cand.gd.vb_gpu_addr, off0 + vn * 8) {
+                            continue;
+                        }
+                        let can_read_nrm = st4 == 4
+                            && (fmt4 == 41 || fmt4 == 24)
+                            && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+                        for vi in 0..vn {
+                            let v = viper::native_mesh::decode_position(cand.gd.vb_gpu_addr, off0, vi);
+                            if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                                continue;
+                            }
+                            let bp = [v[2], v[1], v[0]];
+                            if bp[2] < neck_z - 0.08 || bp[2] > neck_z + 0.12 {
+                                continue;
+                            }
+                            let dx = bp[0] - retail_center[0];
+                            let dy = bp[1] - retail_center[1];
+                            if dx * dx + dy * dy > 0.16 * 0.16 {
+                                continue;
+                            }
+                            if can_read_nrm {
+                                if let Some(word) = try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4) {
+                                    if let Some(vnrm) = decode_packed_normal_frame(word, fmt4) {
+                                        vanilla_neck_normals.push((bp, vnrm));
+                                    }
+                                }
+                            }
+                            if let Some(raw_w) = decode_retail_vert_weights(
+                                cand.gd.vb_gpu_addr,
+                                off16,
+                                st16,
+                                off20,
+                                st20,
+                                off17,
+                                st17,
+                                off21,
+                                st21,
+                                vi,
+                                &cand.stock_pal,
+                            ) {
+                                // Validate decoded vanilla-body neck weights against the live ped's
+                                // actual skeleton (`skel`), preserving all of Lucia's/Jason's real
+                                // GTA VI neck/collar/trapezius/spine bone hashes while dropping any
+                                // invalid bone IDs.
+                                let Some(w) = filter_skeleton_weights(&raw_w, |bid| {
+                                    skeleton_bone_index(skel, bid).is_some()
+                                }) else {
+                                    continue;
+                                };
+                                for &(bid, bw) in &w {
+                                    if bid != 0 && bw > 1e-4 {
+                                        if bw > 0.05 && !top_vanilla_bones.contains(&bid) && top_vanilla_bones.len() < 8 {
+                                            top_vanilla_bones.push(bid);
+                                        }
+                                        if !joint_ids.contains(&Some(bid))
+                                            && extra_bones_added < 64
+                                            && asset_bone_ids.len() < 250
+                                        {
+                                            if let Some(bi) = skeleton_bone_index(skel, bid) {
+                                                let bi_u = bi as usize;
+                                                joint_ids.push(Some(bid));
+                                                asset_bone_ids.push(bid);
+                                                targets.push(Some(bi_u));
+                                                let jbp = binds
+                                                    .get(bi_u)
+                                                    .copied()
+                                                    .flatten()
+                                                    .unwrap_or([axis[0], axis[1], neck_z]);
+                                                glb_joints_bind.push(jbp);
+                                                extra_bones_added += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                vanilla_neck_samples.push((bp, w));
+                            }
+                        }
+                    }
+                    if extra_bones_added > 0 {
+                        for cand in &mut cands {
+                            let (m, _) = map_to_palette(skel, &cand.stock_pal, &targets, &parents, &binds);
+                            let c: Vec<f32> = targets
+                                .iter()
+                                .map(|t| map_to_palette(skel, &cand.stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+                                .collect();
+                            cand.map = m;
+                            cand.cost = c;
+                        }
+                    }
+                    let (w_aligned, w_mode) = if vanilla_neck_samples.len() >= 12 {
+                        let n_tr = transfer_vanilla_body_neck_weights(
+                            &pos_bind,
+                            &vanilla_neck_samples,
+                            &ring_verts,
+                            retail_center,
+                            &joint_ids,
+                            &mut skin_joints,
+                            &mut skin_weights,
+                        );
+                        (n_tr, "exact_vanilla_body_neck")
+                    } else {
+                        let n_al = align_neck_ring_weights(
+                            &pos_bind,
+                            &ring_verts,
+                            blend_h,
+                            axis,
+                            &glb_joints_bind,
+                            &joint_ids,
+                            &mut skin_joints,
+                            &mut skin_weights,
+                        );
+                        (n_al, "heuristic_neck")
+                    };
+                    let nrm_tr = if vanilla_neck_normals.len() >= 12 {
+                        transfer_vanilla_body_neck_normals(
+                            &pos_bind,
+                            &vanilla_neck_normals,
+                            &ring_verts,
+                            retail_center,
+                            &mut norm_bind,
+                        )
+                    } else {
+                        0
+                    };
+                    let (bev_v, bev_t) = extrude_deep_inward_neck_bevel(
+                        &mut pos_bind,
+                        &mut norm_bind,
+                        &mut uvs,
+                        &mut skin_joints,
+                        &mut skin_weights,
+                        &mut work_indices,
+                        &ring_verts,
+                        retail_center,
+                    );
+                    let top_bones_str: Vec<String> = top_vanilla_bones.iter().map(|&b| neck_bone_label(b)).collect();
+                    viper::log!(
+                        "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, flush={:.1}mm/{:.1}mm), blended {} below, smoothed {} normal(s), max move {:.1} mm, max residual {:.1} mm",
+                        st.ring,
+                        st.retail_ring,
+                        st.ring_z,
+                        tuck_up * 1000.0,
+                        tuck_in * 1000.0,
+                        st.blended,
+                        nrm_updated,
+                        st.max_move * 1000.0,
+                        st.residual * 1000.0,
+                    );
+                    viper::log!(
+                        "body_packs: neck_weld: mode={w_mode} vanilla_samples={} weights={w_aligned} normals={nrm_tr}/{} extra_bones={extra_bones_added} bevel=+{bev_v}v/+{bev_t}t top_bones=[{}]",
+                        vanilla_neck_samples.len(),
+                        vanilla_neck_normals.len(),
+                        top_bones_str.join(","),
+                    );
+                }
                 Err(why) => viper::log!("body_packs: neck seam left as exported: {why}"),
             }
         }
     }
 
+    // Step 2a: 3D Clothing-Aware Body Tuck — sample live 3D `(pos, nrm)` of every kept visible
+    // vanilla clothing component (`!has_skin`) and compute smooth inward tuck offsets (5 mm
+    // clearance inside garments + 3-pass boundary feathering at necklines/armholes/hems) applied
+    // ONLY to vertex-space `vs` while leaving `pos_bind` untouched for undistorted UV projection!
+    let cloth_grid: Option<crate::clothing_fit::ClothingSurfaceGrid> =
+        if wear_vanilla_clothing && !clothing_comps.is_empty() {
+            let mut cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
+            for cc in &clothing_comps {
+                let Some(tpl) = (unsafe { SoaTemplate::from_live(cc.gd.vdecl, cc.gd.vb) }) else {
+                    continue;
+                };
+                if tpl.strides[0] != 8 || !plausible(cc.gd.vb_gpu_addr) {
+                    continue;
+                }
+                let off0 = try_read::<u32>(cc.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                let off4 = try_read::<u32>(cc.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+                let st4 = tpl.strides[4];
+                let fmt4 = tpl.formats[4];
+                let vn = (cc.vert_cap as usize).min(16384);
+                if vn == 0 || !readable(cc.gd.vb_gpu_addr, off0 + vn * 8) {
+                    continue;
+                }
+                let can_read_nrm = st4 == 4
+                    && (fmt4 == 41 || fmt4 == 24)
+                    && readable(cc.gd.vb_gpu_addr, off4 + vn * 4);
+                if !can_read_nrm {
+                    continue;
+                }
+                let axis_sel = tpl.header_u32[27];
+                let lo = [
+                    f32::from_bits(tpl.header_u32[24]),
+                    f32::from_bits(tpl.header_u32[25]),
+                    f32::from_bits(tpl.header_u32[26]),
+                ];
+                let sc = [
+                    f32::from_bits(tpl.header_u32[28]),
+                    f32::from_bits(tpl.header_u32[29]),
+                    f32::from_bits(tpl.header_u32[30]),
+                ];
+                for vi in 0..vn {
+                    let Some(w0) = try_read::<u32>(cc.gd.vb_gpu_addr + off0 + vi * 8) else {
+                        continue;
+                    };
+                    let Some(w1) = try_read::<u32>(cc.gd.vb_gpu_addr + off0 + vi * 8 + 4) else {
+                        continue;
+                    };
+                    let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                    if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
+                        continue;
+                    }
+                    let Some(nrm) = try_read::<u32>(cc.gd.vb_gpu_addr + off4 + vi * 4)
+                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                    else {
+                        continue;
+                    };
+                    cloth_samples.push(crate::clothing_fit::ClothingSample { pos: bp, nrm });
+                }
+            }
+            if cloth_samples.is_empty() {
+                None
+            } else {
+                Some(crate::clothing_fit::ClothingSurfaceGrid::build(cloth_samples))
+            }
+        } else {
+            None
+        };
+    let tuck_offsets: Vec<[f32; 3]> = if let Some(ref cg) = cloth_grid {
+        let (offs, stats) = crate::clothing_fit::compute_clothing_tuck_offsets(
+            &pos_bind,
+            &norm_bind,
+            &work_indices,
+            cg,
+        );
+        viper::log!(
+            "body_packs: clothing_fit: {} garment(s) ({} cloth verts) -> tucked {} body vert(s) + {} feathered (max {:.1}mm)",
+            clothing_comps.len(),
+            cg.len(),
+            stats.directly_tucked,
+            stats.feathered_verts,
+            stats.max_push_mm,
+        );
+        offs
+    } else {
+        Vec::new()
+    };
+
     let mut vs_lo = [f32::MAX; 3];
     let mut vs_hi = [f32::MIN; 3];
-    let vs: Vec<[f32; 3]> = pos_bind
+    let mut vs: Vec<[f32; 3]> = pos_bind
         .iter()
-        .map(|&b| {
-            let v = bind_to_vertex_space(b);
+        .enumerate()
+        .map(|(i, &b)| {
+            let off = tuck_offsets.get(i).copied().unwrap_or([0.0; 3]);
+            let v = bind_to_vertex_space([b[0] + off[0], b[1] + off[1], b[2] + off[2]]);
             if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
                 for a in 0..3 {
                     vs_lo[a] = vs_lo[a].min(v[a]);
@@ -3292,7 +6193,8 @@ fn install_pack_on_ped(
     // lanes as (z, y, x) back into the bind frame, but takes the packed normal frame as is (as
     // `pack_normal_frame` documents and the Appearance Menu's working encoder does). Swapping the
     // normals' X/Z like the positions tipped every face's lighting sideways.
-    let nvs: Vec<[f32; 3]> = norm_bind;
+    let n = pos_bind.len();
+    let mut nvs: Vec<[f32; 3]> = norm_bind;
     let mut wsorted: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(n);
     for i in 0..n {
         let w = skin_weights[i];
@@ -3307,19 +6209,13 @@ fn install_pack_on_ped(
         wsorted.push((ws, js));
     }
 
-    let has_tex = loaded.tex_diffuse.is_some();
-    let palette = (!has_tex && !asset.colors.is_empty()).then(|| build_color_palette(&asset.colors));
-    let uvs: Vec<[f32; 2]> = match palette.as_ref() {
-        Some((_, slots)) => slots.iter().map(|&k| [(k as f32 + 0.5) / 256.0, 0.5]).collect(),
-        None => asset.uvs.clone(),
-    };
     let flip = map.mirrors();
 
-    let tri_count = asset.indices.len() / 3;
+    let tri_count = work_indices.len() / 3;
     let mut group_of_bone: Vec<(u32, usize)> = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut group_cost: Vec<Vec<f32>> = Vec::new();
-    for (ti, t) in asset.indices.chunks_exact(3).enumerate() {
+    for (ti, t) in work_indices.chunks_exact(3).enumerate() {
         let key = targets
             .get(wsorted[t[0] as usize].1[0] as usize)
             .copied()
@@ -3393,19 +6289,582 @@ fn install_pack_on_ped(
         Some(tri_host)
     };
 
-    struct BuiltPart {
-        ci: usize,
-        order_len: usize,
-        tris: usize,
-        vb: viper::native_mesh::BuiltSoaVb,
-        md_words: Vec<u32>,
-        md_hdr: u64,
-        part_merged_pal: Option<Vec<u32>>,
-        slot_bones: Vec<(usize, u16)>,
-        worst_cost: f32,
-        stock_worst_cost: f32,
-        top_bones: Vec<String>,
+    // Optional `Vanilla Skin (Hybrid)` mode: sample each vanilla skin host component's untouched
+    // `ch0` positions + `ch28` `UV0` BEFORE replacing them, and partition non-vanilla detail
+    // triangles (genitals/nipples) onto a dedicated VaM-textured host slot.
+    let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
+        (0..cands.len()).map(|_| None).collect();
+    let mut vanilla_host_z_max: Vec<f32> = vec![f32::NEG_INFINITY; cands.len()];
+    let mut vanilla_host_meta: Vec<crate::vanilla_skin::VanillaHostMeta> = vec![
+        crate::vanilla_skin::VanillaHostMeta {
+            z_lo: f32::INFINITY,
+            z_hi: f32::NEG_INFINITY,
+            v_hi: 0.0,
+            tri_cap: 0,
+            has_grid: false,
+        };
+        cands.len()
+    ];
+    let mut detail_tri_flags: Vec<bool> = Vec::new();
+    let mut detail_ci: Option<usize> = None;
+    let mut detail_sg_ci: Option<usize> = None;
+    let mut host_vanilla_donor: Vec<Option<usize>> = vec![None; cands.len()];
+    let mut vanilla_hybrid_active = false;
+    if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
+        let mut grid_count = 0usize;
+        let mut total_samples = 0usize;
+        let mut host_diag: Vec<String> = Vec::new();
+        for (ci, cand) in cands.iter().enumerate() {
+            if !cand.has_skin || !plausible(cand.gd.vb_gpu_addr) {
+                continue;
+            }
+            let Some(tpl) = (unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb) }) else {
+                continue;
+            };
+            let st28 = tpl.strides[28];
+            let fmt28 = tpl.formats[28];
+            if st28 != 4 && st28 != 8 {
+                continue;
+            }
+            let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+            let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+            let off26 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 26 * 4).unwrap_or(0) as usize;
+            let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
+            let off29 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 29 * 4).unwrap_or(0) as usize;
+            let off30 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 30 * 4).unwrap_or(0) as usize;
+            let st4 = tpl.strides[4];
+            let fmt4 = tpl.formats[4];
+            let st26 = tpl.strides[26];
+            let st29 = tpl.strides[29];
+            let fmt29 = tpl.formats[29];
+            let st30 = tpl.strides[30];
+            let fmt30 = tpl.formats[30];
+            let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
+            let vn = vc.min(32768);
+            if vn == 0
+                || !readable(cand.gd.vb_gpu_addr, off0 + vn * 8)
+                || !readable(cand.gd.vb_gpu_addr, off28 + vn * (st28 as usize))
+            {
+                continue;
+            }
+            let can_read_nrm = st4 == 4
+                && (fmt4 == 41 || fmt4 == 24)
+                && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+            let can_read_zone = st26 == 4
+                && off26 >= 128
+                && readable(cand.gd.vb_gpu_addr, off26 + vn * 4);
+            let can_read_uv1 = (st29 == 4 || st29 == 8)
+                && off29 >= 128
+                && readable(cand.gd.vb_gpu_addr, off29 + vn * (st29 as usize));
+            let can_read_uv2 = (st30 == 4 || st30 == 8)
+                && off30 >= 128
+                && readable(cand.gd.vb_gpu_addr, off30 + vn * (st30 as usize));
+            let axis_sel = tpl.header_u32[27];
+            let lo = [
+                f32::from_bits(tpl.header_u32[24]),
+                f32::from_bits(tpl.header_u32[25]),
+                f32::from_bits(tpl.header_u32[26]),
+            ];
+            let sc = [
+                f32::from_bits(tpl.header_u32[28]),
+                f32::from_bits(tpl.header_u32[29]),
+                f32::from_bits(tpl.header_u32[30]),
+            ];
+            let uv_scale = f32::from_bits(tpl.header_u32[31]);
+            let read_uv_ch = |off_ch: usize, fmt_ch: u8, st_ch: u8, vi: usize| -> Option<[f32; 2]> {
+                let addr = cand.gd.vb_gpu_addr + off_ch + vi * (st_ch as usize);
+                if st_ch == 4 {
+                    try_read::<[u8; 4]>(addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt_ch, st_ch, uv_scale))
+                } else {
+                    try_read::<[u8; 8]>(addr)
+                        .and_then(|b| crate::vanilla_skin::decode_rage9_uv0_bytes(&b, fmt_ch, st_ch, uv_scale))
+                }
+            };
+            let mut samples = Vec::with_capacity(vn);
+            let mut zone_ids = Vec::with_capacity(vn);
+            let mut skirt_cnt = 0usize;
+            let mut x_lo = f32::MAX;
+            let mut x_hi = f32::MIN;
+            let mut y_lo = f32::MAX;
+            let mut y_hi = f32::MIN;
+            let mut z_lo = f32::MAX;
+            let mut z_hi = f32::MIN;
+            let mut u_lo = f32::MAX;
+            let mut u_hi = f32::MIN;
+            let mut v_lo = f32::MAX;
+            let mut v_hi = f32::MIN;
+            let mut nrm_ok = 0usize;
+            for vi in 0..vn {
+                let Some(w0) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8) else {
+                    continue;
+                };
+                let Some(w1) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8 + 4) else {
+                    continue;
+                };
+                let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
+                    continue;
+                }
+                // `decode_packed_normal_frame` (`ch4` octahedral frame) decodes DIRECTLY into
+                // bind-space `[nx, ny, nz]` (verified on live RAGE9 GPU dump: chest front = -Y,
+                // chest back = +Y, shoulder top = +Z). Never swap X/Z!
+                let nrm = if can_read_nrm {
+                    try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
+                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                        .inspect(|_| nrm_ok += 1)
+                        .unwrap_or([0.0; 3])
+                } else {
+                    [0.0; 3]
+                };
+                let uv = read_uv_ch(off28, fmt28, st28, vi);
+                if let Some(uv) = uv {
+                    let uv1 = if can_read_uv1 {
+                        read_uv_ch(off29, fmt29, st29, vi).unwrap_or(uv)
+                    } else {
+                        uv
+                    };
+                    let uv2 = if can_read_uv2 {
+                        read_uv_ch(off30, fmt30, st30, vi).unwrap_or(uv)
+                    } else {
+                        uv
+                    };
+                    x_lo = x_lo.min(bp[0]);
+                    x_hi = x_hi.max(bp[0]);
+                    y_lo = y_lo.min(bp[1]);
+                    y_hi = y_hi.max(bp[1]);
+                    z_lo = z_lo.min(bp[2]);
+                    z_hi = z_hi.max(bp[2]);
+                    u_lo = u_lo.min(uv[0]);
+                    u_hi = u_hi.max(uv[0]);
+                    v_lo = v_lo.min(uv[1]);
+                    v_hi = v_hi.max(uv[1]);
+                    samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv, uv1, uv2 });
+                    let z_id = if can_read_zone {
+                        try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4)
+                            .map(|b| b[1])
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if z_id == crate::vanilla_skin::RAGE9_HIDDEN_WAIST_SKIRT_ZONE {
+                        skirt_cnt += 1;
+                    }
+                    zone_ids.push(z_id);
+                }
+            }
+            if samples.len() >= 16 {
+                // Unpack the live vanilla host's actual meshlet triangles for exact closest-point
+                // barycentric UV projection (eliminating Voronoi/nearest-vertex pore & beauty-mark
+                // stretching and sole/between-toe bleed!).
+                let md_cpu = try_read::<usize>(cand.gd.meshlet_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
+                let md_wcnt = try_read::<u32>(cand.gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
+                let vanilla_tris = if plausible(md_cpu)
+                    && md_wcnt > 0
+                    && md_wcnt <= 4_000_000
+                    && readable(md_cpu, md_wcnt * 4)
+                {
+                    let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_wcnt) };
+                    decode_meshlet_tris(words, samples.len())
+                } else {
+                    Vec::new()
+                };
+                // Strip Rockstar's overlapping waist-wrap strips on BOTH upper-body (`v < 0.25`
+                // wrapped lower-body overlap) and lower-body (`u/v > 1.02` UDIM waistband +
+                // `v > 0.75` wrapped upper-body overlap) so neither bleeds a pale band onto hips!
+                let waist_filter = if z_hi > 0.30 && z_lo > -0.40 {
+                    crate::vanilla_skin::WaistWrapFilter::UpperTorso
+                } else if z_lo <= -0.40 {
+                    crate::vanilla_skin::WaistWrapFilter::LowerLegs
+                } else {
+                    crate::vanilla_skin::WaistWrapFilter::None
+                };
+                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered_zones(
+                    samples,
+                    &zone_ids,
+                    vanilla_tris,
+                    waist_filter,
+                );
+                host_diag.push(format!(
+                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={},skirt={})",
+                    cand.idx, vn, grid.tri_count(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
+                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok, skirt_cnt
+                ));
+                total_samples += vn;
+                vanilla_host_z_max[ci] = z_hi;
+                vanilla_host_meta[ci] = crate::vanilla_skin::VanillaHostMeta {
+                    z_lo,
+                    z_hi,
+                    v_hi,
+                    tri_cap: 0,
+                    has_grid: true,
+                };
+                vanilla_grids[ci] = Some(grid);
+                grid_count += 1;
+            }
+        }
+        if grid_count > 0 {
+            let mat_names: Vec<String> = asset.materials.iter().map(|m| m.name.clone()).collect();
+            let pelvis_pos = pelvis_bi
+                .and_then(|bi| binds.get(bi as usize).copied().flatten())
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let vmsk_slice = (!was_simplified)
+                .then(|| loaded.vmsk_genitalia.as_deref())
+                .flatten();
+            let vmsk_raw_slice = (!was_simplified)
+                .then(|| loaded.vmsk_raw_bits.as_deref())
+                .flatten();
+            let raw_vert_count = asset.positions.len();
+            let raw_tri_count = asset.indices.len() / 3;
+            let fallback_partition = || {
+                if !was_simplified {
+                    if let Some(baked) = crate::vanilla_skin::builtin_vam_detail_mask(
+                        raw_vert_count,
+                        raw_tri_count,
+                        tri_count,
+                    ) {
+                        return (baked, "baked_g2f_mask");
+                    }
+                }
+                crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
+                    &pos_bind,
+                    &work_indices,
+                    &asset.triangle_materials,
+                    &mat_names,
+                    &uvs,
+                    vmsk_slice,
+                    vmsk_raw_slice,
+                    pelvis_pos,
+                )
+            };
+            let (dflags, detail_src) = if let Some(ref cbytes) = live_custom_mask_bytes {
+                if let Some(parsed) = crate::vanilla_skin::parse_vam_detail_mask_json(cbytes, tri_count) {
+                    (parsed, "custom_mask_json")
+                } else {
+                    viper::log!(
+                        "body_packs: ignored vam_detail_mask.json for '{}' (tri_count mismatch or invalid JSON)",
+                        loaded.folder_name,
+                    );
+                    fallback_partition()
+                }
+            } else {
+                fallback_partition()
+            };
+            detail_tri_flags = dflags;
+            let detail_cnt = detail_tri_flags.iter().filter(|&&d| d).count();
+            let est_mpt = md_per_tri(asset);
+            let est_vpt = n as f32 / tri_count.max(1) as f32;
+            let init_caps = budgets(&cands, est_mpt, est_vpt, &vec![1.0f32; cands.len()]);
+            for (ci, &cap) in init_caps.iter().enumerate() {
+                if let Some(m) = vanilla_host_meta.get_mut(ci) {
+                    m.tri_cap = cap;
+                }
+            }
+            let plan = crate::vanilla_skin::plan_vanilla_skin_hosts(&vanilla_host_meta, detail_cnt);
+            detail_ci = plan.detail_ci;
+            detail_sg_ci = plan.detail_sg_ci;
+            host_vanilla_donor = plan.host_vanilla_donor;
+            vanilla_hybrid_active = true;
+            let plan_str: Vec<String> = (0..cands.len())
+                .map(|ci| {
+                    if Some(ci) == detail_ci {
+                        let sg_idx = detail_sg_ci.map(|s| cands[s].idx).unwrap_or(cands[ci].idx);
+                        format!("c[{}]->VaM(sg={sg_idx})", cands[ci].idx)
+                    } else if let Some(d) = host_vanilla_donor[ci] {
+                        format!("c[{}]->vanilla(grid/sg={})", cands[ci].idx, cands[d].idx)
+                    } else {
+                        format!("c[{}]->none", cands[ci].idx)
+                    }
+                })
+                .collect();
+            viper::log!(
+                "body_packs: Vanilla Skin (Hybrid) sampled {total_samples} vanilla UV verts across {grid_count} host(s), detail_tris={detail_cnt}/{tri_count} (src={detail_src}), plan=[{}] [{}]",
+                plan_str.join(" "),
+                host_diag.join(" "),
+            );
+        }
     }
+
+    // 4-ring Laplacian-smoothed macro normals for Vanilla Skin barycentric UV lookup ONLY
+    // (preserving crisp original `nvs` for GPU lighting): blends steep 3D nipple-nub and
+    // downward-facing inframammary crease normals into the surrounding chest contour so
+    // barycentric projection walks smoothly across the under-breast crease with zero stretching!
+    let mut macro_nvs: Vec<[f32; 3]> = if vanilla_hybrid_active {
+        crate::vanilla_skin::smooth_macro_normals(&work_indices, &nvs, 4)
+    } else {
+        Vec::new()
+    };
+
+    // When `ClonedHostDrawable` is active in `Vanilla Skin (Hybrid)`, pick the single upper-body
+    // host (`comp[6]`) and single lower-body host (`comp[4]` with `comp[5]`'s untouched legs SG)
+    // and split cleanly at the natural waist seam (`waist_z`), eliminating both `comp[5]` overflow
+    // and the `comp[4]`/`comp[8]` ankle split!
+    let cloned_waist_split: Option<(usize, usize, f32)> = if vanilla_hybrid_active && can_clone_drawable {
+        let upper_ci = (0..cands.len())
+            .filter(|&ci| Some(ci) != detail_ci && host_vanilla_donor[ci].is_some())
+            .max_by(|&a, &b| vanilla_host_z_max[a].total_cmp(&vanilla_host_z_max[b]));
+        let lower_ci = upper_ci.and_then(|uci| {
+            (0..cands.len())
+                .filter(|&ci| Some(ci) != detail_ci && ci != uci && host_vanilla_donor[ci].is_some())
+                .max_by_key(|&ci| vanilla_host_meta[ci].tri_cap)
+        });
+        if let (Some(uci), Some(lci)) = (upper_ci, lower_ci) {
+            let u_zlo = vanilla_grids
+                .get(uci)
+                .and_then(|g| g.as_ref())
+                .and_then(|g| g.clean_torso_z_bounds())
+                .map(|(lo, _)| lo)
+                .unwrap_or(vanilla_host_meta[uci].z_lo);
+            let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+            let l_zhi = vanilla_grids
+                .get(l_donor)
+                .and_then(|g| g.as_ref())
+                .and_then(|g| g.clean_torso_z_bounds())
+                .map(|(_, hi)| hi)
+                .unwrap_or(vanilla_host_meta[l_donor].z_hi);
+            let waist_z = ((u_zlo + l_zhi) * 0.5).clamp(-0.06, 0.05);
+            Some((uci, lci, waist_z))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Automatic 3D landmark RBF alignment (nipples + belly button) on the upper torso host so
+    // vanilla Lucia's painted areola/nipple & navel land dead-center on ANY VaM body preset!
+    let upper_landmark_warp: Option<(usize, crate::vanilla_skin::SurfaceLandmarkWarp)> =
+        if vanilla_hybrid_active {
+            let uci_opt = cloned_waist_split
+                .map(|(uci, _, _)| uci)
+                .or_else(|| {
+                    (0..cands.len())
+                        .filter(|&ci| Some(ci) != detail_ci && host_vanilla_donor[ci].is_some())
+                        .max_by(|&a, &b| vanilla_host_z_max[a].total_cmp(&vanilla_host_z_max[b]))
+                });
+            uci_opt.and_then(|uci| {
+                let dci = host_vanilla_donor[uci]?;
+                let ugrid = vanilla_grids.get(dci)?.as_ref()?;
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+                let (warp, summary) = crate::vanilla_skin::detect_upper_torso_landmarks(
+                    &pos_bind,
+                    proj_nrms,
+                    ugrid,
+                    vanilla_host_meta[dci].z_hi,
+                );
+                viper::log!(
+                    "body_packs: Vanilla Skin landmarks (c[{}], waist_z={}): {}",
+                    cands[dci].idx,
+                    cloned_waist_split
+                        .map(|(_, _, wz)| format!("{wz:+.3}m"))
+                        .unwrap_or_else(|| String::from("n/a")),
+                    summary,
+                );
+                (!warp.is_empty()).then_some((dci, warp))
+            })
+        } else {
+            None
+        };
+
+    let pelvis_anchor = pelvis_bi
+        .and_then(|bi| binds.get(bi as usize).copied().flatten())
+        .unwrap_or([0.0, 0.0, 0.0]);
+
+    // Exact 1D curve triangle clipping along the 360° slanted waist contour: splits straddling
+    // triangles watertightly into 1+2 sub-triangles with interpolated positions, normals, UVs, and
+    // top-4 bone weights so ZERO jagged sawtooth triangles remain along the waistline!
+    let preclipped_waist_host: Option<Vec<usize>> = if let Some((uci, lci, waist_z)) = cloned_waist_split {
+        let u_donor = host_vanilla_donor[uci].unwrap_or(uci);
+        let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+        if let (Some(ugrid), Some(lgrid)) = (
+            vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
+            vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
+        ) {
+            let old_n = pos_bind.len();
+            let (hosts, added_v, clipped_t) = crate::vanilla_skin::clip_waist_curve_and_assign(
+                &mut pos_bind,
+                &mut nvs,
+                &mut macro_nvs,
+                &mut uvs,
+                &mut wsorted,
+                &mut work_indices,
+                &mut detail_tri_flags,
+                detail_ci,
+                uci,
+                lci,
+                waist_z,
+                ugrid,
+                lgrid,
+            );
+            // Keep vertex-space `vs` 1:1 in lockstep with newly appended waist-clip split vertices!
+            for (k, &b) in pos_bind[old_n..].iter().enumerate() {
+                let mut tucked = b;
+                if let Some(ref cg) = cloth_grid {
+                    let nrm = nvs.get(old_n + k).copied().unwrap_or([0.0; 3]);
+                    if let Some((pen, cn)) = cg.query_cover(b, nrm) {
+                        if pen > -0.005 {
+                            let push = (pen + 0.005).min(0.065);
+                            tucked = [b[0] - cn[0] * push, b[1] - cn[1] * push, b[2] - cn[2] * push];
+                        }
+                    }
+                }
+                let v = bind_to_vertex_space(tucked);
+                vs.push(if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                    v
+                } else {
+                    [0.0; 3]
+                });
+            }
+            debug_assert_eq!(vs.len(), pos_bind.len());
+            debug_assert_eq!(nvs.len(), pos_bind.len());
+            debug_assert_eq!(wsorted.len(), pos_bind.len());
+            if !macro_nvs.is_empty() {
+                debug_assert_eq!(macro_nvs.len(), pos_bind.len());
+            }
+            if !uvs.is_empty() {
+                debug_assert_eq!(uvs.len(), pos_bind.len());
+            }
+            viper::log!(
+                "body_packs: Vanilla Skin waist curve clip: +{added_v}v / {clipped_t} straddling tri(s) split smoothly along 360° contour (total {}v/{}t)",
+                pos_bind.len(),
+                work_indices.len() / 3,
+            );
+            Some(hosts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let n = pos_bind.len();
+    let tri_count = work_indices.len() / 3;
+
+    // Classify soft-tissue regions once for all vertices, and when `spicy-manager`'s GPU-skinned
+    // genital solver is active, pick up to 18 unused live spare bones on Lucia's primary skeleton
+    // and auto-skin `REGION_LABIA_MAJORA | REGION_LABIA_MINORA | REGION_VAGINA_CANAL` vertices!
+    let pelvis_pos_soft = pelvis_bi
+        .and_then(|bi| binds.get(bi as usize).copied().flatten())
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let vmsk_raw_opt = (!was_simplified)
+        .then(|| loaded.vmsk_raw_bits.as_deref())
+        .flatten();
+    let full_soft_masks = crate::soft_surface::classify_soft_regions(
+        &pos_bind,
+        &wsorted,
+        &asset.joint_names,
+        vmsk_raw_opt,
+        pelvis_pos_soft,
+    );
+    let genital_rig_res = if genital_rig_enabled {
+        // Exclude all VaM body bones AND all bones used by any kept non-body component
+        // (head, eyes, hair, teeth, accessories, preserved vanilla garments).
+        let mut excluded: Vec<u32> = asset_bone_ids.clone();
+        for ci_all in 0..comp_count {
+            if cands.iter().any(|c| c.idx == ci_all) {
+                continue;
+            }
+            let entry = entries_ptr + ci_all * nm::COMP_ENTRY_STRIDE;
+            let drw = try_read::<usize>(entry + nm::COMP_DRW_HD)
+                .filter(|&p| plausible(p))
+                .or_else(|| try_read::<usize>(entry + nm::COMP_DRW_MID).filter(|&p| plausible(p)))
+                .unwrap_or(0);
+            if drw != 0 {
+                let lod0 = try_read::<usize>(drw + nm::DRAWABLE_LODS).unwrap_or(0);
+                if plausible(lod0) {
+                    let m_arr = try_read::<usize>(lod0).unwrap_or(0);
+                    let m_cnt = (try_read::<u16>(lod0 + 8).unwrap_or(0) as usize).min(16);
+                    if plausible(m_arr) {
+                        for mi in 0..m_cnt {
+                            let mdl = try_read::<usize>(m_arr + mi * 8).unwrap_or(0);
+                            if plausible(mdl) {
+                                for bid in model_palette(mdl) {
+                                    if bid != 0 && !excluded.contains(&bid) {
+                                        excluded.push(bid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let spare_tags = pick_spare_genital_bones(
+            skel,
+            &live_bones,
+            &parents,
+            &excluded,
+            crate::soft_surface::MR_GENITAL_RIG_MAX_BONES,
+        );
+        let pelvis_ji = asset_bone_ids
+            .iter()
+            .position(|&b| b == nm::BONE_PELVIS)
+            .unwrap_or(0) as u16;
+        let prev_len = asset_bone_ids.len();
+        let res = crate::soft_surface::build_and_skin_genital_rig(
+            &pos_bind,
+            &work_indices,
+            &full_soft_masks,
+            vmsk_raw_opt,
+            pelvis_pos_soft,
+            pelvis_ji,
+            &spare_tags,
+            &mut asset_bone_ids,
+            &mut wsorted,
+        );
+        let _added = asset_bone_ids.len().saturating_sub(prev_len);
+        // Appended spare bone indices exceed `cand.cost.len()`, so `cand.cost.get(ji).unwrap_or(100.0)`
+        // automatically treats them as missing from stock palettes (`> 0.15`) and places them into
+        // unused slots on `comp[4]`/`comp[5]` via `patch_host_palette_in_place`!
+        res
+    } else {
+        crate::soft_surface::GenitalRigBuildResult::default()
+    };
+
+    let assign_vanilla_hybrid = |budget: &[usize]| -> Option<Vec<usize>> {
+        if let Some(ref pre) = preclipped_waist_host {
+            return Some(pre.clone());
+        }
+        if let Some((uci, lci, waist_z)) = cloned_waist_split {
+            let u_donor = host_vanilla_donor[uci].unwrap_or(uci);
+            let l_donor = host_vanilla_donor[lci].unwrap_or(lci);
+            if let (Some(ugrid), Some(lgrid)) = (
+                vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
+                vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
+            ) {
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+                return Some(crate::vanilla_skin::assign_vanilla_hybrid_waist_surface(
+                    &pos_bind,
+                    proj_nrms,
+                    &work_indices,
+                    &detail_tri_flags,
+                    detail_ci,
+                    uci,
+                    lci,
+                    waist_z,
+                    ugrid,
+                    lgrid,
+                ));
+            }
+            return Some(crate::vanilla_skin::assign_vanilla_hybrid_waist_split(
+                &pos_bind,
+                &work_indices,
+                &detail_tri_flags,
+                detail_ci,
+                uci,
+                lci,
+                waist_z,
+            ));
+        }
+        crate::vanilla_skin::assign_vanilla_hybrid_contiguous(
+            &pos_bind,
+            &work_indices,
+            &detail_tri_flags,
+            detail_ci,
+            pelvis_anchor,
+            &vanilla_host_z_max,
+            budget,
+        )
+    };
 
     let mpt = md_per_tri(asset);
     let vpt = n as f32 / tri_count.max(1) as f32;
@@ -3414,9 +6873,16 @@ fn install_pack_on_ped(
     let mut fitted = false;
     let mut last_overflow_reason = String::new();
 
-    for _attempt in 0..8 {
-        let budget = budgets(mpt, vpt, &scale);
-        let Some(tri_host) = assign_groups_priority(&budget) else {
+    for attempt in 0..8usize {
+        // Never collapse `vanilla_seam_tol` to 1.0 (which disabled UV seam splitting completely!).
+        let vanilla_seam_tol = [0.12f32, 0.18, 0.26, 0.36][attempt.min(3)];
+        let budget = budgets(&cands, mpt, vpt, &scale);
+        let assigned = if vanilla_hybrid_active {
+            assign_vanilla_hybrid(&budget)
+        } else {
+            assign_groups_priority(&budget)
+        };
+        let Some(tri_host) = assigned else {
             last_overflow_reason = format!(
                 "tri budget sum {} < {} tris across {} host(s)",
                 budget.iter().sum::<usize>(),
@@ -3433,8 +6899,7 @@ fn install_pack_on_ped(
         let mut pal_groups: Vec<PackPalGroup> = Vec::new();
 
         for (ci, cand) in cands.iter().enumerate() {
-            let tris: Vec<[u32; 3]> = asset
-                .indices
+            let tris: Vec<[u32; 3]> = work_indices
                 .chunks_exact(3)
                 .zip(&tri_host)
                 .filter(|(_, &h)| h == ci)
@@ -3443,19 +6908,42 @@ fn install_pack_on_ped(
             if tris.is_empty() {
                 continue;
             }
-            let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-            let mut order: Vec<u32> = Vec::new();
-            let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
-            for t in &tris {
-                let tt = if flip { [t[0], t[2], t[1]] } else { *t };
-                for v in tt {
-                    let id = *remap.entry(v).or_insert_with(|| {
-                        order.push(v);
-                        (order.len() - 1) as u32
-                    });
-                    local_idx.push(id);
+            let donor_ci = if vanilla_hybrid_active && Some(ci) != detail_ci {
+                host_vanilla_donor
+                    .get(ci)
+                    .copied()
+                    .flatten()
+                    .filter(|&d| vanilla_grids.get(d).and_then(|g| g.as_ref()).is_some())
+            } else {
+                None
+            };
+            let is_vanilla_part = donor_ci.is_some();
+            let (order, projected_uvs, projected_uv1s, projected_uv2s, local_idx, seam_splits) = if let Some(dci) = donor_ci {
+                let grid = vanilla_grids[dci].as_ref().unwrap();
+                let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+                let warp_opt = upper_landmark_warp
+                    .as_ref()
+                    .and_then(|(wci, w)| (*wci == dci).then_some(w));
+                let proj = crate::vanilla_skin::project_tris_onto_vanilla_grid_warped(
+                    &tris, flip, &pos_bind, proj_nrms, grid, vanilla_seam_tol, warp_opt,
+                );
+                (proj.order, Some(proj.uvs), Some(proj.uv1s), Some(proj.uv2s), proj.local_indices, proj.seam_splits)
+            } else {
+                let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+                let mut order: Vec<u32> = Vec::new();
+                let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+                for t in &tris {
+                    let tt = if flip { [t[0], t[2], t[1]] } else { *t };
+                    for v in tt {
+                        let id = *remap.entry(v).or_insert_with(|| {
+                            order.push(v);
+                            (order.len() - 1) as u32
+                        });
+                        local_idx.push(id);
+                    }
                 }
-            }
+                (order, None, None, None, local_idx, 0usize)
+            };
             if order.len() > 65535 {
                 scale[ci] *= (60000.0 / order.len() as f32).clamp(0.4, 0.85);
                 overflow = true;
@@ -3535,6 +7023,8 @@ fn install_pack_on_ped(
                 None
             };
 
+            debug_assert_eq!(asset_bone_ids.len(), joint_ids.len());
+            debug_assert_eq!(targets.len(), joint_ids.len());
             let (part_joint_map, worst_cost) = if let Some(ref merged) = part_merged_pal {
                 let m: Vec<u16> = asset_bone_ids
                     .iter()
@@ -3542,7 +7032,16 @@ fn install_pack_on_ped(
                     .collect();
                 (m, 0.0f32)
             } else {
-                (cand.map.clone(), stock_wc)
+                let pelvis_slot = asset_bone_ids
+                    .iter()
+                    .position(|&b| b == nm::BONE_PELVIS)
+                    .and_then(|ji| cand.map.get(ji).copied())
+                    .unwrap_or(0);
+                let mut m = cand.map.clone();
+                if m.len() < asset_bone_ids.len() {
+                    m.resize(asset_bone_ids.len(), pelvis_slot);
+                }
+                (m, stock_wc)
             };
 
             let eff_pal: &[u32] = part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
@@ -3563,10 +7062,14 @@ fn install_pack_on_ped(
             let sub = |i: &u32| *i as usize;
             let p_vs: Vec<[f32; 3]> = order.iter().map(|i| vs[sub(i)]).collect();
             let p_n: Vec<[f32; 3]> = order.iter().map(|i| nvs[sub(i)]).collect();
-            let p_uv: Vec<[f32; 2]> = order
-                .iter()
-                .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
-                .collect();
+            let p_uv: Vec<[f32; 2]> = if let Some(puv) = projected_uvs {
+                puv
+            } else {
+                order
+                    .iter()
+                    .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
+                    .collect()
+            };
             let p_col: Vec<[u8; 4]> = order
                 .iter()
                 .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
@@ -3582,11 +7085,23 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
-            let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+            let Some(mut vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
                 scale[ci] *= 0.75;
                 overflow = true;
                 continue;
             };
+            if let (Some(uv1s), Some(uv2s)) = (projected_uv1s.as_deref(), projected_uv2s.as_deref()) {
+                let uv_scale = f32::from_bits(tpl.header_u32[31]);
+                let _ = crate::vanilla_skin::patch_vb_extra_uv_channels(
+                    &mut vb.bytes,
+                    &vb.channel_offsets,
+                    &tpl.strides,
+                    &tpl.formats,
+                    uv_scale,
+                    uv1s,
+                    uv2s,
+                );
+            }
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
@@ -3599,7 +7114,8 @@ fn install_pack_on_ped(
             };
 
             let (vb_len, md_len, _) = cand.room;
-            if vb.bytes.len() > vb_len || md_words.len() * 4 > md_len {
+            let enforce_stock_room = !(vanilla_hybrid_active && can_clone_drawable);
+            if enforce_stock_room && (vb.bytes.len() > vb_len || md_words.len() * 4 > md_len) {
                 last_overflow_reason = format!(
                     "comp[{}] vb {}/{}B md {}/{}B",
                     cand.idx,
@@ -3610,11 +7126,35 @@ fn install_pack_on_ped(
                 );
                 let r_vb = vb_len as f32 / vb.bytes.len().max(1) as f32;
                 let r_md = md_len as f32 / (md_words.len() * 4).max(1) as f32;
-                scale[ci] *= (r_vb.min(r_md) * 0.90).clamp(0.35, 0.88);
+                if is_vanilla_part && seam_splits > 0 && attempt < 3 && vb.bytes.len() > vb_len && md_words.len() * 4 <= md_len {
+                    // First relax `vanilla_seam_tol` on the next attempt BEFORE shrinking `scale[ci]`
+                    // so total triangle budget never drops below `tri_count`!
+                    overflow = true;
+                    continue;
+                }
+                let shrink = if is_vanilla_part {
+                    (r_vb.min(r_md) * 0.96).clamp(0.65, 0.94)
+                } else {
+                    (r_vb.min(r_md) * 0.90).clamp(0.35, 0.88)
+                };
+                scale[ci] *= shrink;
                 overflow = true;
                 continue;
             }
             let order_len = order.len();
+            let soft_pos_bind: Vec<[f32; 3]> = order
+                .iter()
+                .map(|i| pos_bind.get(*i as usize).copied().unwrap_or([0.0; 3]))
+                .collect();
+            let soft_nrm_bind: Vec<[f32; 3]> = order
+                .iter()
+                .map(|i| nvs.get(*i as usize).copied().unwrap_or([0.0, 0.0, 1.0]))
+                .collect();
+            let soft_region_mask: Vec<u8> = order
+                .iter()
+                .map(|i| full_soft_masks.get(*i as usize).copied().unwrap_or(0))
+                .collect();
+            let soft_tri_indices = packed.indices;
             built_parts.push(BuiltPart {
                 ci,
                 order_len,
@@ -3627,6 +7167,19 @@ fn install_pack_on_ped(
                 worst_cost,
                 stock_worst_cost: stock_wc,
                 top_bones,
+                is_vanilla_skin: is_vanilla_part,
+                vanilla_sg_donor_ci: if is_vanilla_part {
+                    donor_ci.filter(|&d| d != ci)
+                } else if vanilla_hybrid_active && Some(ci) == detail_ci {
+                    detail_sg_ci.filter(|&s| s != ci)
+                } else {
+                    None
+                },
+                seam_splits,
+                soft_pos_bind,
+                soft_nrm_bind,
+                soft_region_mask,
+                soft_tri_indices,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -3672,11 +7225,25 @@ fn install_pack_on_ped(
     } else {
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
+    loaded.cached_build = Some(CachedBodyPackBuild {
+        key: build_key.clone(),
+        built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
+        debug_bounds,
+        vs_lo,
+        vs_hi,
+        was_simplified,
+        genital_rig: genital_rig_res.clone(),
+    });
+    (built_parts, debug_bounds, vs_lo, vs_hi, was_simplified, genital_rig_res)
+    };
 
-    // 5. Write VBs, meshlets, MODEL_GEOM_COUNT=1, frustum bounds, & exact non-colliding `pmaps`!
+    // 5. Build isolated per-ped ClonedHostDrawable (zero mutation to shared streamed drawables
+    //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer or hooks fail.
     let mut parts: Vec<HostPatch> = Vec::new();
+    let mut cloned_drws: Vec<ClonedHostDrawable> = Vec::new();
     let mut hosts_used: Vec<usize> = Vec::new();
     let mut sgs_all: Vec<usize> = Vec::new();
+    let mut vam_tex_hosts: Vec<usize> = Vec::new();
     let mut sga_bufs: Vec<(usize, &'static str)> = Vec::new();
     let mut saved_drw_bounds: Vec<(usize, [f32; 12])> = Vec::new();
     let mut saved_model_aabbs: Vec<(usize, Vec<[f32; 8]>)> = Vec::new();
@@ -3703,7 +7270,12 @@ fn install_pack_on_ped(
         vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
     ];
 
-    for b in &built_parts {
+    let can_reuse_sga = reusable_sga
+        .as_ref()
+        .is_some_and(|pool| pool.key == build_key && pool.bufs.len() == built_parts.len());
+    let mut reused_sga_count = 0usize;
+
+    for (bi, b) in built_parts.iter().enumerate() {
         let cand = &cands[b.ci];
         let (vb_len, md_len, md_cpu) = cand.room;
         if !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
@@ -3721,119 +7293,174 @@ fn install_pack_on_ped(
         }
         let vcl_count = try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0);
         let orig_geom_count = try_read::<u16>(cand.model + nm::MODEL_GEOM_COUNT).unwrap_or(0);
+        let vb_fingerprint_off =
+            crate::soft_surface::choose_vb_fingerprint_offset(&b.vb.channel_offsets, b.vb.bytes.len());
         let mut installed_vb_head = [0u8; 64];
-        let head_n = b.vb.bytes.len().min(64);
-        installed_vb_head[..head_n].copy_from_slice(&b.vb.bytes[..head_n]);
+        let head_n = b.vb.bytes.len().saturating_sub(vb_fingerprint_off).min(64);
+        installed_vb_head[..head_n]
+            .copy_from_slice(&b.vb.bytes[vb_fingerprint_off..vb_fingerprint_off + head_n]);
 
-        let patch = HostPatch {
-            vb_cpu: cand.gd.vb_gpu_addr,
-            vb_backup: unsafe {
-                core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
-            }
-            .to_vec(),
-            md_cpu,
-            md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
-            vcl: cand.vcl,
-            vcl_offsets,
-            vcl_count,
-            meshlet_data: cand.gd.meshlet_data,
-            md_header: cand.gd.meshlet_header,
-            model: cand.model,
-            orig_geom_count,
-            installed_header: b.md_hdr,
-            installed_vb_head,
-        };
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                b.vb.bytes.as_ptr(),
-                cand.gd.vb_gpu_addr as *mut u8,
-                b.vb.bytes.len(),
-            );
-            core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
-        }
-        let mut vcl_ok = true;
-        for ch in 0..52 {
-            if b.vb.channel_offsets[ch] != 0 {
-                vcl_ok &= try_write(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
-            }
-        }
-        vcl_ok &= try_write(
-            cand.vcl + nm::VCL_VERT_COUNT,
-            (b.vb.vert_count << 10) | (vcl_count & 0x3FF),
-        );
-        let md_ok = try_write(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
-        if orig_geom_count > 1 {
-            let _ = try_write(cand.model + nm::MODEL_GEOM_COUNT, 1u16);
-        }
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
-
-        // Expand drawable & model frustum bounds!
-        let mut drw_b = false;
-        if !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw) {
-            if let (Some(osph), Some(omin), Some(omax)) = (
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE),
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN),
-                try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX),
-            ) {
-                if let Some((nsph, nmin, nmax)) =
-                    compute_expanded_drawable_bounds(osph, omin, omax, sym_lo, sym_hi)
-                {
-                    let mut bak = [0.0f32; 12];
-                    bak[0..4].copy_from_slice(&osph);
-                    bak[4..8].copy_from_slice(&omin);
-                    bak[8..12].copy_from_slice(&omax);
-                    if try_write(cand.drw + DRAWABLE_CULL_SPHERE, nsph)
-                        && try_write(cand.drw + DRAWABLE_BOX_MIN, nmin)
-                        && try_write(cand.drw + DRAWABLE_BOX_MAX, nmax)
-                    {
-                        saved_drw_bounds.push((cand.drw, bak));
-                        drw_b = true;
-                    }
-                }
+        let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
+        let existing_sga = if can_reuse_sga {
+            reusable_sga.as_mut().and_then(|pool| pool.bufs[bi].take())
+        } else {
+            None
+        };
+        let used_existing_sga = existing_sga.is_some();
+        let cloned_opt = if can_clone_drawable {
+            ClonedHostDrawable::build(
+                cand.idx,
+                cand.drw,
+                cand.model,
+                cand.gd.geom,
+                cand.gd.vb,
+                cand.vcl,
+                cand.gd.meshlet_data,
+                cand.gd.meshlet_buf,
+                &b.vb.bytes,
+                &b.vb.channel_offsets,
+                b.vb.vert_count,
+                &b.md_words,
+                b.md_hdr,
+                eff_bone_ids,
+                sym_lo,
+                sym_hi,
+                existing_sga,
+            )
+        } else {
+            None
+        };
+        if cloned_opt.is_some() && used_existing_sga {
+            reused_sga_count += 1;
+        } else if let Some((vb_sga, md_sga)) = existing_sga {
+            // Put unused buffers back so RAII drop frees them cleanly!
+            if let Some(pool) = reusable_sga.as_mut() {
+                pool.bufs[bi] = Some((vb_sga, md_sga));
             }
         }
-        let mut maabbs = 0usize;
-        if let Some(aabbs_ptr) = try_read::<usize>(cand.model + MODEL_AABBS) {
-            let n_aabbs = if orig_geom_count > 1 {
-                (orig_geom_count as usize + 1).min(32)
-            } else {
-                1
-            };
-            if plausible(aabbs_ptr) && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr) {
-                let mut orig_list = Vec::with_capacity(n_aabbs);
-                let mut new_list = Vec::with_capacity(n_aabbs);
-                let mut ok = true;
-                for ai in 0..n_aabbs {
-                    let (Some(omin), Some(omax)) = (
-                        try_read::<[f32; 4]>(aabbs_ptr + ai * 32),
-                        try_read::<[f32; 4]>(aabbs_ptr + ai * 32 + 16),
-                    ) else {
-                        ok = false;
-                        break;
-                    };
-                    if let Some((nmin, nmax)) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi) {
-                        let mut raw = [0.0f32; 8];
-                        raw[0..4].copy_from_slice(&omin);
-                        raw[4..8].copy_from_slice(&omax);
-                        orig_list.push(raw);
-                        new_list.push((nmin, nmax));
-                    } else {
-                        ok = false;
-                        break;
-                    }
+        let is_cloned = cloned_opt.is_some();
+
+        let (vcl_ok, md_ok, mut drw_b, mut maabbs);
+        if let Some(cloned) = cloned_opt {
+            cloned_drws.push(cloned);
+            vcl_ok = true;
+            md_ok = true;
+            drw_b = true;
+            maabbs = 1;
+        } else {
+            let patch = HostPatch {
+                vb_cpu: cand.gd.vb_gpu_addr,
+                vb_backup: unsafe {
+                    core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
                 }
-                if ok && !new_list.is_empty() {
-                    let mut wrote = true;
-                    for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
-                        wrote &= try_write(aabbs_ptr + ai * 32, nmin);
-                        wrote &= try_write(aabbs_ptr + ai * 32 + 16, nmax);
-                    }
-                    if wrote {
-                        maabbs = new_list.len();
-                        saved_model_aabbs.push((aabbs_ptr, orig_list));
+                .to_vec(),
+                md_cpu,
+                md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
+                vcl: cand.vcl,
+                vcl_offsets,
+                vcl_count,
+                meshlet_data: cand.gd.meshlet_data,
+                md_header: cand.gd.meshlet_header,
+                model: cand.model,
+                orig_geom_count,
+                installed_header: b.md_hdr,
+                vb_fingerprint_off,
+                installed_vb_head,
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    b.vb.bytes.as_ptr(),
+                    cand.gd.vb_gpu_addr as *mut u8,
+                    b.vb.bytes.len(),
+                );
+                core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
+            }
+            let mut v_ok = true;
+            for ch in 0..52 {
+                if b.vb.channel_offsets[ch] != 0 {
+                    v_ok &= try_write(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
+                }
+            }
+            v_ok &= try_write(
+                cand.vcl + nm::VCL_VERT_COUNT,
+                (b.vb.vert_count << 10) | (vcl_count & 0x3FF),
+            );
+            vcl_ok = v_ok;
+            md_ok = try_write(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
+            if orig_geom_count > 1 {
+                let _ = try_write(cand.model + nm::MODEL_GEOM_COUNT, 1u16);
+            }
+
+            // Expand drawable & model frustum bounds!
+            drw_b = false;
+            if !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw) {
+                if let (Some(osph), Some(omin), Some(omax)) = (
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE),
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN),
+                    try_read::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX),
+                ) {
+                    if let Some((nsph, nmin, nmax)) =
+                        compute_expanded_drawable_bounds(osph, omin, omax, sym_lo, sym_hi)
+                    {
+                        let mut bak = [0.0f32; 12];
+                        bak[0..4].copy_from_slice(&osph);
+                        bak[4..8].copy_from_slice(&omin);
+                        bak[8..12].copy_from_slice(&omax);
+                        if try_write(cand.drw + DRAWABLE_CULL_SPHERE, nsph)
+                            && try_write(cand.drw + DRAWABLE_BOX_MIN, nmin)
+                            && try_write(cand.drw + DRAWABLE_BOX_MAX, nmax)
+                        {
+                            saved_drw_bounds.push((cand.drw, bak));
+                            drw_b = true;
+                        }
                     }
                 }
             }
+            maabbs = 0usize;
+            if let Some(aabbs_ptr) = try_read::<usize>(cand.model + MODEL_AABBS) {
+                let n_aabbs = if orig_geom_count > 1 {
+                    (orig_geom_count as usize + 1).min(32)
+                } else {
+                    1
+                };
+                if plausible(aabbs_ptr) && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr) {
+                    let mut orig_list = Vec::with_capacity(n_aabbs);
+                    let mut new_list = Vec::with_capacity(n_aabbs);
+                    let mut ok = true;
+                    for ai in 0..n_aabbs {
+                        let (Some(omin), Some(omax)) = (
+                            try_read::<[f32; 4]>(aabbs_ptr + ai * 32),
+                            try_read::<[f32; 4]>(aabbs_ptr + ai * 32 + 16),
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some((nmin, nmax)) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi) {
+                            let mut raw = [0.0f32; 8];
+                            raw[0..4].copy_from_slice(&omin);
+                            raw[4..8].copy_from_slice(&omax);
+                            orig_list.push(raw);
+                            new_list.push((nmin, nmax));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !new_list.is_empty() {
+                        let mut wrote = true;
+                        for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
+                            wrote &= try_write(aabbs_ptr + ai * 32, nmin);
+                            wrote &= try_write(aabbs_ptr + ai * 32 + 16, nmax);
+                        }
+                        if wrote {
+                            maabbs = new_list.len();
+                            saved_model_aabbs.push((aabbs_ptr, orig_list));
+                        }
+                    }
+                }
+            }
+            parts.push(patch);
         }
 
         // Patch exact non-colliding `own_palette` + cached `pmaps` ONLY when `part_merged_pal`
@@ -3896,7 +7523,26 @@ fn install_pack_on_ped(
                             }
                         }
                     }
-                    if pmaps_written > 0 && readable(pal_ptr, merged.len() * 4) {
+                    if is_cloned && pmaps_written > 0 {
+                        // Cloned drawable already owns its private `m_BoneIds` palette (`pal_ptr: 0`
+                        // so shared `cand.model::m_BoneIds` is never mutated). Still store `orig_u16`
+                        // and `merged_u16` so hairstyle/outfit rebuilds (`!same_rd`) revert `dh`'s
+                        // `pmaps` cleanly back to Lucia's stock bones (preventing `pmaps=0/0` -> `(stock)`!).
+                        let orig_u16: Vec<u16> = cand
+                            .stock_pal
+                            .iter()
+                            .map(|&id| skeleton_bone_index(skel, id).unwrap_or(0) as u16)
+                            .collect();
+                        saved_palettes.push(SavedModelPalette {
+                            pal_ptr: 0,
+                            orig_ids: Vec::new(),
+                            orig_u16,
+                            merged_u16,
+                            pmaps: pmap_backups,
+                            comp_idx: cand.idx,
+                        });
+                        pal_tag = "own_pal_cloned";
+                    } else if pmaps_written > 0 && readable(pal_ptr, merged.len() * 4) {
                         let mut orig_ids = Vec::with_capacity(merged.len());
                         for k in 0..merged.len() {
                             orig_ids.push(try_read::<u32>(pal_ptr + k * 4).unwrap_or(0));
@@ -3941,11 +7587,13 @@ fn install_pack_on_ped(
             None
         };
 
-        if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
-            sga_bufs.push((cand.gd.vb, "vb"));
-        }
-        if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
-            sga_bufs.push((cand.gd.meshlet_buf, "md"));
+        if !is_cloned {
+            if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
+                sga_bufs.push((cand.gd.vb, "vb"));
+            }
+            if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
+                sga_bufs.push((cand.gd.meshlet_buf, "md"));
+            }
         }
 
         part_diag_meta.push((
@@ -3968,14 +7616,28 @@ fn install_pack_on_ped(
             spec_idx,
         ));
 
-        parts.push(patch);
         hosts_used.push(cand.idx);
         swapped_verts += b.order_len;
         swapped_tris += b.tris;
-        for &sg in &cand.sgs {
-            if !sgs_all.contains(&sg) {
-                sgs_all.push(sg);
+        if !b.is_vanilla_skin {
+            let sg_owner = b.vanilla_sg_donor_ci.unwrap_or(b.ci);
+            let sg_comp = cands[sg_owner].idx;
+            if !vam_tex_hosts.contains(&sg_comp) {
+                vam_tex_hosts.push(sg_comp);
             }
+            for &sg in &cands[sg_owner].sgs {
+                if !sgs_all.contains(&sg) {
+                    sgs_all.push(sg);
+                }
+            }
+        } else {
+            viper::log!(
+                "body_packs:   comp[{}] keeping live vanilla skin & overlays untouched ({}v/{}t, uv_seam_splits={})",
+                cand.idx,
+                b.order_len,
+                b.tris,
+                b.seam_splits,
+            );
         }
     }
 
@@ -4173,10 +7835,10 @@ fn install_pack_on_ped(
             None
         }
     });
-    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)`: handled purely inside
-    // `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG substitution with Frame-0 rebuild safety)
-    // so `CPedRenderData`'s `COMP_SG_HD/MID/LOW` and `COMP_DRW_MID/LOW` are NEVER mutated!
-    let mut pack_sg_overrides: Vec<(usize, usize, usize)> = Vec::new();
+    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero)`: handled purely inside
+    // `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG + isolated cloned drawable substitution)
+    // so neither `CPedRenderData` nor shared streamed drawables used by nearby NPCs are mutated!
+    let mut pack_sg_overrides: Vec<(usize, usize, usize, usize)> = Vec::new();
     // `(dh, comp_idx, borrow_lender)`: every swapped host enters `mat_hook` to clear global
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
@@ -4202,7 +7864,10 @@ fn install_pack_on_ped(
             .map(|m| (m[0x0A], m[0x0B]))
             .unwrap_or((0, 0));
 
+        let cloned_idx = cloned_drws.iter().position(|c| c.comp_idx == cand.idx);
+        let cloned_drw_ptr = cloned_idx.map(|ci| cloned_drws[ci].drw_ptr()).unwrap_or(0);
         let mut borrowed = false;
+        if !b.is_vanilla_skin {
         if let Some(l) = lender {
             if body_pack_should_borrow(
                 cand.idx,
@@ -4212,16 +7877,45 @@ fn install_pack_on_ped(
                 cand.has_skin,
                 &l,
             ) {
-                saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, l.diff_sh));
-                if let Some(lb) = lender_bmask {
-                    if lb[0] != 0 && own_bmask != lb && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw) {
-                        if try_write(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lb) {
-                            saved_bucket_masks.push((cand.drw, own_bmask));
+                if let Some(ci) = cloned_idx {
+                    cloned_drws[ci].set_shader_idx(l.diff_sh);
+                    if let Some(lb) = lender_bmask {
+                        if lb[0] != 0 {
+                            cloned_drws[ci].set_bucket_masks(lb);
+                        }
+                    }
+                } else {
+                    saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, l.diff_sh));
+                    if let Some(lb) = lender_bmask {
+                        if lb[0] != 0 && own_bmask != lb && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw) {
+                            if try_write(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lb) {
+                                saved_bucket_masks.push((cand.drw, own_bmask));
+                            }
                         }
                     }
                 }
                 borrowed_sg_for_comp.push((cand.idx, l.sg));
-                pack_sg_overrides.push((cand.drw, hd_sg, l.sg));
+                for rdp in render_data_ptrs(dh) {
+                    let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                    let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                    if plausible(ep) && cand.idx < cc {
+                        let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                        let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                        if plausible(r_drw) && plausible(r_sg) {
+                            let tup = (r_drw, r_sg, l.sg, cloned_drw_ptr);
+                            if !pack_sg_overrides.contains(&tup) {
+                                pack_sg_overrides.push(tup);
+                            }
+                        }
+                    }
+                }
+                if plausible(hd_sg) {
+                    let tup = (cand.drw, hd_sg, l.sg, cloned_drw_ptr);
+                    if !pack_sg_overrides.contains(&tup) {
+                        pack_sg_overrides.push(tup);
+                    }
+                }
                 pack_mat_targets.push((dh, cand.idx, true));
                 if !sgs_all.contains(&l.sg) {
                     sgs_all.push(l.sg);
@@ -4229,14 +7923,61 @@ fn install_pack_on_ped(
                 borrowed = true;
             }
         }
+        }
         if !borrowed {
-            // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` (target_sg = 0) and clear
-            // global `0x822F6C34` via `mat_hook` without mutating `CPedRenderData`!
-            pack_sg_overrides.push((cand.drw, hd_sg, 0));
+            // If `Vanilla Skin (Hybrid)` assigned a swapped shader-group donor (`vanilla_sg_donor_ci`,
+            // e.g. lending untouched legs `comp[4]` SG to `comp[3]` and garment `comp[3]` SG to VaM
+            // detail `comp[4]`), substitute `target_sg = donor_hd_sg` directly via `get_comp_hook`!
+            let target_sg = b
+                .vanilla_sg_donor_ci
+                .and_then(|dci| {
+                    let de = entries_ptr + cands[dci].idx * nm::COMP_ENTRY_STRIDE;
+                    let dsg = try_read::<usize>(de + nm::COMP_SG_HD).unwrap_or(0);
+                    if plausible(dsg) {
+                        Some(dsg)
+                    } else {
+                        cands[dci].sgs.first().copied().filter(|&p| plausible(p))
+                    }
+                })
+                .unwrap_or(0);
+            if target_sg != 0 {
+                borrowed_sg_for_comp.push((cand.idx, target_sg));
+                if let Some(ci) = cloned_idx {
+                    cloned_drws[ci].set_shader_group(target_sg);
+                }
+            }
+            // Pin MID/LOW LOD draws to HD safely via `get_comp_hook` and clear global `0x822F6C34`
+            // via `mat_hook` without mutating `CPedRenderData`! Register BOTH `rd_render` and
+            // `rd_main` `(hd_drw, hd_sg)` pairs so double-buffered swaps never miss `get_comp_hook`!
+            for rdp in render_data_ptrs(dh) {
+                let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                if plausible(ep) && cand.idx < cc {
+                    let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                    let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                    let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                    if plausible(r_drw) && plausible(r_sg) {
+                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr);
+                        if !pack_sg_overrides.contains(&tup) {
+                            pack_sg_overrides.push(tup);
+                        }
+                    }
+                }
+            }
+            if plausible(hd_sg) {
+                let tup = (cand.drw, hd_sg, target_sg, cloned_drw_ptr);
+                if !pack_sg_overrides.contains(&tup) {
+                    pack_sg_overrides.push(tup);
+                }
+            }
             pack_mat_targets.push((dh, cand.idx, false));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
-                    saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, sh_idx));
+                    if let Some(ci) = cloned_idx {
+                        cloned_drws[ci].set_shader_idx(sh_idx);
+                    } else {
+                        saved_geom_shaders.extend(set_all_geometry_shaders(cand.drw, sh_idx));
+                    }
                 }
             }
         }
@@ -4260,7 +8001,16 @@ fn install_pack_on_ped(
         );
     }
 
-    let keep = compute_keep_indices(&roles, &hosts_used, mode);
+    let kept_clothing_idxs: Vec<usize> = if wear_vanilla_clothing {
+        clothing_comps
+            .iter()
+            .map(|c| c.idx)
+            .filter(|ci| !hosts_used.contains(ci))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let keep = compute_keep_indices_with_clothing(&roles, &hosts_used, &kept_clothing_idxs, mode);
 
     let mut saved_meta: Vec<(usize, [u8; 16])> = Vec::new();
     let mut saved_hidden_masks: Vec<(usize, [u32; 2])> = Vec::new();
@@ -4326,10 +8076,14 @@ fn install_pack_on_ped(
     }
 
     let mat_lender_comp = if let Some(head_ci) = uncovered_head_comp {
-        // Redirect `sub_144E2F530` (cbuffer `0xF6C3FF80` only — NEVER touching Head's `hd_sg`!)
-        // for every swapped `st20 == 4, skin == true` body host so Lucia's/Jason's tank-top &
-        // shorts body-cull bits never punch cutouts into the custom body mesh!
+        // Borrow the uncovered head component's clean material cbuffer (`comp[3]`, `borrow = true`)
+        // onto `st20 == 4, skin == true` body hosts (`comp[6]`, `comp[4]`, `comp[5]`) so vanilla
+        // body tattoo overlays ("J"/"Tomas"), thigh comp[6]/comp[4] shading seams, and clothing
+        // cutout masks never bleed onto custom UV body packs, while keeping head-matched lighting!
         for b in &built_parts {
+            if b.is_vanilla_skin {
+                continue;
+            }
             let cand = &cands[b.ci];
             if cand.idx != head_ci && cand.st20 == 4 && cand.has_skin {
                 if let Some(slot) = pack_mat_targets
@@ -4342,34 +8096,61 @@ fn install_pack_on_ped(
                 }
             }
         }
-        let target_idxs: Vec<usize> = pack_mat_targets
-            .iter()
-            .filter(|t| t.2)
-            .map(|t| t.1)
-            .collect();
+        let target_idxs: Vec<usize> = pack_mat_targets.iter().map(|t| t.1).collect();
         viper::log!(
-            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?}"
+            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?} (borrow=true)"
         );
         Some(head_ci)
     } else {
         lender.map(|l| l.comp_idx)
     };
 
-    let used_ped_tex_hooks = match ped_tex::install() {
-        Ok(()) => {
-            ped_tex::set_pack_sg_map(&pack_sg_overrides);
-            if let Some(lcomp) = mat_lender_comp {
-                ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
-            } else if !pack_mat_targets.is_empty() {
-                ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
+    if used_ped_tex_hooks {
+        ped_tex::set_pack_sg_and_drw_map(&pack_sg_overrides);
+        if let Some(lcomp) = mat_lender_comp {
+            ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
+        } else if !pack_mat_targets.is_empty() {
+            ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
+        }
+        if !cloned_drws.is_empty() {
+            let mut host_mask = 0u64;
+            for &h in &hosts_used {
+                if h < 64 {
+                    host_mask |= 1u64 << h;
+                }
             }
-            true
+            ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
+            // Pass `&[]` for `host_drws` so we ONLY suppress this ped's per-ped `alt_list` heads
+            // (`*(entry + 0x50)`) and NEVER suppress the shared `orig_drw` on nearby NPCs!
+            ped_tex::set_alt_suppress(host_mask, &[]);
+            ped_tex::begin_alt_snapshot();
+            let mut noted_alt = 0usize;
+            for rdp in render_data_ptrs(dh) {
+                let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+                if plausible(ep) {
+                    for &h in &hosts_used {
+                        if h < cc {
+                            if let Some(head) = try_read::<usize>(
+                                ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST,
+                            ) {
+                                if plausible(head) {
+                                    ped_tex::note_alt_list(head, h);
+                                    noted_alt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            viper::log!(
+                "body_packs:   isolated cloned drawables active for hosts={:?} (alt_lists_suppressed={noted_alt}, get_comp={}, alt_drw={})",
+                hosts_used,
+                ped_tex::get_comp_hook_active(),
+                ped_tex::alt_hook_active(),
+            );
         }
-        Err(e) => {
-            viper::log!("body_packs: ped_tex hook note (continuing): {e}");
-            false
-        }
-    };
+    }
 
     // 7. Flush EVERY exact patched VB + Meshlet buffer to GPU VRAM via 4-layer `sga_flush`!
     let flush = sga_flush::flush_buffers(&sga_bufs, "body_pack_install");
@@ -4456,13 +8237,85 @@ fn install_pack_on_ped(
         split_diag.join(", "),
     );
 
+    // Publish per-part soft-body surface descriptors via the seqlock-protected VIper Bus contract.
+    {
+        let mut soft_parts: Vec<crate::soft_surface::SoftPartBacking> =
+            Vec::with_capacity(built_parts.len());
+        for b in &built_parts {
+            let cand = &cands[b.ci];
+            let (vb_sga, vb_cpu, geom_addr) = if let Some(cloned) =
+                cloned_drws.iter().find(|c| c.comp_idx == cand.idx)
+            {
+                let cpu = try_read::<usize>(cloned.new_vb_sga + nm::VB_GPU_ADDR).unwrap_or(0);
+                (cloned.new_vb_sga, cpu, cloned._geom.as_ptr())
+            } else {
+                (cand.gd.vb, cand.gd.vb_gpu_addr, cand.gd.geom)
+            };
+            let d3d_res = if plausible(vb_sga) {
+                try_read::<usize>(vb_sga + nm::SGA_BUF_D3D_RES).unwrap_or(0)
+            } else {
+                0
+            };
+            let is_discrete = if d3d_res != 0
+                || flush.primary_path != sga_flush::FlushPath::UnifiedMemory
+            {
+                1u8
+            } else {
+                0u8
+            };
+            let (vb_lo, vb_scale) = crate::soft_surface::extract_vb_quantization(&b.vb.bytes);
+            soft_parts.push(crate::soft_surface::SoftPartBacking {
+                comp_idx: cand.idx as u32,
+                vb_sga,
+                vb_cpu,
+                vb_bytes_len: b.vb.bytes.len(),
+                geom_addr,
+                pos_off: b.vb.channel_offsets[0] as usize,
+                nrm_off: b.vb.channel_offsets[4] as usize,
+                vert_count: b.vb.vert_count,
+                axes: [2, 1, 0],
+                vb_lo,
+                vb_scale,
+                is_discrete,
+                pos_bind: b.soft_pos_bind.clone(),
+                nrm_bind: b.soft_nrm_bind.clone(),
+                region_mask: b.soft_region_mask.clone(),
+                tri_indices: b.soft_tri_indices.clone(),
+            });
+        }
+        let region_summary = crate::soft_surface::summarize_regions(&soft_parts);
+        viper::log!("soft_surface: published ped={ped_addr:#x} {region_summary}");
+        let _ = crate::soft_surface::publish_surface(ped_addr, soft_parts);
+        if genital_rig_enabled && !genital_rig_res.slots.is_empty() {
+            let _ = crate::soft_surface::publish_genital_rig(ped_addr, &genital_rig_res.slots);
+            viper::log!(
+                "genital_rig: bound {}/18 spare bones on ped={ped_addr:#x} (majora_v={} minora_v={} canal_v={})",
+                genital_rig_res.slots.len(),
+                genital_rig_res.majora_v,
+                genital_rig_res.minora_v,
+                genital_rig_res.canal_v,
+            );
+        } else {
+            crate::soft_surface::clear_genital_rig(ped_addr);
+        }
+    }
+
+    if reused_sga_count > 0 || was_fast_cache_hit {
+        viper::log!(
+            "body_packs:   reused {reused_sga_count}/{} live VRAM GPU buffer pair(s) (0 sga::CreateBuffer calls, vq_calls={})",
+            built_parts.len(),
+            crate::live_ptrs::ScopedRegionCacheGuard::vq_calls(),
+        );
+    }
     Ok(PedPackSwap {
         ped_addr,
         dh,
         rd_ptr,
         entries_ptr,
         hosts: hosts_used,
+        vam_tex_hosts,
         parts,
+        cloned_drws,
         host_sgs: sgs_all,
         extra_hashes,
         sga_bufs,
@@ -4501,9 +8354,13 @@ fn install_pack_on_ped(
         upkeep_perf: crate::avatar_swap::UpkeepPerf::default(),
         tex_bound: false,
         used_ped_tex_hooks,
+        alt_logged: 0,
+        clone_verified_logged: false,
         bone_stats,
         swapped_verts,
         swapped_tris,
+        build_key: Some(build_key),
+        was_fast_cache_hit,
     })
 }
 
@@ -4541,7 +8398,15 @@ fn bind_all_pack_textures_on_sg(
     if let Some(p) = n_bump {
         total += bind_shader_group_texture_hashes(sg, &[HASH_DETAIL_BUMP], p, &mut swap.tex_backup);
     }
-    if let Some(p) = n_zero {
+    // Keep ALL 7 `HASH_ZERO_OVERLAYS` at neutral mid-grey `n_detail = [128,128,128,255]` when
+    // `DEBUG_NO_OVERLAYS` is ON (binding `0` to the overlay masks made RAGE9's `ped_skin` shader
+    // evaluate 0 roughness = wet baby-oil mirror specular!).
+    let overlay_neutral = if DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed) {
+        n_detail.or(n_zero)
+    } else {
+        n_zero
+    };
+    if let Some(p) = overlay_neutral {
         total += bind_shader_group_texture_hashes(sg, &HASH_ZERO_OVERLAYS, p, &mut swap.tex_backup);
     }
     if swap.used_ped_tex_hooks {
@@ -4553,8 +8418,11 @@ fn bind_all_pack_textures_on_sg(
             alt_ptr,
             n_detail.unwrap_or(0),
             n_bump.unwrap_or(0),
-            // With the skin maps borrowed from the head, the per-draw zeroing must not undo them.
-            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) { 0 } else { n_zero.unwrap_or(0) },
+            if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                overlay_neutral.unwrap_or(0)
+            },
         );
     }
     total
@@ -4622,13 +8490,869 @@ fn retail_head_sg(swap: &PedPackSwap) -> Option<usize> {
 /// with a zero texture, which may be what kills the skin's soft light wrap).
 use crate::skin_probe::SKIN_ONLY_HASHES;
 
-/// Test-only A/B switches (`viper_model_replacement.toml`), off by default, for the skin shading
-/// verification run: `bp_linear_diffuse` converts the pack's colour texture from sRGB to linear on
-/// load (in case the game reads our uncompressed texture as linear where its own are sRGB);
-/// `bp_skin_maps_from_head` binds the retail head's own textures to the skin-only slots instead
-/// of the zero texture.
-pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Body-pack colour-space & skin-map switches (`viper_model_replacement.toml`):
+/// - `bp_linear_diffuse` (default **true**): converts pack diffuse PNG/atlas from sRGB -> linear
+///   before `g.create_texture` (`dds_rgba` uploads to linear `R8G8B8A8_UNORM` without hardware
+///   sRGB decode, matching `crates/viper/src/textures.rs` so skin matches Lucia's BC7 sRGB head
+///   without pale double-gamma wash-out!).
+/// - `bp_skin_maps_from_head` (default false): test switch to borrow retail head skin-only slots.
+pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static AB_SKIN_MAPS_FROM_HEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Linear-space Head-to-Body Skin Tone Match presets (`Body Packs` menu & `bp_skin_tone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SkinTonePreset {
+    /// Default: neutralizes excess warm/orange saturation in VaM diffuse maps so linear RGB
+    /// matches Lucia's / Jason's retail GTA VI head neck seamlessly.
+    MatchHead = 0,
+    /// Unmodified sRGB->linear VaM diffuse.
+    Original = 1,
+    /// Cooler / more olive-neutral skin tone.
+    Cooler = 2,
+    /// Slightly warmer / sun-tanned skin tone.
+    Warmer = 3,
+    /// Slightly lighter (+12% linear).
+    Lighter = 4,
+    /// Slightly darker (-15% linear).
+    Darker = 5,
+    /// Live user-tuned values from the 5 `Body Packs` skin tone sliders.
+    Custom = 6,
+}
+
+impl SkinTonePreset {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Original,
+            2 => Self::Cooler,
+            3 => Self::Warmer,
+            4 => Self::Lighter,
+            5 => Self::Darker,
+            6 => Self::Custom,
+            _ => Self::MatchHead,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "match" | "match_head" | "head" => Some(Self::MatchHead),
+            "original" | "vam" | "off" | "none" => Some(Self::Original),
+            "cooler" | "cool" | "olive" => Some(Self::Cooler),
+            "warmer" | "warm" | "tan" => Some(Self::Warmer),
+            "lighter" | "light" | "brighter" => Some(Self::Lighter),
+            "darker" | "dark" => Some(Self::Darker),
+            "custom" | "sliders" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        if self == Self::Custom {
+            Self::MatchHead
+        } else {
+            Self::from_u8((self as u8 + 1) % 6)
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MatchHead => "Auto (Match Head)",
+            Self::Original => "Original VaM",
+            Self::Cooler => "Cooler / Olive",
+            Self::Warmer => "Warmer / Tan",
+            Self::Lighter => "Lighter",
+            Self::Darker => "Darker",
+            Self::Custom => "Custom (Sliders)",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::MatchHead => "auto",
+            Self::Original => "original",
+            Self::Cooler => "cooler",
+            Self::Warmer => "warmer",
+            Self::Lighter => "lighter",
+            Self::Darker => "darker",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// `(saturation_scale, [gain_r, gain_g, gain_b])` applied in linear RGB after sRGB decode.
+    /// `MatchHead` bakes `bobinson`'s exact `beta.32` (`borrow=true`) `[SKIN_TONE_MATCH]` for Lucia
+    /// (`luma=0.93, r=0.65, g=0.78, b=0.73, rough=0.60` -> `scale = 0.93/0.82`, gains `[0.737, 0.885, 0.828]`).
+    #[inline]
+    pub fn linear_params(self) -> (f32, [f32; 3]) {
+        match self {
+            Self::MatchHead => (0.82, [0.737, 0.885, 0.828]),
+            Self::Original => (1.00, [1.00, 1.00, 1.00]),
+            Self::Cooler => (0.78, [0.68, 0.87, 0.89]),
+            Self::Warmer => (0.88, [0.82, 0.87, 0.74]),
+            Self::Lighter => (0.82, [0.83, 0.99, 0.93]),
+            Self::Darker => (0.82, [0.63, 0.75, 0.70]),
+            Self::Custom => {
+                let t = current_skin_tune();
+                let scale = t.luma / 0.82;
+                (0.82, [t.r * scale, t.g * scale, t.b * scale])
+            }
+        }
+    }
+}
+
+/// Live in-game Skin Tone Tuner slider values (lock-free atomics, zero TLS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinTune {
+    pub luma: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub rough: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinTuneField {
+    Luma,
+    R,
+    G,
+    B,
+    Rough,
+}
+
+pub const SKIN_TUNE_DEFAULT_LUMA: f32 = 0.93;
+pub const SKIN_TUNE_DEFAULT_R: f32 = 0.65;
+pub const SKIN_TUNE_DEFAULT_G: f32 = 0.78;
+pub const SKIN_TUNE_DEFAULT_B: f32 = 0.73;
+pub const SKIN_TUNE_DEFAULT_ROUGH: f32 = 0.60;
+
+static SKIN_TUNE_LUMA: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_LUMA.to_bits());
+static SKIN_TUNE_R: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_R.to_bits());
+static SKIN_TUNE_G: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_G.to_bits());
+static SKIN_TUNE_B: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_B.to_bits());
+static SKIN_TUNE_ROUGH: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SKIN_TUNE_DEFAULT_ROUGH.to_bits());
+
+pub fn current_skin_tune() -> SkinTune {
+    use core::sync::atomic::Ordering::Relaxed;
+    SkinTune {
+        luma: f32::from_bits(SKIN_TUNE_LUMA.load(Relaxed)),
+        r: f32::from_bits(SKIN_TUNE_R.load(Relaxed)),
+        g: f32::from_bits(SKIN_TUNE_G.load(Relaxed)),
+        b: f32::from_bits(SKIN_TUNE_B.load(Relaxed)),
+        rough: f32::from_bits(SKIN_TUNE_ROUGH.load(Relaxed)),
+    }
+}
+
+pub fn clamp_skin_tune_field(field: SkinTuneField, val: f32) -> f32 {
+    let v = if val.is_finite() { val } else { 0.82 };
+    match field {
+        SkinTuneField::Luma => v.clamp(0.40, 1.50),
+        SkinTuneField::R | SkinTuneField::G | SkinTuneField::B => v.clamp(0.30, 1.40),
+        SkinTuneField::Rough => v.clamp(0.50, 1.00),
+    }
+}
+
+pub fn sync_skin_tune_from_preset(preset: SkinTonePreset) {
+    if preset == SkinTonePreset::Custom {
+        return;
+    }
+    let (luma, r, g, b) = if preset == SkinTonePreset::MatchHead {
+        (
+            SKIN_TUNE_DEFAULT_LUMA,
+            SKIN_TUNE_DEFAULT_R,
+            SKIN_TUNE_DEFAULT_G,
+            SKIN_TUNE_DEFAULT_B,
+        )
+    } else if preset == SkinTonePreset::Original {
+        (0.82, 1.00, 1.00, 1.00)
+    } else {
+        let (_, [pr, pg, pb]) = preset.linear_params();
+        let l = SKIN_TUNE_DEFAULT_LUMA;
+        let inv_scale = 0.82 / l;
+        (l, pr * inv_scale, pg * inv_scale, pb * inv_scale)
+    };
+    use core::sync::atomic::Ordering::Relaxed;
+    SKIN_TUNE_LUMA.store(clamp_skin_tune_field(SkinTuneField::Luma, luma).to_bits(), Relaxed);
+    SKIN_TUNE_R.store(clamp_skin_tune_field(SkinTuneField::R, r).to_bits(), Relaxed);
+    SKIN_TUNE_G.store(clamp_skin_tune_field(SkinTuneField::G, g).to_bits(), Relaxed);
+    SKIN_TUNE_B.store(clamp_skin_tune_field(SkinTuneField::B, b).to_bits(), Relaxed);
+}
+
+pub static SKIN_TONE_PRESET: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(SkinTonePreset::MatchHead as u8);
+
+pub fn current_skin_tone() -> SkinTonePreset {
+    SkinTonePreset::from_u8(SKIN_TONE_PRESET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_skin_tone_preset(preset: SkinTonePreset) {
+    SKIN_TONE_PRESET.store(preset as u8, core::sync::atomic::Ordering::Relaxed);
+    sync_skin_tune_from_preset(preset);
+}
+
+/// GTA V / FiveM-style UV-space neck-collar feathering & rim-gutter bleed for custom body packs:
+/// 1. Identifies the open upper-neck rim of `asset` and computes a smoothstep collar proximity
+///    weight `t in [0, 1]` over the top ~3.8 cm below the neck rim.
+/// 2. Smoothly feathers diffuse texels inside collar-band triangles toward the smooth collar-ring
+///    average RGB (`alpha = 0.65 * t`), erasing baked AO/freckle discontinuities right at the seam.
+/// 3. Dilates rim texels 4 pixels outward ONLY into untouched outside-UV-island gutter texels so
+///    GPU bilinear filtering and mipmaps NEVER pull dark background/adjacent-island pixels onto
+///    the neck seam!
+///
+/// Runs on `raw_diffuse_srgb` before sRGB decode & skin-tone tint so every preset and live slider
+/// adjustment inherits the feathered neck transition automatically.
+pub(crate) fn feather_neck_collar_diffuse_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16
+        || h < 16
+        || rgba.len() != w * h * 4
+        || asset.positions.len() < 12
+        || asset.positions.len() != asset.uvs.len()
+        || asset.indices.len() < 9
+    {
+        return (0, 0);
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in &asset.positions {
+        for a in 0..3 {
+            if p[a].is_finite() {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    let span_y = hi[1] - lo[1];
+    let span_z = hi[2] - lo[2];
+    let (up_ax, h0, h1) = if span_y >= span_z { (1usize, 0usize, 2usize) } else { (2usize, 0usize, 1usize) };
+    let body_h = hi[up_ax] - lo[up_ax];
+    if !body_h.is_finite() || body_h < 0.3 {
+        return (0, 0);
+    }
+
+    // Find open boundary edges in the top 10% of the body mesh (using 1 mm quantized coords so
+    // UV-seam duplicates weld cleanly!).
+    let top_cut = hi[up_ax] - 0.10 * body_h;
+    let qpos = |p: [f32; 3]| -> [i32; 3] {
+        [
+            (p[0] * 1000.0) as i32,
+            (p[1] * 1000.0) as i32,
+            (p[2] * 1000.0) as i32,
+        ]
+    };
+    let mut edge_counts: BTreeMap<([i32; 3], [i32; 3]), u16> = BTreeMap::new();
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.positions.len() || i1 >= asset.positions.len() || i2 >= asset.positions.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (asset.positions[i0], asset.positions[i1], asset.positions[i2]);
+        if p0[up_ax] < top_cut && p1[up_ax] < top_cut && p2[up_ax] < top_cut {
+            continue;
+        }
+        let qs = [qpos(p0), qpos(p1), qpos(p2)];
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+            if qs[a] == qs[b] {
+                continue;
+            }
+            let key = if qs[a] < qs[b] { (qs[a], qs[b]) } else { (qs[b], qs[a]) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut rim_q: BTreeMap<[i32; 3], ()> = BTreeMap::new();
+    for ((qa, qb), cnt) in edge_counts {
+        if cnt == 1 {
+            rim_q.insert(qa, ());
+            rim_q.insert(qb, ());
+        }
+    }
+    if rim_q.is_empty() {
+        return (0, 0);
+    }
+
+    // Compute neck rim centroid and mean height from open boundary verts in the top 8%.
+    let rim_cut = hi[up_ax] - 0.08 * body_h;
+    let mut sum_h0 = 0.0f32;
+    let mut sum_h1 = 0.0f32;
+    let mut sum_up = 0.0f32;
+    let mut rim_cnt = 0usize;
+    for p in &asset.positions {
+        if p[up_ax] >= rim_cut && rim_q.contains_key(&qpos(*p)) {
+            sum_h0 += p[h0];
+            sum_h1 += p[h1];
+            sum_up += p[up_ax];
+            rim_cnt += 1;
+        }
+    }
+    if rim_cnt < 4 {
+        return (0, 0);
+    }
+    let cx = sum_h0 / rim_cnt as f32;
+    let cy = sum_h1 / rim_cnt as f32;
+    let neck_top = sum_up / rim_cnt as f32;
+    let scale = (body_h / 1.45).clamp(0.7, 1.3);
+    let band_h = 0.110 * scale;
+    let max_rad = 0.20 * scale;
+    let max_rad2 = max_rad * max_rad;
+
+    let mut vert_t = vec![0.0f32; asset.positions.len()];
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut sample_n = 0usize;
+    for (vi, &p) in asset.positions.iter().enumerate() {
+        let z = p[up_ax];
+        if z < neck_top - band_h {
+            continue;
+        }
+        let dx = p[h0] - cx;
+        let dy = p[h1] - cy;
+        if dx * dx + dy * dy > max_rad2 {
+            continue;
+        }
+        let u_raw = ((z - (neck_top - band_h)) / band_h).clamp(0.0, 1.0);
+        let t = u_raw * u_raw * (3.0 - 2.0 * u_raw);
+        vert_t[vi] = t;
+        if t >= 0.80 {
+            let uv = asset.uvs[vi];
+            let tx = ((tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32) + 0.5) as usize;
+            let ty = ((tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32) + 0.5) as usize;
+            let off = (ty.min(h - 1) * w + tx.min(w - 1)) * 4;
+            r_sum += rgba[off] as f64;
+            g_sum += rgba[off + 1] as f64;
+            b_sum += rgba[off + 2] as f64;
+            sample_n += 1;
+        }
+    }
+    if sample_n < 4 {
+        return (0, 0);
+    }
+    let mean_rgb = [
+        (r_sum / sample_n as f64) as f32,
+        (g_sum / sample_n as f64) as f32,
+        (b_sum / sample_n as f64) as f32,
+    ];
+
+    // Collect collar triangles and compute their tight UV bounding box (with 6 px margin).
+    let mut collar_tris: Vec<([f32; 2], [f32; 2], [f32; 2], [f32; 3])> = Vec::new();
+    let mut bx0 = w;
+    let mut by0 = h;
+    let mut bx1 = 0usize;
+    let mut by1 = 0usize;
+    let uv_to_px = |uv: [f32; 2]| -> [f32; 2] {
+        [
+            tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32,
+            tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32,
+        ]
+    };
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_t.len() || i1 >= vert_t.len() || i2 >= vert_t.len() {
+            continue;
+        }
+        let ts = [vert_t[i0], vert_t[i1], vert_t[i2]];
+        if ts[0] <= 0.01 && ts[1] <= 0.01 && ts[2] <= 0.01 {
+            continue;
+        }
+        let p0 = uv_to_px(asset.uvs[i0]);
+        let p1 = uv_to_px(asset.uvs[i1]);
+        let p2 = uv_to_px(asset.uvs[i2]);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        // Skip UV-wrap-spanning degenerate triangles.
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        bx0 = bx0.min((min_x as usize).saturating_sub(6));
+        by0 = by0.min((min_y as usize).saturating_sub(6));
+        bx1 = bx1.max(((max_x as usize) + 7).min(w));
+        by1 = by1.max(((max_y as usize) + 7).min(h));
+        collar_tris.push((p0, p1, p2, ts));
+    }
+    if collar_tris.is_empty() || bx1 <= bx0 || by1 <= by0 {
+        return (0, 0);
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    // Track texels inside ANY mesh triangle overlapping the collar UV bbox so 4 px rim dilation
+    // ONLY writes into untouched outside-island gutter pixels (never overwrites body skin!).
+    let mut occupied = vec![0u8; bw * bh];
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.uvs.len() || i1 >= asset.uvs.len() || i2 >= asset.uvs.len() {
+            continue;
+        }
+        let p0 = uv_to_px(asset.uvs[i0]);
+        let p1 = uv_to_px(asset.uvs[i1]);
+        let p2 = uv_to_px(asset.uvs[i2]);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        if (max_x as usize) < bx0 || (min_x as usize) >= bx1 || (max_y as usize) < by0 || (min_y as usize) >= by1 {
+            continue;
+        }
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (min_x.max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((max_x as usize) + 1).min(bx1);
+        let y0 = (min_y.max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((max_y as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    occupied[(py - by0) * bw + (px - bx0)] = 1;
+                }
+            }
+        }
+    }
+
+    // Feather collar texels smoothly toward `mean_rgb` and mark rim texels (`t >= 0.80`) for bleed.
+    let mut feathered = 0usize;
+    let mut rim_texels: Vec<(usize, usize, [u8; 3])> = Vec::new();
+    let mut visited = vec![0u8; bw * bh];
+    for (p0, p1, p2, ts) in collar_tris {
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((p0[0].max(p1[0]).max(p2[0]) as usize) + 1).min(bx1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((p0[1].max(p1[1]).max(p2[1]) as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if visited[bidx] != 0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    visited[bidx] = 1;
+                    let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
+                    let alpha = 0.85 * t;
+                    // Subtle +2..3% warm-neutral collar-rim luminance lift tapering smoothly to
+                    // 1.0 over the 11 cm band so the VaM collar bridges cleanly into Lucia's
+                    // smooth retail neck without an overly bright band!
+                    let lift = [1.0 + 0.02 * t, 1.0 + 0.025 * t, 1.0 + 0.03 * t];
+                    let off = (py * w + px) * 4;
+                    if alpha > 0.005 {
+                        for c in 0..3 {
+                            let cur = rgba[off + c] as f32;
+                            let target = (mean_rgb[c] * lift[c]).min(255.0);
+                            let blended = cur * (1.0 - alpha) + target * alpha;
+                            rgba[off + c] = (blended + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        feathered += 1;
+                    }
+                    if t >= 0.80 {
+                        rim_texels.push((px, py, [rgba[off], rgba[off + 1], rgba[off + 2]]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Dilate rim texels 4 pixels outward into untouched outside-island gutter pixels!
+    let mut bled = 0usize;
+    for (rx, ry, rgb) in rim_texels {
+        let y_lo = ry.saturating_sub(4).max(by0);
+        let y_hi = (ry + 5).min(by1);
+        let x_lo = rx.saturating_sub(4).max(bx0);
+        let x_hi = (rx + 5).min(bx1);
+        for py in y_lo..y_hi {
+            for px in x_lo..x_hi {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if occupied[bidx] == 0 {
+                    occupied[bidx] = 2;
+                    let off = (py * w + px) * 4;
+                    rgba[off] = rgb[0];
+                    rgba[off + 1] = rgb[1];
+                    rgba[off + 2] = rgb[2];
+                    rgba[off + 3] = 255;
+                    bled += 1;
+                }
+            }
+        }
+    }
+    (feathered, bled)
+}
+
+/// Feathers a specular/roughness or tangent-space normal RGBA8 map over the same 11 cm neck
+/// collar UV band (`target_override = Some([128, 128, 255])` for neutral normal, or `None` to
+/// blend toward the collar-ring average for specular/roughness) plus 4 px outside-island gutter
+/// bleed so there is no specular or normal highlight catch right along the neck seam!
+pub(crate) fn feather_neck_collar_aux_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    target_override: Option<[f32; 3]>,
+) -> (usize, usize) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16
+        || h < 16
+        || rgba.len() != w * h * 4
+        || asset.positions.len() < 12
+        || asset.positions.len() != asset.uvs.len()
+        || asset.indices.len() < 9
+    {
+        return (0, 0);
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in &asset.positions {
+        for a in 0..3 {
+            if p[a].is_finite() {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    let span_y = hi[1] - lo[1];
+    let span_z = hi[2] - lo[2];
+    let (up_ax, h0, h1) = if span_y >= span_z { (1usize, 0usize, 2usize) } else { (2usize, 0usize, 1usize) };
+    let body_h = hi[up_ax] - lo[up_ax];
+    if !body_h.is_finite() || body_h < 0.3 {
+        return (0, 0);
+    }
+    let top_cut = hi[up_ax] - 0.10 * body_h;
+    let qpos = |p: [f32; 3]| -> [i32; 3] {
+        [(p[0] * 1000.0) as i32, (p[1] * 1000.0) as i32, (p[2] * 1000.0) as i32]
+    };
+    let mut edge_counts: BTreeMap<([i32; 3], [i32; 3]), u16> = BTreeMap::new();
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.positions.len() || i1 >= asset.positions.len() || i2 >= asset.positions.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (asset.positions[i0], asset.positions[i1], asset.positions[i2]);
+        if p0[up_ax] < top_cut && p1[up_ax] < top_cut && p2[up_ax] < top_cut {
+            continue;
+        }
+        let qs = [qpos(p0), qpos(p1), qpos(p2)];
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+            if qs[a] == qs[b] {
+                continue;
+            }
+            let key = if qs[a] < qs[b] { (qs[a], qs[b]) } else { (qs[b], qs[a]) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut rim_q: BTreeMap<[i32; 3], ()> = BTreeMap::new();
+    for ((qa, qb), cnt) in edge_counts {
+        if cnt == 1 {
+            rim_q.insert(qa, ());
+            rim_q.insert(qb, ());
+        }
+    }
+    if rim_q.is_empty() {
+        return (0, 0);
+    }
+    let rim_cut = hi[up_ax] - 0.08 * body_h;
+    let (mut sum_h0, mut sum_h1, mut sum_up, mut rim_cnt) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+    for p in &asset.positions {
+        if p[up_ax] >= rim_cut && rim_q.contains_key(&qpos(*p)) {
+            sum_h0 += p[h0];
+            sum_h1 += p[h1];
+            sum_up += p[up_ax];
+            rim_cnt += 1;
+        }
+    }
+    if rim_cnt < 4 {
+        return (0, 0);
+    }
+    let cx = sum_h0 / rim_cnt as f32;
+    let cy = sum_h1 / rim_cnt as f32;
+    let neck_top = sum_up / rim_cnt as f32;
+    let scale = (body_h / 1.45).clamp(0.7, 1.3);
+    let band_h = 0.110 * scale;
+    let max_rad = 0.20 * scale;
+    let max_rad2 = max_rad * max_rad;
+
+    let mut vert_t = vec![0.0f32; asset.positions.len()];
+    let (mut r_sum, mut g_sum, mut b_sum, mut sample_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for (vi, &p) in asset.positions.iter().enumerate() {
+        let z = p[up_ax];
+        if z < neck_top - band_h {
+            continue;
+        }
+        let dx = p[h0] - cx;
+        let dy = p[h1] - cy;
+        if dx * dx + dy * dy > max_rad2 {
+            continue;
+        }
+        let u_raw = ((z - (neck_top - band_h)) / band_h).clamp(0.0, 1.0);
+        let t = u_raw * u_raw * (3.0 - 2.0 * u_raw);
+        vert_t[vi] = t;
+        if t >= 0.80 {
+            let uv = asset.uvs[vi];
+            let tx = ((tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32) + 0.5) as usize;
+            let ty = ((tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32) + 0.5) as usize;
+            let off = (ty.min(h - 1) * w + tx.min(w - 1)) * 4;
+            r_sum += rgba[off] as f64;
+            g_sum += rgba[off + 1] as f64;
+            b_sum += rgba[off + 2] as f64;
+            sample_n += 1;
+        }
+    }
+    let target_rgb = match target_override {
+        Some(rgb) => rgb,
+        None => {
+            if sample_n < 4 {
+                return (0, 0);
+            }
+            [
+                (r_sum / sample_n as f64) as f32,
+                (g_sum / sample_n as f64) as f32,
+                (b_sum / sample_n as f64) as f32,
+            ]
+        }
+    };
+
+    let mut collar_tris: Vec<([f32; 2], [f32; 2], [f32; 2], [f32; 3])> = Vec::new();
+    let (mut bx0, mut by0, mut bx1, mut by1) = (w, h, 0usize, 0usize);
+    let uv_to_px = |uv: [f32; 2]| -> [f32; 2] {
+        [
+            tex_atlas::wrap_uv_01(uv[0]) * (w - 1) as f32,
+            tex_atlas::wrap_uv_01(uv[1]) * (h - 1) as f32,
+        ]
+    };
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_t.len() || i1 >= vert_t.len() || i2 >= vert_t.len() {
+            continue;
+        }
+        let ts = [vert_t[i0], vert_t[i1], vert_t[i2]];
+        if ts[0] <= 0.01 && ts[1] <= 0.01 && ts[2] <= 0.01 {
+            continue;
+        }
+        let (p0, p1, p2) = (uv_to_px(asset.uvs[i0]), uv_to_px(asset.uvs[i1]), uv_to_px(asset.uvs[i2]));
+        let (min_x, max_x) = (p0[0].min(p1[0]).min(p2[0]), p0[0].max(p1[0]).max(p2[0]));
+        let (min_y, max_y) = (p0[1].min(p1[1]).min(p2[1]), p0[1].max(p1[1]).max(p2[1]));
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        bx0 = bx0.min((min_x as usize).saturating_sub(6));
+        by0 = by0.min((min_y as usize).saturating_sub(6));
+        bx1 = bx1.max(((max_x as usize) + 7).min(w));
+        by1 = by1.max(((max_y as usize) + 7).min(h));
+        collar_tris.push((p0, p1, p2, ts));
+    }
+    if collar_tris.is_empty() || bx1 <= bx0 || by1 <= by0 {
+        return (0, 0);
+    }
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let mut occupied = vec![0u8; bw * bh];
+    for tri in asset.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= asset.uvs.len() || i1 >= asset.uvs.len() || i2 >= asset.uvs.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (uv_to_px(asset.uvs[i0]), uv_to_px(asset.uvs[i1]), uv_to_px(asset.uvs[i2]));
+        let (min_x, max_x) = (p0[0].min(p1[0]).min(p2[0]), p0[0].max(p1[0]).max(p2[0]));
+        let (min_y, max_y) = (p0[1].min(p1[1]).min(p2[1]), p0[1].max(p1[1]).max(p2[1]));
+        if (max_x - min_x) > (w as f32) * 0.25 || (max_y - min_y) > (h as f32) * 0.25 {
+            continue;
+        }
+        if (max_x as usize) < bx0 || (min_x as usize) >= bx1 || (max_y as usize) < by0 || (min_y as usize) >= by1 {
+            continue;
+        }
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (min_x.max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((max_x as usize) + 1).min(bx1);
+        let y0 = (min_y.max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((max_y as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    occupied[(py - by0) * bw + (px - bx0)] = 1;
+                }
+            }
+        }
+    }
+    let mut feathered = 0usize;
+    let mut rim_texels: Vec<(usize, usize, [u8; 3])> = Vec::new();
+    let mut visited = vec![0u8; bw * bh];
+    for (p0, p1, p2, ts) in collar_tris {
+        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+        if denom.abs() < 1e-4 {
+            continue;
+        }
+        let inv_d = 1.0 / denom;
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).max(bx0 as f32) as usize).min(bx1 - 1);
+        let x1 = ((p0[0].max(p1[0]).max(p2[0]) as usize) + 1).min(bx1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).max(by0 as f32) as usize).min(by1 - 1);
+        let y1 = ((p0[1].max(p1[1]).max(p2[1]) as usize) + 1).min(by1);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if visited[bidx] != 0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let w0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                let w1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                    visited[bidx] = 1;
+                    let t = (w0.max(0.0) * ts[0] + w1.max(0.0) * ts[1] + w2.max(0.0) * ts[2]).clamp(0.0, 1.0);
+                    let alpha = 0.85 * t;
+                    let off = (py * w + px) * 4;
+                    if alpha > 0.005 {
+                        for c in 0..3 {
+                            let cur = rgba[off + c] as f32;
+                            let blended = cur * (1.0 - alpha) + target_rgb[c] * alpha;
+                            rgba[off + c] = (blended + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        feathered += 1;
+                    }
+                    if t >= 0.80 {
+                        rim_texels.push((px, py, [rgba[off], rgba[off + 1], rgba[off + 2]]));
+                    }
+                }
+            }
+        }
+    }
+    let mut bled = 0usize;
+    for (rx, ry, rgb) in rim_texels {
+        let y_lo = ry.saturating_sub(4).max(by0);
+        let y_hi = (ry + 5).min(by1);
+        let x_lo = rx.saturating_sub(4).max(bx0);
+        let x_hi = (rx + 5).min(bx1);
+        for py in y_lo..y_hi {
+            for px in x_lo..x_hi {
+                let bidx = (py - by0) * bw + (px - bx0);
+                if occupied[bidx] == 0 {
+                    occupied[bidx] = 2;
+                    let off = (py * w + px) * 4;
+                    rgba[off] = rgb[0];
+                    rgba[off + 1] = rgb[1];
+                    rgba[off + 2] = rgb[2];
+                    rgba[off + 3] = 255;
+                    bled += 1;
+                }
+            }
+        }
+    }
+    (feathered, bled)
+}
+
+/// Feathers the external spec/roughness map over the 11 cm neck collar band toward the collar-ring
+/// average so there is no specular highlight catch right along the neck seam.
+pub(crate) fn feather_neck_collar_spec_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    feather_neck_collar_aux_uv(asset, width, height, rgba, None)
+}
+
+/// Feathers a tangent-space normal map over the 11 cm neck collar band toward neutral `[128, 128, 255]`.
+#[allow(dead_code)]
+pub(crate) fn feather_neck_collar_normal_uv(
+    asset: &GlbAsset,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> (usize, usize) {
+    feather_neck_collar_aux_uv(asset, width, height, rgba, Some([128.0, 128.0, 255.0]))
+}
+
+/// Applies the selected [`SkinTonePreset`] in-place to linear RGBA8 pixel bytes (leaving alpha
+/// untouched), preserving all freckles, pores, and microdetail while matching retail head tone.
+pub(crate) fn apply_skin_tone_to_linear_rgba(rgba: &mut [u8], preset: SkinTonePreset) {
+    if preset == SkinTonePreset::Original {
+        return;
+    }
+    let (sat, [gr, gg, gb]) = preset.linear_params();
+    for px in rgba.chunks_exact_mut(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let sr = (lum + (r - lum) * sat) * gr;
+        let sg = (lum + (g - lum) * sat) * gg;
+        let sb = (lum + (b - lum) * sat) * gb;
+        px[0] = (sr + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (sg + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (sb + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Calibrates a VaM external specular/roughness map for RAGE9's `ped_skin` PBR shader using
+/// the target roughness `rough` (`0.50..=1.00`, default `0.86` = velvety matte matching Lucia's
+/// retail head):
+/// - `R` = specular F0 / intensity (low dielectric skin: `24..64`)
+/// - `G` = **PBR Roughness** (**HIGH = MATTE**, low = wet baby-oil mirror! Centered on `rough * 255`
+///   with subtle VaM micro-variation preserved!)
+/// - `B` = micro-AO (`>= 200` so it never darkens skin).
+pub(crate) fn calibrate_ped_skin_spec_rgba_with_rough(rgba: &mut [u8], rough: f32) {
+    let rough = rough.clamp(0.50, 1.00);
+    let target_g = (rough * 255.0).clamp(128.0, 252.0);
+    let lo_g = (target_g - 24.0).max(115.0);
+    let hi_g = (target_g + 24.0).min(252.0);
+    for px in rgba.chunks_exact_mut(4) {
+        let r = (px[0] as f32) * 0.35;
+        let g = target_g + ((px[1] as f32) - 128.0) * 0.18;
+        px[0] = (r + 0.5).clamp(24.0, 64.0) as u8;
+        px[1] = (g + 0.5).clamp(lo_g, hi_g) as u8;
+        px[2] = px[2].max(200);
+    }
+}
+
+pub(crate) fn calibrate_ped_skin_spec_rgba(rgba: &mut [u8]) {
+    calibrate_ped_skin_spec_rgba_with_rough(rgba, current_skin_tune().rough);
+}
+
+/// Decodes sRGB RGBA8 pixel bytes in-place to linear RGBA8 (leaving alpha untouched).
+pub(crate) fn decode_srgb_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = srgb_to_linear_u8(px[0]);
+        px[1] = srgb_to_linear_u8(px[1]);
+        px[2] = srgb_to_linear_u8(px[2]);
+    }
+}
 
 /// sRGB-encoded 8-bit value to linear 8-bit (exact piecewise sRGB curve).
 pub(crate) fn srgb_to_linear_u8(v: u8) -> u8 {
@@ -4661,13 +9385,138 @@ fn powf_approx(x: f32, p: f32) -> f32 {
     ef * f32::from_bits(((yi + 127) as u32) << 23)
 }
 
-/// Body-pack texture A/B toggles (menu, default off). Bumping [`TEX_DEBUG_GEN`] rebinds.
-pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Body-pack texture toggles (menu): `DEBUG_NO_OVERLAYS` defaults **true** so RAGE9's `ped_skin`
+/// overlay/cavity/mask slots (`HASH_ZERO_OVERLAYS`) receive neutral mid-grey `[128,128,128,255]`
+/// instead of `[0,0,0,0]` (eliminating dark blotchy patches while keeping `HASH_DETAIL_BUMP` flat).
+pub static DEBUG_NO_OVERLAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static DEBUG_NO_PACK_SPEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Layer 1: binds a seamless 256x256 organic skin micro-pore normal map to `HASH_DETAIL_BUMP`
+/// (`0x0CD27763`) instead of flat normal (ON by default, live GPU rebind).
+pub static SKIN_MICRO_PORES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static TEX_DEBUG_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
 const HASH_BUMP_TEX: u32 = 0xD7C3_8241;
 const HASH_SPEC_TEX: u32 = 0xC1C0_1CC4;
+
+pub fn set_skin_micro_pores(on: bool) {
+    use core::sync::atomic::Ordering::Relaxed;
+    SKIN_MICRO_PORES.store(on, Relaxed);
+    TEX_DEBUG_GEN.fetch_add(1, Relaxed);
+}
+
+/// Deterministic 2D integer hash -> `[0.0, 1.0)` for seamless periodic noise (no_std).
+#[inline]
+fn pore_hash01(ix: u32, iy: u32, salt: u32) -> f32 {
+    let mut h = ix
+        .wrapping_mul(0x27D4_EB2D)
+        .wrapping_add(iy.wrapping_mul(0x1656_67B1))
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+/// Seamless periodic 2D bilinear value noise with integer period `period` (in cells).
+#[inline]
+fn periodic_value_noise(u: f32, v: f32, period: u32, salt: u32) -> f32 {
+    let fx = u * period as f32;
+    let fy = v * period as f32;
+    let x0 = (fx as u32) % period;
+    let y0 = (fy as u32) % period;
+    let x1 = (x0 + 1) % period;
+    let y1 = (y0 + 1) % period;
+    let tx = fx - (fx as u32) as f32;
+    let ty = fy - (fy as u32) as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let c00 = pore_hash01(x0, y0, salt);
+    let c10 = pore_hash01(x1, y0, salt);
+    let c01 = pore_hash01(x0, y1, salt);
+    let c11 = pore_hash01(x1, y1, salt);
+    let a = c00 + (c10 - c00) * sx;
+    let b = c01 + (c11 - c01) * sx;
+    a + (b - a) * sy
+}
+
+/// Seamless periodic Voronoi F1 distance squared for organic skin micro-pores (`period` cells).
+#[inline]
+fn periodic_voronoi_pore(u: f32, v: f32, period: u32, salt: u32) -> f32 {
+    let fx = u * period as f32;
+    let fy = v * period as f32;
+    let ix = (fx as i32).rem_euclid(period as i32);
+    let iy = (fy as i32).rem_euclid(period as i32);
+    let lx = fx - (fx as i32) as f32;
+    let ly = fy - (fy as i32) as f32;
+    let mut min_d2 = 4.0f32;
+    for oy in -1i32..=1 {
+        for ox in -1i32..=1 {
+            let cx = (ix + ox).rem_euclid(period as i32) as u32;
+            let cy = (iy + oy).rem_euclid(period as i32) as u32;
+            let jx = 0.16 + 0.68 * pore_hash01(cx, cy, salt);
+            let jy = 0.16 + 0.68 * pore_hash01(cx, cy, salt ^ 0x5A5A);
+            let dx = (ox as f32 + jx) - lx;
+            let dy = (oy as f32 + jy) - ly;
+            let d2 = dx * dx + dy * dy;
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+    }
+    // Smooth circular pore dimple near feature center (r < 0.36 cell), flat outside.
+    let t = (min_d2 / (0.36 * 0.36)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    -(1.0 - smooth)
+}
+
+/// Generates a deterministic, 100% seamlessly tileable `size x size` organic skin micro-pore
+/// tangent-space normal map (`RGBA8`, subtle realistic relief around `(128, 128, 255, 128)`)
+/// for RAGE9's `HASH_DETAIL_BUMP` (`0x0CD27763`).
+pub(crate) fn build_skin_micro_pores_normal_rgba8(size: u32) -> Vec<u8> {
+    let n = size.max(16) as usize;
+    let mut h = vec![0.0f32; n * n];
+    let inv = 1.0 / n as f32;
+    for y in 0..n {
+        let v = y as f32 * inv;
+        for x in 0..n {
+            let u = x as f32 * inv;
+            // Multi-scale organic skin micro-relief:
+            // - Primary pores (~32 cells across tile)
+            // - Secondary fine pores (~48 cells across tile)
+            // - Fine epidermis micro-grain (~64 & ~96 cells)
+            let p1 = periodic_voronoi_pore(u, v, 32, 11) * 0.55;
+            let p2 = periodic_voronoi_pore(u, v, 48, 29) * 0.25;
+            let g1 = (periodic_value_noise(u, v, 64, 53) - 0.5) * 0.30;
+            let g2 = (periodic_value_noise(u, v, 96, 89) - 0.5) * 0.16;
+            h[y * n + x] = p1 + p2 + g1 + g2;
+        }
+    }
+    let mut out = vec![0u8; n * n * 4];
+    // Subtle realistic skin pore slope (matches Lucia's retail neck finish, never orange-peel).
+    const STRENGTH: f32 = 0.26;
+    for y in 0..n {
+        let ym = (y + n - 1) % n;
+        let yp = (y + 1) % n;
+        for x in 0..n {
+            let xm = (x + n - 1) % n;
+            let xp = (x + 1) % n;
+            let dhdx = (h[y * n + xp] - h[y * n + xm]) * 0.5 * STRENGTH;
+            let dhdy = (h[yp * n + x] - h[ym * n + x]) * 0.5 * STRENGTH;
+            let nx = -dhdx;
+            let ny = -dhdy;
+            let nz = 1.0f32;
+            let inv_l = 1.0 / crate::fallback_raster::sqrt_f32(nx * nx + ny * ny + nz * nz);
+            let o = (y * n + x) * 4;
+            out[o] = ((nx * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 1] = ((ny * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 2] = ((nz * inv_l * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 3] = 128;
+        }
+    }
+    out
+}
 
 /// Sets one of the texture A/B toggles and makes active packs rebind.
 pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
@@ -4679,6 +9528,47 @@ pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
         DEBUG_NO_PACK_SPEC.store(v, Relaxed);
     }
     TEX_DEBUG_GEN.fetch_add(1, Relaxed);
+}
+
+/// Zero-syscall per-frame refresh of cloned-drawable host `alt_list` heads (`*(entry + 0x50)`).
+/// Runs unthrottled every frame before the 100 ms upkeep gate so double-buffered / rotating
+/// `CPedRenderData` list heads are captured atomically into `ped_tex::ALT_LIST_BANKS` without
+/// ever flickering back to the vanilla mesh for a frame.
+fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
+    if !swap.used_ped_tex_hooks || swap.cloned_drws.is_empty() || !plausible(dh) {
+        return;
+    }
+    ped_tex::begin_alt_snapshot();
+    for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+        let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
+        let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+            .min(MAX_PED_COMPS);
+        if plausible(ep) {
+            for &h in &swap.hosts {
+                if h < cc {
+                    let head = unsafe {
+                        core::ptr::read_unaligned(
+                            (ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST)
+                                as *const usize,
+                        )
+                    };
+                    if plausible(head) {
+                        let _ = ped_tex::note_alt_list(head, h);
+                    }
+                }
+            }
+        }
+    }
+    let hit = ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
+    let drw_hits = ped_tex::DRW_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
+    if (!swap.clone_verified_logged && drw_hits > 0) || (hit & !swap.alt_logged != 0) {
+        swap.clone_verified_logged = swap.clone_verified_logged || drw_hits > 0;
+        swap.alt_logged |= hit;
+        let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
+        viper::log!(
+            "body_packs: cloned drawable render verified (drw_hits={drw_hits}, alt_suppressed_comps={comps:?})"
+        );
+    }
 }
 
 fn tick_swap_textures(
@@ -4701,6 +9591,7 @@ fn tick_swap_textures(
         if !active_diff_rt.is_ready(g)
             || loaded.tex_bump.is_some_and(|t| !t.is_ready(g))
             || loaded.tex_spec.is_some_and(|t| !t.is_ready(g))
+            || loaded.tex_detail_pores.is_some_and(|t| !t.is_ready(g))
             || loaded.tex_neutral.iter().flatten().any(|t| !t.is_ready(g))
         {
             return;
@@ -4716,6 +9607,7 @@ fn tick_swap_textures(
                 .tex_bump
                 .into_iter()
                 .chain(loaded.tex_spec)
+                .chain(loaded.tex_detail_pores)
                 .chain(loaded.tex_neutral.into_iter().flatten())
             {
                 if let Some(d) = t.dict(g) {
@@ -4728,16 +9620,25 @@ fn tick_swap_textures(
         let n_detail = aux(loaded.tex_neutral[0]);
         let n_bump = aux(loaded.tex_neutral[1]);
         let n_zero = aux(loaded.tex_neutral[2]);
+        let detail_bump = if !want_debug_uv && SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) {
+            aux(loaded.tex_detail_pores).or(n_bump)
+        } else {
+            n_bump
+        };
         let bump_ptr = if want_debug_uv { n_bump } else { aux(loaded.tex_bump) };
         let no_spec = DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed);
         let no_overlays = DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed);
         let spec_ptr = if want_debug_uv || no_spec { n_zero } else { aux(loaded.tex_spec) };
 
         let sgs = swap.host_sgs.clone();
+    if sgs.is_empty() {
+        swap.tex_bound = true;
+        return;
+    }
         let mut total = 0usize;
         for sg in sgs {
             total += bind_all_pack_textures_on_sg(
-                swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
+                swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, detail_bump, n_zero,
             );
             if AB_SKIN_MAPS_FROM_HEAD.load(core::sync::atomic::Ordering::Relaxed) {
                 if let Some(hsg) = retail_head_sg(swap) {
@@ -4749,10 +9650,16 @@ fn tick_swap_textures(
                 }
             }
             if no_overlays {
-                // A/B: every other texture slot of the shader (game overlays the known lists
-                // don't name) gets the flat grey neutral too.
+                // Neutralise any remaining unknown overlay slots with flat mid-grey `[128,128,128,255]`,
+                // preserving core PBR slots AND flat `HASH_DETAIL_BUMP` (`0cd27763`).
                 if let Some(p) = n_detail {
-                    let keep = [HASH_DIFFUSE_TEX, HASH_BUMP_TEX, HASH_SPEC_TEX, HASH_ALT_DIFFUSE];
+                    let keep = [
+                        HASH_DIFFUSE_TEX,
+                        HASH_BUMP_TEX,
+                        HASH_SPEC_TEX,
+                        HASH_ALT_DIFFUSE,
+                        HASH_DETAIL_BUMP,
+                    ];
                     let others: Vec<u32> = collect_sg_texture_hashes(sg).into_iter().filter(|h| !keep.contains(h)).collect();
                     total += bind_shader_group_texture_hashes(sg, &others, p, &mut swap.tex_backup);
                 }
@@ -4776,7 +9683,30 @@ fn tick_swap_textures(
                 loaded.folder_name,
                 swap.used_ped_tex_hooks,
             );
+            if let Some(sg) = swap.host_sgs.first().copied() {
+            let params = crate::shader_dump::shader_scalar_params(sg);
+            let fmt_p = |h: u32| -> String {
+                params
+                    .iter()
+                    .find(|(ph, _)| *ph == h)
+                    .map(|(_, v)| crate::shader_dump::format_floats(v))
+                    .unwrap_or_else(|| String::from("n/a"))
+            };
+            let dirt_uv = fmt_p(0xDC50_E20B); // dirtuvscale
+            let max_wet = fmt_p(joaat_lower("maxwetness"));
+            let lyr0 = fmt_p(joaat_lower("lyr0detailsettings"));
+            viper::log!(
+                "body_packs: layer1: detail_bump={} (pores={}) dirtuvscale=[{}] maxwetness=[{}] lyr0detail=[{}] own_mat_cbuffer=true",
+                if SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) { "micro_pores_256" } else { "flat" },
+                SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+                dirt_uv,
+                max_wet,
+                lyr0,
+            );
+        }
+        if !swap.was_fast_cache_hit {
             log_shading_comparison(swap);
+        }
         }
         return;
     }
@@ -4790,6 +9720,7 @@ fn tick_swap_textures(
     if !plausible(dh) {
         return;
     }
+    refresh_swap_alt_lists_fast(swap, dh);
     let skin_sig: Vec<(usize, [u64; 3])> = crate::live_ptrs::render_data_ptrs(dh)
         .iter()
         .map(|&r| (r, unsafe { [core::ptr::read_unaligned((r + 0xA8) as *const u64), core::ptr::read_unaligned((r + 0xB0) as *const u64), core::ptr::read_unaligned((r + 0xB8) as *const u64)] }))
@@ -4811,7 +9742,7 @@ fn tick_swap_textures(
     };
     // Compare-before-write verify live RAGE9 GPU skinning remap (`*(rd+0xA8)` + `*(rd+0xB0)`):
     // 0 writes when intact; immediately re-syncs + flushes `a8` if RAGE9 rebuilds the remap!
-    let trusted = skin_sig == swap.skin_sync_sig && now_ms.saturating_sub(swap.skin_check_ms) < 2000;
+    let trusted = skin_sig == swap.skin_sync_sig && now_ms.saturating_sub(swap.skin_check_ms) < 10_000;
     if skin_sync_due {
         if !trusted {
             swap.skin_check_ms = now_ms;
@@ -4821,6 +9752,7 @@ fn tick_swap_textures(
         swap.skin_sync_wrote = false;
     }
     crate::avatar_swap::SKIN_TRUST.store(skin_sync_due && trusted, core::sync::atomic::Ordering::Relaxed);
+    let mut any_skin_rebuilt = false;
     if skin_sync_due && swap.is_same_render_data(dh) && !swap.gpu_skin_specs.is_empty() {
         let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
         for rdp in crate::live_ptrs::render_data_ptrs(dh) {
@@ -4831,6 +9763,7 @@ fn tick_swap_textures(
                 &mut swap.gpu_skin_u32_backup,
                 &mut swap.gpu_skin_u16_backup,
             ) {
+                any_skin_rebuilt = true;
                 viper::log!("body_packs: the game rebuilt the character's skin tables (a piece was added); re-applying the pack's bones on the new ones");
             }
             let _ = unsafe {
@@ -4866,12 +9799,39 @@ fn tick_swap_textures(
         }
         if !remap_flush.is_empty() {
             swap.skin_sync_wrote = true;
-            let _ = sga_flush::flush_buffers(&remap_flush, "body_pack_remap_resync");
+            // Use native `sga::CreateBuffer` replacement (or in-place-only quiet refresh) — NEVER
+            // Layer 3 `gbuf_create_resource` (`remade=true`) on a game-owned `RD_SKIN_REMAP_BUF`!
+            for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+                let replaced = unsafe {
+                    install_native_skin_remap_buffer(
+                        dh,
+                        rdp,
+                        &mut swap.gpu_skin_u16_backup,
+                        &mut swap.saved_skin_remap_bufs,
+                    )
+                };
+                if let Some((orig_a8, new_a8, byte_len)) = replaced {
+                    viper::log!(
+                        "sga_flush[body_pack_remap_resync_native] rd={rdp:#x} orig={orig_a8:#x} -> new={new_a8:#x} len={byte_len}"
+                    );
+                } else {
+                    for &(buf, _) in &remap_flush {
+                        let _ = sga_flush::flush_buffer_quiet(buf, "body_pack_remap_resync");
+                    }
+                }
+            }
         }
     }
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
+    if any_skin_rebuilt {
+        // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries
+        // and defer the shader-group texture walk until the rebuild settles (prevents dereferencing
+        // freed/recycled `grcInstanceData` pointers at `game+0x4ee12b8`!).
+        swap.slot_cache = Default::default();
+        swap.last_walk_ms = now_ms;
+    }
     let t_a = viper_rt::sys::now_us();
-    if !walk_due {
+    if !walk_due || any_skin_rebuilt {
         if let Some(line) = swap.upkeep_perf.record(now_ms, t_a.saturating_sub(t_start), None) {
             viper::log!("body_packs: upkeep {line}");
         }
@@ -4892,7 +9852,7 @@ fn tick_swap_textures(
         if !plausible(ep) {
             continue;
         }
-        for &h in &swap.hosts {
+        for &h in &swap.vam_tex_hosts {
             if h >= cc {
                 continue;
             }
@@ -4916,25 +9876,27 @@ fn tick_swap_textures(
     let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
 
     for sg in live_sgs {
-        // Groups of the live entries: plain reads.
+        if !outfit_unchanged && !readable(sg, 0x20) {
+            continue;
+        }
+        // Groups of the live entries: plain reads (validated above during outfit transitions).
         let sh_arr = rdu(sg + nm::SG_SHADERS);
         let sh_cnt = (unsafe { core::ptr::read_unaligned((sg + nm::SG_COUNT) as *const u16) } as usize).min(64);
-        if sh_cnt == 0 || !plausible(sh_arr) {
+        if sh_cnt == 0 || !plausible(sh_arr) || (!outfit_unchanged && !readable(sh_arr, sh_cnt * 8)) {
             continue;
         }
         let mut drifted = false;
         for si in 0..sh_cnt {
             let sh = rdu(sh_arr + si * 8);
-            if !plausible(sh) {
+            if !plausible(sh) || (!outfit_unchanged && !readable(sh, 0x30)) {
                 continue;
             }
             let data = rdu(sh + nm::SHADER_DATA);
-            if !plausible(data) {
+            if !plausible(data) || (!outfit_unchanged && !readable(data, 0x30)) {
                 continue;
             }
             for slot in swap.slot_cache.slots(sh).into_iter().flatten() {
-                {
-                    let cur_view = instance_get_texture_view(data, slot);
+                if let Some(cur_view) = sga_flush::safe_instance_get_texture_view(data, slot) {
                     if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
                         drifted = true;
                         break;
@@ -4947,14 +9909,20 @@ fn tick_swap_textures(
         }
         if drifted {
             let t_rb = viper_rt::sys::now_us();
+            crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
             let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {
                 let nb = aux(loaded.tex_neutral[1]);
                 let nz = aux(loaded.tex_neutral[2]);
+                let db = if !want_debug_uv && SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed) {
+                    aux(loaded.tex_detail_pores).or(nb)
+                } else {
+                    nb
+                };
                 (
                     if want_debug_uv { nb } else { aux(loaded.tex_bump) },
                     if want_debug_uv { nz } else { aux(loaded.tex_spec) },
                     aux(loaded.tex_neutral[0]),
-                    nb,
+                    db,
                     nz,
                 )
             });
@@ -4974,6 +9942,7 @@ fn tick_swap_textures(
             let _ = bind_all_pack_textures_on_sg(
                 swap, sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero,
             );
+            crate::live_ptrs::TRUST_LIVE.store(false, core::sync::atomic::Ordering::Relaxed);
             rebinds += 1;
             rebind_us += viper_rt::sys::now_us().saturating_sub(t_rb);
         }
@@ -5008,6 +9977,57 @@ pub struct PackDiagnostics {
     pub primary_detail: String,
 }
 
+pub const STORE_BP_SAVED_KEY: &str = "body_pack.saved";
+pub const STORE_BP_PERSIST_KEY: &str = "body_pack.persist";
+pub const STORE_BP_SLOT_PLAYER_KEY: &str = "body_pack.slot.player";
+pub const STORE_BP_SLOT_LUCIA_KEY: &str = "body_pack.slot.lucia";
+pub const STORE_BP_SLOT_JASON_KEY: &str = "body_pack.slot.jason";
+pub const STORE_BP_SKIN_MODE_KEY: &str = "body_pack.skin_mode";
+pub const STORE_BP_WEAR_CLOTHING_KEY: &str = "body_pack.wear_vanilla_clothing";
+pub const STORE_BP_FULL_MODE_KEY: &str = "body_pack.full_mode";
+
+/// Persistent Body Pack assignment + options saved in `g.store()` across save loads & restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedBodyPacks {
+    pub player: Option<String>,
+    pub lucia: Option<String>,
+    pub jason: Option<String>,
+    pub skin_mode: Option<crate::vanilla_skin::SkinMode>,
+    pub wear_vanilla_clothing: Option<bool>,
+    pub full_mode: Option<bool>,
+}
+
+impl SavedBodyPacks {
+    pub fn is_empty(&self) -> bool {
+        self.player.is_none() && self.lucia.is_none() && self.jason.is_none()
+    }
+
+    pub fn format_skin_mode(mode: crate::vanilla_skin::SkinMode) -> &'static str {
+        match mode {
+            crate::vanilla_skin::SkinMode::VanillaHybrid => "vanilla_hybrid",
+            crate::vanilla_skin::SkinMode::Vam => "vam",
+        }
+    }
+
+    pub fn parse_skin_mode(raw: &str) -> Option<crate::vanilla_skin::SkinMode> {
+        crate::vanilla_skin::SkinMode::from_name(raw)
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref f) = self.player {
+            parts.push(format!("player={f}"));
+        }
+        if let Some(ref f) = self.lucia {
+            parts.push(format!("lucia={f}"));
+        }
+        if let Some(ref f) = self.jason {
+            parts.push(format!("jason={f}"));
+        }
+        parts.join(", ")
+    }
+}
+
 pub struct BodyPackManager {
     packs: Vec<DiscoveredPack>,
     cache: Vec<LoadedPackAssets>,
@@ -5018,6 +10038,9 @@ pub struct BodyPackManager {
     debug_hud_shown: bool,
     scanned_once: bool,
     last_tick_ms: u64,
+    pending_bus_events: Vec<(usize, bool)>,
+    pending_startup: Vec<(TargetSlot, String)>,
+    last_startup_poll_ms: u64,
 }
 
 impl BodyPackManager {
@@ -5032,7 +10055,124 @@ impl BodyPackManager {
             debug_hud_shown: false,
             scanned_once: false,
             last_tick_ms: 0,
+            pending_bus_events: Vec::new(),
+            pending_startup: Vec::new(),
+            last_startup_poll_ms: 0,
         }
+    }
+
+    /// Captures all persistent slots (`CurrentPlayer`, `Lucia`, `Jason`) + Body Pack options for
+    /// saving to `g.store()` (ephemeral `NearestNpc` is intentionally excluded).
+    pub fn snapshot_persistent(&self) -> SavedBodyPacks {
+        let slot_name = |t: TargetSlot| -> Option<String> {
+            self.slots[t.index()]
+                .as_ref()
+                .map(|s| s.pack_folder.clone())
+                .or_else(|| {
+                    self.pending_startup
+                        .iter()
+                        .find(|(pt, _)| *pt == t)
+                        .map(|(_, f)| f.clone())
+                })
+        };
+        SavedBodyPacks {
+            player: slot_name(TargetSlot::CurrentPlayer),
+            lucia: slot_name(TargetSlot::Lucia),
+            jason: slot_name(TargetSlot::Jason),
+            skin_mode: Some(crate::vanilla_skin::current_skin_mode()),
+            wear_vanilla_clothing: Some(crate::clothing_fit::wear_vanilla_clothing()),
+            full_mode: Some(self.full_mode),
+        }
+    }
+
+    /// Queues saved Body Pack slots + options to auto-apply as soon as each target ped streams in
+    /// after game startup or a save load.
+    pub fn queue_startup_restore(&mut self, saved: SavedBodyPacks) {
+        if let Some(sm) = saved.skin_mode {
+            crate::vanilla_skin::set_skin_mode(sm);
+        }
+        if let Some(wc) = saved.wear_vanilla_clothing {
+            crate::clothing_fit::set_wear_vanilla_clothing(wc);
+        }
+        if let Some(fm) = saved.full_mode {
+            self.full_mode = fm;
+        }
+        self.pending_startup.clear();
+        if let Some(f) = saved.player {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::CurrentPlayer, f));
+            }
+        }
+        if let Some(f) = saved.lucia {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::Lucia, f));
+            }
+        }
+        if let Some(f) = saved.jason {
+            if !f.is_empty() {
+                self.pending_startup.push((TargetSlot::Jason, f));
+            }
+        }
+    }
+
+    pub fn has_pending_startup(&self) -> bool {
+        !self.pending_startup.is_empty()
+    }
+
+    pub fn clear_pending_startup(&mut self) {
+        self.pending_startup.clear();
+    }
+
+    fn tick_pending_startup(&mut self, g: &Game<'_>, now_ms: u64) {
+        if self.pending_startup.is_empty() {
+            return;
+        }
+        if self.last_startup_poll_ms != 0 && now_ms.saturating_sub(self.last_startup_poll_ms) < 500 {
+            return;
+        }
+        self.last_startup_poll_ms = now_ms;
+        self.ensure_scanned();
+
+        let pending = core::mem::take(&mut self.pending_startup);
+        let mut remaining: Vec<(TargetSlot, String)> = Vec::new();
+        for (target, folder) in pending {
+            let Some(pack_idx) = self
+                .packs
+                .iter()
+                .position(|p| p.folder_name.eq_ignore_ascii_case(&folder))
+            else {
+                viper::log!(
+                    "body_packs: saved pack '{}' for {} not found in mods\\body_packs\\; skipping auto-apply",
+                    folder,
+                    target.label(),
+                );
+                continue;
+            };
+            // Wait until the target ped is live AND has a valid streamed `CPedRenderData`
+            // (avoiding premature installs during the initial loading screen!).
+            let Some(ped) = resolve_target_ped(g, target, 0, false) else {
+                remaining.push((target, folder));
+                continue;
+            };
+            if read_worn_body_signature(&ped) == 0 {
+                remaining.push((target, folder));
+                continue;
+            }
+            match self.apply_pack(g, pack_idx, target) {
+                Ok(msg) => {
+                    viper::log!("body_packs: startup auto-apply succeeded: {msg}");
+                }
+                Err(why) => {
+                    viper::log!(
+                        "body_packs: startup auto-apply for '{}' on {} failed ({why}); will retry",
+                        folder,
+                        target.label(),
+                    );
+                    remaining.push((target, folder));
+                }
+            }
+        }
+        self.pending_startup = remaining;
     }
 
     pub fn cycle_debug_overlay(&mut self) -> DebugOverlayMode {
@@ -5040,6 +10180,322 @@ impl BodyPackManager {
         self.debug_overlay = next;
         viper::log!("body_packs: debug_overlay -> {}", next.label());
         next
+    }
+
+    /// Switches `Skin Source Mode` (`VaM Skin` <-> `Vanilla Skin (Hybrid)`) and immediately
+    /// restores any active swap so the next tick cleanly re-installs in the new mode.
+    pub fn set_skin_mode_and_reapply(&mut self, mode: crate::vanilla_skin::SkinMode) {
+        crate::vanilla_skin::set_skin_mode(mode);
+        viper::log!("body_packs: skin_mode -> {}", mode.label());
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(mut swap) = slot.swap.take() {
+                let ped_addr = swap.ped_addr;
+                swap.restore_for_ped(None);
+                self.pending_bus_events.push((ped_addr, false));
+            }
+            slot.watchdog.last_sig = 0;
+            slot.watchdog.consecutive_failures = 0;
+            slot.watchdog.last_failed_sig = 0;
+        }
+    }
+
+    /// Cycles `Skin Source Mode` (`VaM Skin` <-> `Vanilla Skin (Hybrid)`) and immediately triggers
+    /// a clean re-apply of any active Body Pack so the new mode takes effect live with zero leaks.
+    pub fn cycle_skin_mode(&mut self) -> crate::vanilla_skin::SkinMode {
+        let next = crate::vanilla_skin::current_skin_mode().next();
+        self.set_skin_mode_and_reapply(next);
+        next
+    }
+
+    /// Sets `Wear Vanilla Clothing` (`ON`/`OFF`) and immediately triggers a clean re-apply of any
+    /// active Body Pack so vanilla GTA VI clothes appear or hide live with zero leaks.
+    pub fn set_wear_vanilla_clothing_and_reapply(&mut self, enabled: bool) {
+        crate::clothing_fit::set_wear_vanilla_clothing(enabled);
+        viper::log!("body_packs: wear_vanilla_clothing -> {}", if enabled { "ON" } else { "OFF" });
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(mut swap) = slot.swap.take() {
+                let ped_addr = swap.ped_addr;
+                swap.restore_for_ped(None);
+                self.pending_bus_events.push((ped_addr, false));
+            }
+            slot.watchdog.last_sig = 0;
+            slot.watchdog.consecutive_failures = 0;
+            slot.watchdog.last_failed_sig = 0;
+        }
+    }
+
+    pub fn toggle_wear_vanilla_clothing(&mut self) -> bool {
+        let next = !crate::clothing_fit::wear_vanilla_clothing();
+        self.set_wear_vanilla_clothing_and_reapply(next);
+        next
+    }
+
+    /// Cycles the Head-to-Body `Skin Tone Match` preset, syncs the 4 RGB/Brightness sliders, and
+    /// re-uploads cached pack diffuse textures live so the new skin tone appears immediately.
+    pub fn cycle_skin_tone(&mut self, g: &Game<'_>) -> SkinTonePreset {
+        let next = current_skin_tone().next();
+        set_skin_tone_preset(next);
+        self.rebuild_diffuse_for_skin_tone(g);
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tone -> {} (luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2})",
+            next.label(),
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
+        next
+    }
+
+    /// Steps one of the 5 live Skin Tone Tuner sliders by `delta` (optionally wrapping from max to
+    /// min when `wrap == true` on Enter), re-uploads live on GPU, and logs the 5-tuple.
+    pub fn step_skin_tune_field(&mut self, g: &Game<'_>, field: SkinTuneField, delta: f32, wrap: bool) -> SkinTune {
+        let cur = current_skin_tune();
+        let (old, lo, hi) = match field {
+            SkinTuneField::Luma => (cur.luma, 0.40f32, 1.50f32),
+            SkinTuneField::R => (cur.r, 0.30f32, 1.40f32),
+            SkinTuneField::G => (cur.g, 0.30f32, 1.40f32),
+            SkinTuneField::B => (cur.b, 0.30f32, 1.40f32),
+            SkinTuneField::Rough => (cur.rough, 0.50f32, 1.00f32),
+        };
+        let mut next = ((old + delta) * 100.0 + if old + delta >= 0.0 { 0.5 } else { -0.5 }) as i32 as f32 / 100.0;
+        if wrap && delta > 0.0 && old >= hi - 0.005 {
+            next = lo;
+        }
+        self.set_skin_tune_field(g, field, next)
+    }
+
+    /// Updates the atomic Skin Tone Tuner value immediately (60 FPS visual slider feedback while
+    /// mouse-dragging) without forcing a GPU texture upload on every frame; caller flushes via
+    /// [`Self::flush_skin_tune_upload`] at ~16 Hz and on drag release.
+    pub fn store_skin_tune_field(&mut self, field: SkinTuneField, val: f32) -> SkinTune {
+        use core::sync::atomic::Ordering::Relaxed;
+        let clamped = clamp_skin_tune_field(field, val);
+        match field {
+            SkinTuneField::Luma => SKIN_TUNE_LUMA.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::R => SKIN_TUNE_R.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::G => SKIN_TUNE_G.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::B => SKIN_TUNE_B.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::Rough => SKIN_TUNE_ROUGH.store(clamped.to_bits(), Relaxed),
+        }
+        SKIN_TONE_PRESET.store(SkinTonePreset::Custom as u8, Relaxed);
+        current_skin_tune()
+    }
+
+    /// Flushes a live GPU diffuse or spec texture upload for `field` and logs the 5-tuple.
+    pub fn flush_skin_tune_upload(&mut self, g: &Game<'_>, field: SkinTuneField) {
+        if field == SkinTuneField::Rough {
+            self.rebuild_spec_for_skin_tune(g);
+        } else {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tune: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
+    }
+
+    /// Updates one of the 5 live Skin Tone Tuner sliders, switches preset to `Custom`, re-uploads
+    /// diffuse (or spec for `Rough`) immediately on the GPU, and logs the exact 5-tuple.
+    pub fn set_skin_tune_field(&mut self, g: &Game<'_>, field: SkinTuneField, val: f32) -> SkinTune {
+        use core::sync::atomic::Ordering::Relaxed;
+        let clamped = clamp_skin_tune_field(field, val);
+        match field {
+            SkinTuneField::Luma => SKIN_TUNE_LUMA.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::R => SKIN_TUNE_R.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::G => SKIN_TUNE_G.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::B => SKIN_TUNE_B.store(clamped.to_bits(), Relaxed),
+            SkinTuneField::Rough => SKIN_TUNE_ROUGH.store(clamped.to_bits(), Relaxed),
+        }
+        SKIN_TONE_PRESET.store(SkinTonePreset::Custom as u8, Relaxed);
+        if field == SkinTuneField::Rough {
+            self.rebuild_spec_for_skin_tune(g);
+        } else {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        let t = current_skin_tune();
+        viper::log!(
+            "body_packs: skin_tune: luma={:.2} r={:.2} g={:.2} b={:.2} rough={:.2}",
+            t.luma,
+            t.r,
+            t.g,
+            t.b,
+            t.rough,
+        );
+        t
+    }
+
+    /// Promotes ready background-uploaded diffuse/spec textures into active slots and releases
+    /// retired `RuntimeTexture`s after a generous 1000 ms GPU-in-flight grace window.
+    ///
+    /// **CRITICAL SAFETY INVARIANT**: Never releases a `RuntimeTexture` while it is still decoding
+    /// on RAGE9's background worker thread (`!is_ready && !failed`), preventing the
+    /// `vodka.exe+0x181d4a` DDS heap-buffer use-after-free when holding down slider keys!
+    /// If `diffuse_dirty` or `spec_dirty` was set while an upload was in-flight, kicks off ONE
+    /// fresh upload as soon as the in-flight slot completes.
+    pub fn tick_pending_textures(&mut self, g: &Game<'_>, now_ms: u64) {
+        const RETIRE_GRACE_MS: u64 = 1000;
+        const MAX_RETIRED_KEEP: usize = 3;
+        let mut promoted = 0usize;
+        let mut need_diffuse_relaunch = false;
+        let mut need_spec_relaunch = false;
+        for entry in &mut self.cache {
+            for old in entry.retired_textures.drain_ready(now_ms) {
+                release_runtime_tex(g, old);
+            }
+            if let Some(p_rt) = entry.pending_diffuse {
+                if p_rt.is_ready(g) {
+                    if let Some(d) = p_rt.dict(g) {
+                        d.hold(g, true);
+                    }
+                    if let Some(old) = entry.tex_diffuse.replace(p_rt) {
+                        for ov in entry.retired_textures.push_and_cap(
+                            old,
+                            now_ms.saturating_add(RETIRE_GRACE_MS),
+                            MAX_RETIRED_KEEP,
+                        ) {
+                            release_runtime_tex(g, ov);
+                        }
+                    }
+                    entry.pending_diffuse = None;
+                    promoted += 1;
+                    if entry.diffuse_dirty {
+                        need_diffuse_relaunch = true;
+                    }
+                } else if p_rt.failed(g) {
+                    viper::log!(
+                        "body_packs: warning: pending diffuse texture for '{}' failed to upload; releasing slot",
+                        entry.folder_name,
+                    );
+                    release_runtime_tex(g, p_rt);
+                    entry.pending_diffuse = None;
+                    if entry.diffuse_dirty {
+                        need_diffuse_relaunch = true;
+                    }
+                }
+            }
+            if let Some(p_rt) = entry.pending_spec {
+                if p_rt.is_ready(g) {
+                    if let Some(d) = p_rt.dict(g) {
+                        d.hold(g, true);
+                    }
+                    if let Some(old) = entry.tex_spec.replace(p_rt) {
+                        for ov in entry.retired_textures.push_and_cap(
+                            old,
+                            now_ms.saturating_add(RETIRE_GRACE_MS),
+                            MAX_RETIRED_KEEP,
+                        ) {
+                            release_runtime_tex(g, ov);
+                        }
+                    }
+                    entry.pending_spec = None;
+                    promoted += 1;
+                    if entry.spec_dirty {
+                        need_spec_relaunch = true;
+                    }
+                } else if p_rt.failed(g) {
+                    viper::log!(
+                        "body_packs: warning: pending spec texture for '{}' failed to upload; releasing slot",
+                        entry.folder_name,
+                    );
+                    release_runtime_tex(g, p_rt);
+                    entry.pending_spec = None;
+                    if entry.spec_dirty {
+                        need_spec_relaunch = true;
+                    }
+                }
+            }
+        }
+        if promoted > 0 {
+            TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        if need_diffuse_relaunch {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        if need_spec_relaunch {
+            self.rebuild_spec_for_skin_tune(g);
+        }
+    }
+
+    /// Re-calibrates and re-uploads every cached pack's specular/roughness texture using the live
+    /// `SKIN_TUNE_ROUGH` slider. If a spec upload is already decoding in the background, marks
+    /// `spec_dirty = true` instead of freeing the in-flight DDS buffer!
+    pub fn rebuild_spec_for_skin_tune(&mut self, g: &Game<'_>) {
+        let now_ms = g.now_ms();
+        self.tick_pending_textures(g, now_ms);
+        let rough = current_skin_tune().rough;
+        let target_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
+        for entry in &mut self.cache {
+            if entry.pending_spec.is_some() {
+                entry.spec_dirty = true;
+                continue;
+            }
+            entry.spec_dirty = false;
+            entry.spec_gen = entry.spec_gen.wrapping_add(1);
+            let name = format!("mr_bp_{}_s{}", entry.folder_name, entry.spec_gen);
+            let created = if let Some((w, h, ref raw)) = entry.raw_spec_rgba {
+                let mut rgba = raw.clone();
+                calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
+                g.create_texture(&name, w, h, &rgba)
+            } else {
+                let mut v = Vec::with_capacity(64);
+                for _ in 0..16 {
+                    v.extend_from_slice(&[42, target_g, 220, 255]);
+                }
+                g.create_texture(&name, 4, 4, &v)
+            };
+            match created {
+                Ok(rt) => {
+                    entry.pending_spec = Some(rt);
+                }
+                Err(e) => {
+                    viper::log!("body_packs: warning: spec texture re-upload '{}' failed: {e}", name);
+                }
+            }
+        }
+    }
+
+    /// Re-grades and re-uploads every cached pack's diffuse texture using the active
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings. If a diffuse upload is already decoding
+    /// on RAGE9's background worker thread, marks `diffuse_dirty = true` instead of freeing the
+    /// in-flight DDS buffer!
+    pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
+        let now_ms = g.now_ms();
+        self.tick_pending_textures(g, now_ms);
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
+        for entry in &mut self.cache {
+            let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
+                continue;
+            };
+            if entry.pending_diffuse.is_some() {
+                entry.diffuse_dirty = true;
+                continue;
+            }
+            entry.diffuse_dirty = false;
+            let mut rgba = raw.clone();
+            if linear_diffuse {
+                decode_srgb_rgba_in_place(&mut rgba);
+            }
+            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
+            entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
+            let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
+            match g.create_texture(&name, w, h, &rgba) {
+                Ok(rt) => {
+                    entry.pending_diffuse = Some(rt);
+                }
+                Err(e) => {
+                    viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
+                }
+            }
+        }
     }
 
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
@@ -5148,19 +10604,21 @@ impl BodyPackManager {
 
         let mut pbr_count = 0u8;
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
+        let mut raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)> = None;
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
-            if AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed) {
-                for px in rgba.chunks_exact_mut(4) {
-                    for c in px.iter_mut().take(3) {
-                        *c = srgb_to_linear_u8(*c);
-                    }
-                }
-                viper::log!("body_packs: A/B: pack colour texture converted sRGB -> linear");
+            let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
+            raw_diffuse_srgb = Some((w, h, rgba.clone()));
+            if linear_diffuse {
+                decode_srgb_rgba_in_place(&mut rgba);
             }
+            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
             viper::log!(
-                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised})",
-                pack.folder_name
+                "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={})",
+                pack.folder_name,
+                tone.label(),
             );
             let name = format!("mr_bp_{}_d", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
@@ -5169,10 +10627,17 @@ impl BodyPackManager {
             asset = atlas.asset;
             if let Some((w, h, mut rgba)) = atlas.diffuse {
                 let raised = force_opaque_rgba8_alpha(&mut rgba);
+                let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
+                raw_diffuse_srgb = Some((w, h, rgba.clone()));
+                if linear_diffuse {
+                    decode_srgb_rgba_in_place(&mut rgba);
+                }
+                apply_skin_tone_to_linear_rgba(&mut rgba, tone);
                 viper::log!(
-                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}) for '{}'",
+                    "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={}) for '{}'",
                     atlas.material_count,
                     atlas.decoded_textures,
+                    tone.label(),
                     pack.folder_name,
                 );
                 let name = format!("mr_bp_{}_d", pack.folder_name);
@@ -5192,28 +10657,79 @@ impl BodyPackManager {
             );
         }
         let tex_bump = solid(&format!("mr_bp_{}_n", pack.folder_name), FLAT_NORMAL_RGBA);
-        let tex_spec = if let Some((w, h, rgba)) = pack.load_texture_rgba(pack.manifest.textures.spec.as_deref()) {
-            viper::log!("body_packs: decoded external spec {w}x{h} for '{}'", pack.folder_name);
+        let mut raw_spec_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        let rough = current_skin_tune().rough;
+        let fallback_g = (rough.clamp(0.50, 1.00) * 255.0).clamp(128.0, 252.0) as u8;
+        let tex_spec = if let Some((w, h, mut rgba)) = pack.load_texture_rgba(pack.manifest.textures.spec.as_deref()) {
+            let (s_feathered, s_bled) = feather_neck_collar_spec_uv(&asset, w, h, &mut rgba);
+            raw_spec_rgba = Some((w, h, rgba.clone()));
+            calibrate_ped_skin_spec_rgba_with_rough(&mut rgba, rough);
+            viper::log!(
+                "body_packs: decoded & matte-calibrated external spec {w}x{h} for '{}' (rough={:.2}, neck_feather={s_feathered}px/bleed={s_bled}px)",
+                pack.folder_name,
+                rough,
+            );
             let name = format!("mr_bp_{}_s", pack.folder_name);
             g.create_texture(&name, w, h, &rgba).ok().inspect(|_| pbr_count += 1)
         } else {
-            solid(&format!("mr_bp_{}_s", pack.folder_name), [64, 96, 220, 255])
+            solid(&format!("mr_bp_{}_s", pack.folder_name), [42, fallback_g, 220, 255])
         };
+        let pores_rgba = build_skin_micro_pores_normal_rgba8(256);
+        let tex_detail_pores = g
+            .create_texture(&format!("mr_bp_{}_dp", pack.folder_name), 256, 256, &pores_rgba)
+            .ok();
         let tex_neutral = [
             solid(&format!("mr_bp_{}_nd", pack.folder_name), [128, 128, 128, 255]),
             solid(&format!("mr_bp_{}_nb", pack.folder_name), FLAT_NORMAL_RGBA),
             solid(&format!("mr_bp_{}_nz", pack.folder_name), ZERO_MASK_RGBA),
         ];
 
+        let (vmsk_genitalia, vmsk_raw_bits) = {
+            let dir_u16 = dir_to_u16_with_slash(&pack.source_dir);
+            let mask_path = WidePath::join(&[&dir_u16], "masks.bin");
+            if let Some(bytes) = viper_rt::sys::read_file(&mask_path, 4 * 1024 * 1024) {
+                (
+                    crate::vanilla_skin::parse_vmsk_genitalia_flags(&bytes, asset.positions.len()),
+                    crate::soft_surface::parse_vmsk_raw_bits(&bytes, asset.positions.len()),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(ref gf) = vmsk_genitalia {
+            let cnt = gf.iter().filter(|&&b| b).count();
+            viper::log!(
+                "body_packs: loaded masks.bin VMSK genitalia geograft mask for '{}' ({cnt}/{} verts)",
+                pack.folder_name,
+                gf.len(),
+            );
+        }
+
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
+            source_dir: pack.source_dir,
             asset,
+            vmsk_genitalia,
+            vmsk_raw_bits,
+            custom_mask_hash: 0,
+            raw_diffuse_srgb,
+            diffuse_gen: 0,
+            raw_spec_rgba,
+            spec_gen: 0,
             tex_diffuse,
+            pending_diffuse: None,
+            diffuse_dirty: false,
             tex_bump,
             tex_spec,
+            pending_spec: None,
+            spec_dirty: false,
+            tex_detail_pores,
+            retired_textures: TextureRetireQueue::default(),
             tex_neutral,
             pbr_count,
             held_dicts: false,
+            cached_mpt0: None,
+            cached_build: None,
         });
         Ok(self.cache.len() - 1)
     }
@@ -5263,7 +10779,9 @@ impl BodyPackManager {
         let now_ms = g.now_ms();
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
-            match install_pack_on_ped(&ped, &self.cache[ci], mode) {
+            let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
+            let genital_rig_enabled = spicy_genital_solver_active(g);
+            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None, genital_rig_enabled) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
                     tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
@@ -5272,6 +10790,10 @@ impl BodyPackManager {
                     // reapply 100 ms later!
                     let post_sig = read_worn_body_signature(&ped);
                     slot_rec.watchdog.note_success(post_sig, false);
+                    let _ = g.emit(
+                        "mr:body_pack_changed",
+                        viper::Args::new().with(sw.ped_addr as i64).with(true),
+                    );
                     slot_rec.swap = Some(sw);
                 }
                 Err(why) => {
@@ -5281,8 +10803,8 @@ impl BodyPackManager {
                         target.label(),
                     );
                     install_err = Some(why);
-                    slot_rec.watchdog.last_attempt_ms = now_ms;
-                    slot_rec.watchdog.note_failure();
+                    let cur_sig = read_worn_body_signature(&ped);
+                    slot_rec.watchdog.note_failure(cur_sig, g.now_ms());
                 }
             }
         } else {
@@ -5318,14 +10840,18 @@ impl BodyPackManager {
     }
 
     pub fn clear_slot(&mut self, target: TargetSlot) {
+        self.pending_startup.retain(|(t, _)| *t != target);
         if let Some(mut prev) = self.slots[target.index()].take() {
             if let Some(mut sw) = prev.swap.take() {
+                let ped_addr = sw.ped_addr;
                 sw.restore_if_live();
+                self.pending_bus_events.push((ped_addr, false));
             }
         }
     }
 
     pub fn clear_all(&mut self) {
+        self.pending_startup.clear();
         for slot in TargetSlot::ALL {
             self.clear_slot(slot);
         }
@@ -5392,14 +10918,43 @@ impl BodyPackManager {
 
     /// Per-frame 100 ms throttled texture/watchdog + native crash-free debug HUD tick.
     pub fn tick(&mut self, g: &Game<'_>) {
+        for (ped_addr, active) in self.pending_bus_events.drain(..) {
+            let _ = g.emit(
+                "mr:body_pack_changed",
+                viper::Args::new().with(ped_addr as i64).with(active),
+            );
+        }
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
+        // Unthrottled zero-syscall per-frame `alt_list` snapshot + Frame-0 rebuild detection:
+        // - Keeps rotating `*(entry + 0x50)` list heads caught on Frame 0 (zero vanilla flicker).
+        // - If `CPedRenderData` just rebuilt (`!is_same_render_data`), bypass the 100 ms throttle
+        //   immediately so fast-cache rebind runs on Frame 0 instead of flashing vanilla for 6–12 frames!
+        let mut urgent_rebind = false;
+        for target in TargetSlot::ALL {
+            if let Some(slot) = self.slots[target.index()].as_mut() {
+                if let Some(ref mut sw) = slot.swap {
+                    if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
+                        let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
+                        if sw.is_same_render_data(cur_dh) {
+                            if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
+                                refresh_swap_alt_lists_fast(sw, cur_dh);
+                            }
+                        } else {
+                            urgent_rebind = true;
+                        }
+                    }
+                }
+            }
+        }
         let now_ms = g.now_ms();
-        if self.last_tick_ms != 0 && now_ms.saturating_sub(self.last_tick_ms) < 100 {
+        if !urgent_rebind && self.last_tick_ms != 0 && now_ms.saturating_sub(self.last_tick_ms) < 100 {
             return;
         }
         self.last_tick_ms = now_ms;
+        self.tick_pending_startup(g, now_ms);
+        self.tick_pending_textures(g, now_ms);
         self.update_debug_hud(g);
         if !self.has_active() {
             return;
@@ -5433,23 +10988,44 @@ impl BodyPackManager {
             }
 
             let swap_present = slot.swap.is_some();
-            let swap_live = slot
+            let genital_rig_enabled = spicy_genital_solver_active(g);
+            let genital_rig_changed = slot
                 .swap
                 .as_ref()
-                .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live_fast(cur_dh, outfit_unchanged));
+                .and_then(|sw| sw.build_key.as_ref())
+                .is_some_and(|k| k.genital_rig_enabled != genital_rig_enabled);
+            let swap_live = !genital_rig_changed
+                && slot
+                    .swap
+                    .as_ref()
+                    .is_some_and(|sw| sw.ped_addr == ped_addr && sw.is_live_fast(cur_dh, outfit_unchanged));
 
             match slot.watchdog.evaluate(swap_present, swap_live, cur_sig, now_ms) {
                 WatchdogDecision::Healthy | WatchdogDecision::BackoffWait => {}
                 WatchdogDecision::RebindNow => {
+                    let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
                     let was_reapply = swap_present || slot.watchdog.last_sig != 0;
-                    if let Some(mut old) = slot.swap.take() {
+                    let reusable_sga = if let Some(mut old) = slot.swap.take() {
+                        let old_ped = old.ped_addr;
+                        let pool = old.take_reusable_sga();
                         old.restore_for_ped(Some(&ped));
-                    }
-                    match install_pack_on_ped(&ped, &self.cache[ci], slot.mode) {
+                        let _ = g.emit(
+                            "mr:body_pack_changed",
+                            viper::Args::new().with(old_ped as i64).with(false),
+                        );
+                        pool
+                    } else {
+                        None
+                    };
+                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga, genital_rig_enabled) {
                         Ok(mut fresh) => {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
                             slot.watchdog.note_success(post_sig, was_reapply);
+                            let _ = g.emit(
+                                "mr:body_pack_changed",
+                                viper::Args::new().with(fresh.ped_addr as i64).with(true),
+                            );
                             slot.swap = Some(fresh);
                             if was_reapply {
                                 viper::log!(
@@ -5468,7 +11044,7 @@ impl BodyPackManager {
                                     target.label(),
                                 );
                             }
-                            slot.watchdog.note_failure();
+                            slot.watchdog.note_failure(cur_sig, g.now_ms());
                         }
                     }
                 }
@@ -5661,12 +11237,379 @@ fn find_nearest_npc<'g>(g: &'g Game<'g>) -> Option<Ped<'g>> {
 mod tests {
     #[test]
     fn srgb_to_linear_matches_the_srgb_curve() {
-        use super::srgb_to_linear_u8;
+        use super::{AB_LINEAR_DIFFUSE, DEBUG_NO_OVERLAYS, decode_srgb_rgba_in_place, srgb_to_linear_u8};
         assert_eq!(srgb_to_linear_u8(0), 0);
         assert_eq!(srgb_to_linear_u8(255), 255);
         // sRGB 188 is linear 0.5; sRGB 128 is linear 0.2158.
         assert!((srgb_to_linear_u8(188) as i32 - 128).abs() <= 1, "{}", srgb_to_linear_u8(188));
         assert!((srgb_to_linear_u8(128) as i32 - 55).abs() <= 1, "{}", srgb_to_linear_u8(128));
+        // Tan skin pixel (195, 145, 118, 255) decodes cleanly to linear (140, 72, 46, 255), alpha preserved.
+        let mut px = [195u8, 145, 118, 255];
+        decode_srgb_rgba_in_place(&mut px);
+        assert!((px[0] as i32 - 140).abs() <= 2, "r={}", px[0]);
+        assert!((px[1] as i32 - 72).abs() <= 2, "g={}", px[1]);
+        assert!((px[2] as i32 - 46).abs() <= 2, "b={}", px[2]);
+        assert_eq!(px[3], 255);
+        // Both linear sRGB decode and neutral overlay suppression default ON for clean skin shading.
+        assert!(AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed));
+        assert!(DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn skin_tone_match_cools_orange_vam_skin_and_preserves_alpha() {
+        use super::{SkinTonePreset, apply_skin_tone_to_linear_rgba, current_skin_tone};
+        assert_eq!(current_skin_tone(), SkinTonePreset::MatchHead);
+        // Warm orange-leaning VaM linear skin pixel (158, 56, 18, 255).
+        let orig = [158u8, 56, 18, 255];
+        let mut p_orig = orig;
+        apply_skin_tone_to_linear_rgba(&mut p_orig, SkinTonePreset::Original);
+        assert_eq!(p_orig, orig);
+
+        let mut p_match = orig;
+        apply_skin_tone_to_linear_rgba(&mut p_match, SkinTonePreset::MatchHead);
+        // MatchHead matches Lucia's golden-olive tone (attenuates excess VaM brightness/orange, alpha preserved).
+        assert!(p_match[0] < orig[0], "red should attenuate: {} vs {}", p_match[0], orig[0]);
+        assert_eq!(p_match[3], 255);
+        assert_eq!(SkinTonePreset::from_name("cooler"), Some(SkinTonePreset::Cooler));
+        assert_eq!(SkinTonePreset::from_name("auto"), Some(SkinTonePreset::MatchHead));
+        // Glossy VaM spec pixel (200, 100, 120, 255) is matte-calibrated for RAGE9 ped_skin PBR
+        // (low R specular F0, HIGH G roughness = matte natural skin, high B micro-AO).
+        let mut spx = [200u8, 100, 120, 255];
+        super::calibrate_ped_skin_spec_rgba(&mut spx);
+        assert!(
+            spx[0] <= 64 && spx[1] >= 120 && spx[1] <= 252 && spx[2] >= 200 && spx[3] == 255,
+            "matte spec={spx:?}"
+        );
+        // Neck-collar bone allowlist accepts real neck/clavicle bones and rejects helper/bogus IDs.
+        assert!(super::is_valid_neck_collar_bone(nm::BONE_NECK0));
+        assert!(super::is_valid_neck_collar_bone(super::joaat_lower("skel_spine2")));
+        assert!(super::is_valid_neck_collar_bone(super::joaat_lower("skel_l_clavicle")));
+        assert!(!super::is_valid_neck_collar_bone(0x5b48_1bcd));
+        assert!(!super::is_valid_neck_collar_bone(0x593d_2cf9));
+        assert!(!super::is_valid_neck_collar_bone(0x28b8_76e6));
+        assert!(!super::is_valid_neck_collar_bone(0xef03_cfef));
+        // `filter_skeleton_weights` preserves real GTA VI neck/collar bone hashes present in the
+        // live skeleton (e.g. `0x5b481bcd`, `0x593d2cf9`), drops bones not in the skeleton, and
+        // re-normalizes surviving weights to 1.0 so `asset_bone_ids` & `part_joint_map` never fall
+        // back to slot 0!
+        let skel_tags = [nm::BONE_NECK0, 0x5b48_1bcd, 0x593d_2cf9];
+        let mixed = [
+            (0x5b48_1bcd, 0.45),
+            (nm::BONE_NECK0, 0.30),
+            (0xdead_beef, 0.25), // not in skel_tags -> dropped
+            (0, 0.0),
+        ];
+        let filtered = super::filter_skeleton_weights(&mixed, |b| skel_tags.contains(&b))
+            .expect("GTA VI skeleton neck bones must be preserved");
+        assert_eq!(filtered[0].0, 0x5b48_1bcd);
+        assert!((filtered[0].1 - 0.60).abs() < 1e-4, "gta6_neck={}", filtered[0].1);
+        assert_eq!(filtered[1].0, nm::BONE_NECK0);
+        assert!((filtered[1].1 - 0.40).abs() < 1e-4, "neck0={}", filtered[1].1);
+        assert_eq!(filtered[2].0, 0);
+        // Sample with only unknown/non-skeleton bones is dropped cleanly.
+        let only_unknown = [(0xdead_beef, 0.6), (0xbaad_f00d, 0.4), (0, 0.0), (0, 0.0)];
+        assert!(super::filter_skeleton_weights(&only_unknown, |b| skel_tags.contains(&b)).is_none());
+
+        // Skin Tone Tuner sliders: clamping, preset->slider sync, and roughness scaling.
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Luma, 0.10), 0.40);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Luma, 2.50), 1.50);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::R, 0.10), 0.30);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::B, 1.90), 1.40);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Rough, 0.20), 0.50);
+        assert_eq!(super::clamp_skin_tune_field(super::SkinTuneField::Rough, 1.20), 1.00);
+        super::sync_skin_tune_from_preset(SkinTonePreset::Cooler);
+        let tc = super::current_skin_tune();
+        assert!(tc.b > tc.r, "cooler sync should have b > r: {tc:?}");
+        super::sync_skin_tune_from_preset(SkinTonePreset::MatchHead);
+        let tm = super::current_skin_tune();
+        assert!(
+            (tm.luma - super::SKIN_TUNE_DEFAULT_LUMA).abs() < 1e-4
+                && (tm.r - super::SKIN_TUNE_DEFAULT_R).abs() < 1e-4,
+            "match sync={tm:?}"
+        );
+        let mut s_gloss = [120u8, 128, 120, 255];
+        let mut s_matte = [120u8, 128, 120, 255];
+        super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_gloss, 0.50);
+        super::calibrate_ped_skin_spec_rgba_with_rough(&mut s_matte, 0.96);
+        assert!(s_matte[1] > s_gloss[1] + 90, "roughness scaling: gloss={} matte={}", s_gloss[1], s_matte[1]);
+        assert_eq!(SkinTonePreset::from_name("custom"), Some(SkinTonePreset::Custom));
+    }
+
+    #[test]
+    fn texture_retire_queue_bounds_pool_across_10000_slider_moves() {
+        use super::TextureRetireQueue;
+        let mut q: TextureRetireQueue<u32> = TextureRetireQueue::default();
+        let mut freed = 0usize;
+        for step in 0..10_000u32 {
+            let now_ms = u64::from(step) * 120;
+            freed += q.drain_ready(now_ms).len();
+            freed += q.push_and_cap(step, now_ms + 250, 3).len();
+            assert!(q.len() <= 3, "pool grew past 3 slots at step {step}: {}", q.len());
+        }
+        freed += q.drain_ready(10_000 * 120 + 500).len();
+        assert_eq!(q.len(), 0);
+        assert_eq!(freed, 10_000, "every retired texture must be released");
+    }
+
+    #[test]
+    fn procedural_skin_micro_pores_normal_map_is_seamless_and_unit_normalized() {
+        use super::build_skin_micro_pores_normal_rgba8;
+        let sz = 256usize;
+        let rgba = build_skin_micro_pores_normal_rgba8(sz as u32);
+        assert_eq!(rgba.len(), sz * sz * 4);
+        let mut min_x = 255u8;
+        let mut max_x = 0u8;
+        for px in rgba.chunks_exact(4) {
+            min_x = min_x.min(px[0]);
+            max_x = max_x.max(px[0]);
+            assert_eq!(px[3], 128);
+            let nx = px[0] as f32 / 127.5 - 1.0;
+            let ny = px[1] as f32 / 127.5 - 1.0;
+            let nz = px[2] as f32 / 127.5 - 1.0;
+            let len = crate::fallback_raster::sqrt_f32(nx * nx + ny * ny + nz * nz);
+            assert!((len - 1.0).abs() < 0.03, "normal not unit length: len={len} px={px:?}");
+            assert!(nz > 0.85, "skin pores should be subtle (+Z dominant): nz={nz}");
+        }
+        // Non-trivial organic micro-relief (not flat 128).
+        assert!(max_x.saturating_sub(min_x) >= 12, "pores too flat: {min_x}..{max_x}");
+        // Seamless periodicity: row 0 vs row sz-1 and col 0 vs col sz-1 have smooth wrap diffs.
+        let mut max_wrap_diff = 0i32;
+        for i in 0..sz {
+            let top = (i) * 4;
+            let bot = ((sz - 1) * sz + i) * 4;
+            let left = (i * sz) * 4;
+            let right = (i * sz + (sz - 1)) * 4;
+            for c in 0..3 {
+                max_wrap_diff = max_wrap_diff.max((rgba[top + c] as i32 - rgba[bot + c] as i32).abs());
+                max_wrap_diff = max_wrap_diff.max((rgba[left + c] as i32 - rgba[right + c] as i32).abs());
+            }
+        }
+        assert!(max_wrap_diff <= 28, "wrap seam discontinuity too large: {max_wrap_diff}");
+    }
+
+    #[test]
+    fn exact_retail_neck_weight_transfer_locks_top_ring_and_fades_smoothly_below() {
+        use super::{interp_bone_weights, joaat_lower, transfer_retail_neck_weights};
+        let b_spine = joaat_lower("skel_spine5");
+        let b_neck0 = nm::BONE_NECK0;
+        let b_neck1 = joaat_lower("skel_neck1");
+        let b_clav = joaat_lower("skel_l_clavicle");
+
+        // 1. Edge weight interpolation at t=0.5 blends (A, B) accurately and normalizes to 1.0.
+        let wa = [(b_neck0, 0.7), (b_neck1, 0.3), (0, 0.0), (0, 0.0)];
+        let wb = [(b_neck0, 0.5), (b_clav, 0.5), (0, 0.0), (0, 0.0)];
+        let mid = interp_bone_weights(&wa, &wb, 0.5);
+        assert_eq!(mid[0].0, b_neck0);
+        assert!((mid[0].1 - 0.6).abs() < 1e-4, "neck0={}", mid[0].1);
+        let sum: f32 = mid.iter().map(|x| x.1).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // 2. Full transfer on a 4-edge square neck ring + 1 interior vertex 3 cm below.
+        let loop4 = [
+            [[0.06, 0.0, 0.43], [0.0, 0.06, 0.43]],
+            [[0.0, 0.06, 0.43], [-0.06, 0.0, 0.43]],
+            [[-0.06, 0.0, 0.43], [0.0, -0.06, 0.43]],
+            [[0.0, -0.06, 0.43], [0.06, 0.0, 0.43]],
+        ];
+        let ew = [(wa, wb), (wb, wa), (wa, wb), (wb, wa)];
+        // Vertex 0: top ring at 45 deg (midpoint of edge 0), Vertex 1: 3 cm below (50% fade).
+        let pos = [[0.042, 0.042, 0.43], [0.042, 0.042, 0.40]];
+        let joint_ids = [Some(b_spine), Some(b_neck0), Some(b_neck1), Some(b_clav)];
+        let mut sj = [[0u16, 0, 0, 0]; 2];
+        let mut sw = [[1.0f32, 0.0, 0.0, 0.0]; 2];
+        let n = transfer_retail_neck_weights(&pos, &loop4, &ew, &[0], &joint_ids, &mut sj, &mut sw);
+        assert_eq!(n, 2);
+        // Top-ring vertex 0 must get EXACTLY the interpolated retail weights (0% spine5, 60% neck0!).
+        let spine_w0: f32 = (0..4).filter(|&k| sj[0][k] == 0).map(|k| sw[0][k]).sum();
+        let neck0_w0: f32 = (0..4).filter(|&k| sj[0][k] == 1).map(|k| sw[0][k]).sum();
+        assert!(spine_w0 < 1e-4, "top ring should have 0 spine weight: {spine_w0}");
+        assert!((neck0_w0 - 0.6).abs() < 0.05, "top ring neck0 weight should be ~0.6: {neck0_w0}");
+        // Interior vertex 1 (3 cm below = 50% of 6 cm blend) gets ~50% spine5 + ~50% retail neck!
+        let spine_w1: f32 = (0..4).filter(|&k| sj[1][k] == 0).map(|k| sw[1][k]).sum();
+        assert!((spine_w1 - 0.5).abs() < 0.1, "3cm below should blend ~50% spine: {spine_w1}");
+    }
+
+    #[test]
+    fn vanilla_body_neck_weight_transfer_locks_collar_to_rockstar_weights_and_fades_below() {
+        use super::{joaat_lower, transfer_vanilla_body_neck_weights};
+        let b_spine = joaat_lower("skel_spine5");
+        let b_neck0 = nm::BONE_NECK0;
+        let b_clav = joaat_lower("skel_l_clavicle");
+
+        let w_neck = [(b_neck0, 0.75), (b_clav, 0.25), (0, 0.0), (0, 0.0)];
+        let vanilla_samples = [
+            ([0.06, 0.0, 0.43], w_neck),
+            ([0.0, 0.06, 0.43], w_neck),
+            ([-0.06, 0.0, 0.43], w_neck),
+            ([0.0, -0.06, 0.43], w_neck),
+        ];
+        // Vertex 0: top ring at (0.06, 0, 0.43); Vertex 1: 3 cm below (50% fade).
+        let pos = [[0.06, 0.0, 0.43], [0.06, 0.0, 0.40]];
+        let joint_ids = [Some(b_spine), Some(b_neck0), Some(b_clav)];
+        let mut sj = [[0u16, 0, 0, 0]; 2];
+        let mut sw = [[1.0f32, 0.0, 0.0, 0.0]; 2];
+        let n = transfer_vanilla_body_neck_weights(
+            &pos,
+            &vanilla_samples,
+            &[0],
+            [0.0, 0.0],
+            &joint_ids,
+            &mut sj,
+            &mut sw,
+        );
+        assert_eq!(n, 2);
+        // Top-ring vertex 0 gets 100% Rockstar vanilla-body weights (75% Neck0, 25% L_Clavicle, 0% Spine5).
+        let spine0: f32 = (0..4).filter(|&k| sj[0][k] == 0).map(|k| sw[0][k]).sum();
+        let neck0: f32 = (0..4).filter(|&k| sj[0][k] == 1).map(|k| sw[0][k]).sum();
+        assert!(spine0 < 1e-4, "top ring spine0={spine0}");
+        assert!((neck0 - 0.75).abs() < 0.02, "top ring neck0={neck0}");
+        // Interior vertex 1 (3 cm below = 50% fade) blends ~50% Spine5 + ~50% Rockstar neck!
+        let spine1: f32 = (0..4).filter(|&k| sj[1][k] == 0).map(|k| sw[1][k]).sum();
+        assert!((spine1 - 0.5).abs() < 0.1, "3cm below spine1={spine1}");
+    }
+
+    #[test]
+    fn deep_inward_neck_bevel_insets_10mm_and_vanilla_normal_transfer_blends_smoothly() {
+        use super::{
+            decode_packed_normal_frame, extrude_deep_inward_neck_bevel,
+            transfer_vanilla_body_neck_normals,
+        };
+        // 1. Round-trip RAGE9 packed octahedral normal (fmt 41).
+        let packed = viper::native_mesh::pack_normal_frame([0.0, 0.8, 0.6], None, 1.0);
+        let dec = decode_packed_normal_frame(packed, 41).expect("fmt 41 decode");
+        assert!((dec[1] - 0.8).abs() < 0.02 && (dec[2] - 0.6).abs() < 0.02, "dec={dec:?}");
+
+        // 2. Vanilla-body normal transfer locks top ring (alpha=1.0) and blends smoothly 1.5 cm below.
+        let mut pos = vec![
+            [0.06, 0.0, 0.43],
+            [0.0, 0.06, 0.43],
+            [-0.06, 0.0, 0.43],
+            [0.0, -0.06, 0.43],
+            [0.06, 0.0, 0.415], // 1.5 cm below top ring -> 50% blend
+        ];
+        let mut nrm = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let van_nrm = [
+            ([0.06, 0.0, 0.43], [1.0, 0.0, 0.0]),
+            ([0.0, 0.06, 0.43], [0.0, 1.0, 0.0]),
+            ([-0.06, 0.0, 0.43], [-1.0, 0.0, 0.0]),
+            ([0.0, -0.06, 0.43], [0.0, -1.0, 0.0]),
+        ];
+        let updated = transfer_vanilla_body_neck_normals(&pos, &van_nrm, &[0, 1, 2, 3], [0.0, 0.0], &mut nrm);
+        assert_eq!(updated, 5);
+        assert!(nrm[0][0] > 0.98, "ring vert 0 gets Rockstar +X normal: {:?}", nrm[0]);
+        assert!(nrm[4][0] > 0.7 && nrm[4][2] > 0.15 && nrm[4][2] < 0.7, "1.5cm below blends smoothly (5cm band): {:?}", nrm[4]);
+
+        // 3. 1-ring deep-inward bevel insets >= 8 mm radially inside the 60 mm collar & rises +3 mm.
+        let mut uvs = vec![[0.5, 0.5]; 5];
+        let mut sj = vec![[1u16, 0, 0, 0]; 5];
+        let mut sw = vec![[1.0f32, 0.0, 0.0, 0.0]; 5];
+        // Open top edges: (0,1), (1,2), (2,3), (3,0) shared with apex 4 below.
+        let mut idx = vec![0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let (av, at) = extrude_deep_inward_neck_bevel(
+            &mut pos,
+            &mut nrm,
+            &mut uvs,
+            &mut sj,
+            &mut sw,
+            &mut idx,
+            &[0, 1, 2, 3],
+            [0.0, 0.0],
+        );
+        assert_eq!(av, 4);
+        assert_eq!(at, 8);
+        for bp in &pos[5..] {
+            let r = crate::fallback_raster::sqrt_f32(bp[0] * bp[0] + bp[1] * bp[1]);
+            assert!((r - 0.050).abs() < 1e-4, "bevel inset must be 10mm (r=0.050m): r={r}");
+            assert!((bp[2] - 0.433).abs() < 1e-4, "bevel must rise +3mm: z={}", bp[2]);
+        }
+    }
+
+    #[test]
+    fn close_neck_loop_360_bridges_open_338_deg_retail_neck_and_prevents_trapezius_dimple() {
+        use super::{close_neck_loop_360, snap_neck_ring_with_tuck};
+        // Open 24-edge retail neck loop spanning 338 deg (gap at back center).
+        let n_seg = 24usize;
+        let mut open_edges = alloc::vec::Vec::new();
+        let pt = |k: usize| {
+            let a = (k as f32) * (338.0 / n_seg as f32) * core::f32::consts::PI / 180.0;
+            // Taylor cos/sin via small-step rotation
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let t = a / 64.0;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..64 {
+                let (nc, ns) = (c * dc - s * ds, s * dc + c * ds);
+                c = nc;
+                s = ns;
+            }
+            [0.062 * c, 0.062 * s, 0.425]
+        };
+        for k in 0..n_seg {
+            open_edges.push([pt(k), pt(k + 1)]);
+        }
+        let closed = close_neck_loop_360(&open_edges);
+        assert_eq!(closed.len(), n_seg + 1, "closing chord must be appended");
+
+        // Build a 3-ring sloped VaM neck (ring 2 top open collar: front z=0.440, back z=0.470;
+        // ring 1 interior trapezius 8 mm below: back z=0.462 > avg ring_z 0.455; ring 0 base 6 cm
+        // below so ring 0 is outside NECK_RING_BAND). Ring 1 MUST be blended smoothly (never
+        // skipped by `dz < 0`!) and clamped below the snapped collar!
+        let pseg = 16usize;
+        let mut pos = alloc::vec::Vec::new();
+        for ring_i in 0..3usize {
+            for k in 0..pseg {
+                let a = (k as f32) * core::f32::consts::TAU / pseg as f32;
+                let mut c = 1.0f32;
+                let mut s = 0.0f32;
+                let t = a / 64.0;
+                let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+                for _ in 0..64 {
+                    let (nc, ns) = (c * dc - s * ds, s * dc + c * ds);
+                    c = nc;
+                    s = ns;
+                }
+                let (r, z) = match ring_i {
+                    0 => (0.074, 0.390 + 0.015 * (0.5 + 0.5 * s)),
+                    1 => (0.068, 0.432 + 0.030 * (0.5 + 0.5 * s)),
+                    _ => (0.064, 0.440 + 0.030 * (0.5 + 0.5 * s)),
+                };
+                pos.push([r * c, r * s, z]);
+            }
+        }
+        let mut idx = alloc::vec::Vec::new();
+        for ring_i in 0..2u32 {
+            let base = ring_i * pseg as u32;
+            for k in 0..pseg as u32 {
+                let k1 = (k + 1) % pseg as u32;
+                let (a, b, c, d) = (base + k, base + k1, base + k + pseg as u32, base + k1 + pseg as u32);
+                idx.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let (st, _, _, _) = snap_neck_ring_with_tuck(
+            &mut pos,
+            &idx,
+            &open_edges,
+            [0.0, 0.0],
+            0.419,
+            0.006,
+            0.002,
+        )
+        .expect("snap succeeds");
+        assert_eq!(st.ring, pseg, "all 16 sloped top-ring vertices must be captured in ring_v");
+        assert!(st.blended >= pseg, "ALL 2nd-ring vertices (even those above avg ring_z) must be blended!");
+        for k in pseg..2 * pseg {
+            assert!(
+                pos[k][2] <= 0.431,
+                "2nd-ring vert {k} folded/poked above collar: z={}",
+                pos[k][2]
+            );
+        }
     }
 
     #[test]
@@ -5771,6 +11714,246 @@ mod tests {
         let before = pos2.clone();
         assert!(snap_neck_ring(&mut pos2, &idx, &far, [0.0, 0.0], 0.40).is_err());
         assert_eq!(pos2, before);
+    }
+
+    #[test]
+    fn neck_seam_handles_uv_split_rim_posterior_neck_bone_and_collar_flare() {
+        use super::{pick_neck_loop, retail_neck_loops, snap_neck_ring};
+        // Regression test for Lucia's retail head (`bobinson` log):
+        // - `SKEL_Neck0` sits posteriorly at `[0.0, +0.0276, 0.4191]` (C7 spine),
+        // - Retail head lower neck/collar rim is centered at `[0.0, -0.025]` with radius 0.075m
+        //   (so front reaches y = -0.100, which is 0.128m > old 0.10m NECK_RADIUS from SKEL_Neck0!),
+        // - A vertical UV seam splits the tube along angle 0 (duplicate vertex indices at the same
+        //   3D coordinates), which previously produced bogus count==1 interior seam edges.
+        let axis = [0.0f32, 0.0276];
+        let neck_z = 0.4191f32;
+        let seg = 20usize;
+        let cs = |k: usize| {
+            let a = (k as f32) * core::f32::consts::TAU / seg as f32;
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let n = 64;
+            let t = a / n as f32;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..n {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            (c, s)
+        };
+        // Build retail neck tube with an explicit UV seam duplicate column at k == seg (same 3D pos as k == 0).
+        let cols = seg + 1;
+        let mut retail = alloc::vec::Vec::new();
+        for (r, z) in [(0.075f32, 0.400f32), (0.068, 0.440), (0.064, 0.480)] {
+            for k in 0..cols {
+                let (c, s) = cs(k % seg);
+                retail.push([r * c, -0.025 + r * s, z]);
+            }
+        }
+        let mut rtris = alloc::vec::Vec::new();
+        for row in 0..2u32 {
+            for k in 0..seg as u32 {
+                let a = row * cols as u32 + k;
+                let b = a + 1;
+                let c = (row + 1) * cols as u32 + k;
+                let d = c + 1;
+                rtris.push([a, b, d]);
+                rtris.push([a, d, c]);
+            }
+        }
+        let loops = retail_neck_loops(&retail, &rtris, axis);
+        // Only the 2 true geometric openings (lower rim + upper rim) — zero UV-seam pollution!
+        assert_eq!(loops.len(), 2, "UV seam must be welded out before open-edge extraction");
+        let (lp, zmin, cov) = pick_neck_loop(loops, axis, neck_z).expect("must find Lucia lower neck rim");
+        assert_eq!(lp.len(), seg);
+        assert!(cov > 330.0, "centroid coverage must be ~360 deg, got {cov}");
+        assert!((zmin - 0.400).abs() < 1e-3, "must pick lower rim zmin={zmin}");
+
+        // Pack body neck with its own vertical UV seam down the back and slightly narrower radius.
+        let mut pos = alloc::vec::Vec::new();
+        for z in [0.340f32, 0.375] {
+            for k in 0..cols {
+                let (c, s) = cs(k % seg);
+                pos.push([0.068 * c, -0.020 + 0.068 * s, z]);
+            }
+        }
+        let mut idx = alloc::vec::Vec::new();
+        for k in 0..seg as u32 {
+            let a = k;
+            let b = k + 1;
+            let c = cols as u32 + k;
+            let d = c + 1;
+            idx.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+        let st = snap_neck_ring(&mut pos, &idx, &lp, axis, neck_z).expect("snap onto UV-split rim");
+        assert!(st.residual < 2.0e-3, "residual too large: {}", st.residual);
+        assert!(st.ring >= cols, "both UV seam duplicates on top ring must snap");
+    }
+
+    #[test]
+    fn skel_neck3_resolves_to_nearest_valid_neck_or_head_bone() {
+        use super::{joaat_lower, resolve_glb_joints_direct};
+        let names = alloc::vec![
+            alloc::string::String::from("SKEL_Neck0"),
+            alloc::string::String::from("SKEL_Neck1"),
+            alloc::string::String::from("SKEL_Neck2"),
+            alloc::string::String::from("SKEL_Neck3"),
+            alloc::string::String::from("SKEL_Head"),
+        ];
+        // Lucia skeleton: has Neck0, Neck1, Neck2, Head — NO Neck3!
+        let lucia_bones = [
+            joaat_lower("skel_neck0"),
+            joaat_lower("skel_neck1"),
+            joaat_lower("skel_neck2"),
+            nm::BONE_HEAD,
+        ];
+        let (ids, stats) = resolve_glb_joints_direct(&names, |id| lucia_bones.contains(&id));
+        assert_eq!(ids[3], Some(joaat_lower("skel_neck2")), "SKEL_Neck3 must map to SKEL_Neck2 on Lucia");
+        assert_eq!(stats.unresolved, 0);
+        assert_eq!(stats.direct_hits, 4);
+        assert_eq!(stats.retarget_hits, 1);
+
+        // Minimal NPC skeleton with only Neck0 + Head: Neck1/2/3 all fall back to Neck0 (never pelvis!).
+        let minimal = [joaat_lower("skel_neck0"), nm::BONE_HEAD];
+        let (ids2, stats2) = resolve_glb_joints_direct(&names, |id| minimal.contains(&id));
+        assert_eq!(ids2[1], Some(joaat_lower("skel_neck0")));
+        assert_eq!(ids2[2], Some(joaat_lower("skel_neck0")));
+        assert_eq!(ids2[3], Some(joaat_lower("skel_neck0")));
+        assert_eq!(stats2.unresolved, 0);
+    }
+
+    #[test]
+    fn closed_capped_retail_head_extracts_neck_cross_section_and_tucks_cleanly() {
+        use super::{
+            align_neck_ring_weights, joaat_lower, retail_neck_cross_section_loop,
+            snap_neck_ring_with_tuck,
+        };
+        // Simulate Lucia's closed/capped retail head (`comp[3]`):
+        // - Bottom neck cap at z=0.400 with outer radius 0.062m centered at [0.0, -0.020], PLUS
+        //   interior cap vertices at r=0.0..0.04m (which must NOT pull the extracted ring inward!),
+        // - Neck bone SKEL_Neck0 sits posteriorly at [0.0, +0.0276, 0.4191].
+        let axis = [0.0f32, 0.0276];
+        let neck_z = 0.4191f32;
+        let seg = 48usize;
+        let cs = |k: usize, n_seg: usize| {
+            let a = (k as f32) * core::f32::consts::TAU / n_seg as f32;
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let n = 64;
+            let t = a / n as f32;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..n {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            (c, s)
+        };
+        let mut retail = alloc::vec::Vec::new();
+        // Interior cap center + inner ring (must be ignored in favour of outer rim r=0.062)
+        retail.push([0.0, -0.020, 0.400]);
+        for k in 0..16 {
+            let (c, s) = cs(k, 16);
+            retail.push([0.030 * c, -0.020 + 0.030 * s, 0.400]);
+        }
+        // Outer neck wall rings at z=0.400 and z=0.440
+        for (r, z) in [(0.062f32, 0.400f32), (0.058, 0.440)] {
+            for k in 0..seg {
+                let (c, s) = cs(k, seg);
+                retail.push([r * c, -0.020 + r * s, z]);
+            }
+        }
+        let (lp, zmin, cov) =
+            retail_neck_cross_section_loop(&retail, axis, neck_z).expect("must extract closed-cap neck loop");
+        assert!(lp.len() >= 32, "expected dense outer loop, got {}", lp.len());
+        assert!(cov > 330.0, "expected ~360 deg coverage, got {cov}");
+        assert!((zmin - 0.400).abs() < 2e-3, "zmin={zmin}");
+
+        // Pack body open top neck ring at z=0.375, r=0.066, weighted to Spine5 initially.
+        let pseg = 20usize;
+        let mut pos = alloc::vec::Vec::new();
+        for z in [0.340f32, 0.375] {
+            for k in 0..pseg {
+                let (c, s) = cs(k, pseg);
+                pos.push([0.066 * c, -0.018 + 0.066 * s, z]);
+            }
+        }
+        let mut idx = alloc::vec::Vec::new();
+        for k in 0..pseg as u32 {
+            let k1 = (k + 1) % pseg as u32;
+            let (a, b, c, d) = (k, k1, k + pseg as u32, k1 + pseg as u32);
+            idx.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+        let (st, ring_v, blend_h, disp_v) =
+            snap_neck_ring_with_tuck(&mut pos, &idx, &lp, axis, neck_z, 0.006, 0.002).expect("tucked snap");
+        assert_eq!(st.ring, pseg);
+        assert!(!disp_v.is_empty());
+        // Top ring must land ~6 mm ABOVE z=0.400 (~0.406) and ~2.0 mm INSIDE r=0.062 (~0.060).
+        for k in pseg..2 * pseg {
+            let p = pos[k];
+            let r = crate::fallback_raster::sqrt_f32(p[0] * p[0] + (p[1] + 0.020) * (p[1] + 0.020));
+            assert!((p[2] - 0.406).abs() < 2e-3, "tucked z={}", p[2]);
+            assert!((r - 0.060).abs() < 2.5e-3, "tucked r={r}");
+        }
+        // Verify smooth normal recomputation updates displaced neck verts without touching unrelated ones.
+        let mut nrm = vec![[0.0f32, 0.0, 1.0]; pos.len()];
+        let updated = super::recompute_normals_around_verts(&pos, &idx, &mut nrm, &disp_v);
+        assert_eq!(updated, pos.len());
+        for k in pseg..2 * pseg {
+            // Cylinder normals should point radially outward (not stale [0, 0, 1]).
+            assert!(nrm[k][2].abs() < 0.5, "neck normal should be recomputed radially: {:?}", nrm[k]);
+        }
+
+        // Verify neck-bone weight alignment shifts top-ring Spine5 weights onto SKEL_Neck0.
+        let glb_joints = [[0.0, 0.0, 0.34], [0.0, 0.0276, 0.4191], [0.0, 0.01, 0.47]];
+        let joint_ids = [
+            Some(joaat_lower("skel_spine5")),
+            Some(nm::BONE_NECK0),
+            Some(joaat_lower("skel_neck1")),
+        ];
+        let mut sj = alloc::vec![[0u16, 0, 0, 0]; pos.len()];
+        let mut sw = alloc::vec![[1.0f32, 0.0, 0.0, 0.0]; pos.len()];
+        let aligned = align_neck_ring_weights(
+            &pos,
+            &ring_v,
+            blend_h,
+            axis,
+            &glb_joints,
+            &joint_ids,
+            &mut sj,
+            &mut sw,
+        );
+        assert!(aligned >= pseg);
+        assert_eq!(sj[pseg][0], 1, "top ring primary bone must be SKEL_Neck0");
+        assert!(sw[pseg][0] >= 0.80, "top ring SKEL_Neck0 weight={}", sw[pseg][0]);
+    }
+
+    #[test]
+    fn neck_cross_section_rejects_upper_face_only_mesh() {
+        use super::retail_neck_cross_section_loop;
+        // Reproduces Lucia `c3.g0` (`z=0.518..0.559`, 10+ cm above `neck_z=0.419`):
+        // Because `gz_min (0.518) > neck_z + 0.06 (0.479)`, upper-face vertices must not be fed
+        // into `retail_neck_cross_section_loop`, and even if called directly, vertices above
+        // `neck_z + 0.14` are ignored and `z=0.530` is rejected by `snap_neck_ring`'s max_move.
+        let axis = [0.0f32, 0.0276];
+        let neck_z = 0.4191f32;
+        let mut face_only = alloc::vec::Vec::new();
+        for k in 0..48 {
+            let a = (k as f32) * core::f32::consts::TAU / 48.0;
+            let mut c = 1.0f32;
+            let mut s = 0.0f32;
+            let t = a / 64.0;
+            let (dc, ds) = (1.0 - t * t / 2.0, t - t * t * t / 6.0);
+            for _ in 0..64 {
+                let nc = c * dc - s * ds;
+                s = s * dc + c * ds;
+                c = nc;
+            }
+            face_only.push([0.07 * c, -0.02 + 0.07 * s, 0.57]);
+        }
+        // Above `neck_z + 0.14` -> None!
+        assert!(retail_neck_cross_section_loop(&face_only, axis, neck_z).is_none());
     }
 
     #[test]
@@ -5946,9 +12129,18 @@ mod tests {
 
         // Stream-out invalidates `swap_live` -> immediate RebindNow, then failure backoff engages cleanly.
         assert_eq!(wd.evaluate(true, false, sig_c, 2000), WatchdogDecision::RebindNow);
-        wd.note_failure();
+        wd.note_failure(sig_c, 2000);
         assert_eq!(wd.evaluate(false, false, sig_c, 2100), WatchdogDecision::BackoffWait);
-        assert_eq!(wd.evaluate(false, false, sig_c, 2300), WatchdogDecision::RebindNow);
+        assert_eq!(wd.evaluate(false, false, sig_c, 2600), WatchdogDecision::RebindNow);
+        // After 3 consecutive failures on the SAME outfit `sig_c`, watchdog MUST stop retrying
+        // (prevents 1 FPS infinite install-retry stall!) until the outfit signature changes!
+        wd.note_failure(sig_c, 2600);
+        assert_eq!(wd.evaluate(false, false, sig_c, 4200), WatchdogDecision::RebindNow);
+        wd.note_failure(sig_c, 4200);
+        assert_eq!(wd.evaluate(false, false, sig_c, 999_999), WatchdogDecision::BackoffWait);
+        // Once the outfit changes to `sig_d`, watchdog resumes cleanly!
+        let sig_d = 0x5678_9ABC_DEF0_1234u64;
+        assert_eq!(wd.evaluate(false, false, sig_d, 999_999), WatchdogDecision::RebindNow);
     }
 
     #[test]
@@ -6296,5 +12488,218 @@ mod tests {
         recompute_smooth_normals_welded(&pos, &idx, &mut nrm);
         assert!(nrm[0][0].abs() < 1e-4 && nrm[0][2] > 0.99);
         assert!(nrm[3][0].abs() < 1e-4 && nrm[3][2] > 0.99);
+    }
+
+    #[test]
+    fn feather_neck_collar_smooths_rim_and_bleeds_dark_gutter() {
+        // Minimal 1.45 m tall Y-up open neck cylinder (6-sided, 3 rings: feet y=0.0, lower neck
+        // y=1.41, top open neck rim y=1.45) mapped into UV region u=[0.25..0.50], v=[0.25..0.50]
+        // on a 64x64 texture surrounded by a black [0,0,0,255] outside-island gutter.
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        let rings = [0.0f32, 1.41, 1.45];
+        let v_coords = [0.50f32, 0.35, 0.25];
+        let segs = 6usize;
+        for (ri, (&y, &vc)) in rings.iter().zip(v_coords.iter()).enumerate() {
+            for s in 0..=segs {
+                let a = (s as f32 / segs as f32) * core::f32::consts::TAU;
+                let r = if ri == 0 { 0.12 } else { 0.055 };
+                positions.push([r * a.cos(), y, r * a.sin()]);
+                uvs.push([0.25 + 0.25 * (s as f32 / segs as f32), vc]);
+            }
+        }
+        let stride = segs + 1;
+        for ri in 0..2 {
+            for s in 0..segs {
+                let a = (ri * stride + s) as u32;
+                let b = a + 1;
+                let c = ((ri + 1) * stride + s) as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let asset = GlbAsset {
+            positions,
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs,
+            colors: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices,
+            triangle_materials: Vec::new(),
+            joint_names: Vec::new(),
+            joint_parents: Vec::new(),
+            vrm_humanoid_bones: Vec::new(),
+            inverse_bind_matrices: Vec::new(),
+            materials: Vec::new(),
+            coord_system: viper::glb::CoordSystem::GltfYUp,
+        };
+        let (w, h) = (64usize, 64usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for py in 0..h {
+            for px in 0..w {
+                let off = (py * w + px) * 4;
+                if (16..=32).contains(&px) && (16..=32).contains(&py) {
+                    rgba[off..off + 4].copy_from_slice(&[200, 150, 120, 255]);
+                } else {
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w as u32, h as u32, &mut rgba);
+        assert!(feathered > 0 && bled > 0, "feathered={feathered} bled={bled}");
+        // 1 px above the top rim UV edge (py=15, px=24) must be bled with skin color instead of black!
+        let gutter_off = (15 * w + 24) * 4;
+        assert!(rgba[gutter_off] > 150, "gutter R={}", rgba[gutter_off]);
+
+        // Verify spec/roughness feathering blends collar rim smoothly toward collar average
+        // and normal feathering blends collar rim smoothly toward neutral [128, 128, 255].
+        let mut spec = vec![0u8; w * h * 4];
+        let mut nrm = vec![0u8; w * h * 4];
+        for py in 0..h {
+            for px in 0..w {
+                let off = (py * w + px) * 4;
+                if (16..=32).contains(&px) && (16..=32).contains(&py) {
+                    spec[off..off + 4].copy_from_slice(&[if py < 20 { 220 } else { 60 }, 180, 200, 255]);
+                    nrm[off..off + 4].copy_from_slice(&[60, 210, 200, 255]);
+                } else {
+                    spec[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    nrm[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let (sf, sb) = feather_neck_collar_spec_uv(&asset, w as u32, h as u32, &mut spec);
+        let (nf, nb) = feather_neck_collar_normal_uv(&asset, w as u32, h as u32, &mut nrm);
+        assert!(sf > 0 && sb > 0, "spec feathered={sf} bled={sb}");
+        assert!(nf > 0 && nb > 0, "normal feathered={nf} bled={nb}");
+        let rim_off = (16 * w + 24) * 4;
+        assert!((nrm[rim_off] as i32 - 128).abs() < 25, "normal R={}", nrm[rim_off]);
+        assert!((nrm[rim_off + 1] as i32 - 128).abs() < 25, "normal G={}", nrm[rim_off + 1]);
+        assert!(nrm[rim_off + 2] > 235, "normal B={}", nrm[rim_off + 2]);
+    }
+
+    #[test]
+    fn fast_cache_build_key_survives_comp_index_shift_and_invalidates_on_mode_or_host_change() {
+        let host_a = HostBuildSig {
+            stock_pal_hash: fnv1a_u32s(&[1, 2, 3, 4]),
+            room_vb: 400_000,
+            room_md: 80_000,
+            vdecl_hash: 0x1234_5678,
+            st20: 4,
+            has_skin: true,
+            has_diff: true,
+            has_cloth: false,
+            pal_writable: true,
+        };
+        let host_b = HostBuildSig {
+            stock_pal_hash: fnv1a_u32s(&[5, 6, 7]),
+            room_vb: 250_000,
+            room_md: 50_000,
+            vdecl_hash: 0x9abc_def0,
+            st20: 4,
+            has_skin: true,
+            has_diff: true,
+            has_cloth: false,
+            pal_writable: true,
+        };
+        let key_before_hair = BodyPackBuildKey {
+            mode: PackMode::Hybrid,
+            skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
+            model_key: 0x6b13b6b43f959856,
+            can_clone_drawable: true,
+            wear_vanilla_clothing: true,
+            clothing_sig: 0xdead_beef,
+            genital_rig_enabled: false,
+            host_sigs: vec![host_a.clone(), host_b.clone()],
+        };
+        // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
+        let key_after_hair = BodyPackBuildKey {
+            mode: PackMode::Hybrid,
+            skin_mode: crate::vanilla_skin::SkinMode::VanillaHybrid,
+            model_key: 0x6b13b6b43f959856,
+            can_clone_drawable: true,
+            wear_vanilla_clothing: true,
+            clothing_sig: 0xdead_beef,
+            genital_rig_enabled: false,
+            host_sigs: vec![host_a.clone(), host_b.clone()],
+        };
+        assert_eq!(key_before_hair, key_after_hair);
+
+        // Changing vanilla clothing must invalidate the cache so body tucking updates cleanly:
+        let mut key_new_shirt = key_before_hair.clone();
+        key_new_shirt.clothing_sig = 0x1122_3344;
+        assert_ne!(key_before_hair, key_new_shirt);
+
+        // Verify compute_keep_indices_with_clothing keeps head + hosts + garments, hides unused skin:
+        let roles = [
+            (2, ComponentRole::HeadOrHair),
+            (4, ComponentRole::Body), // host
+            (5, ComponentRole::Body), // host
+            (6, ComponentRole::Body), // host
+            (8, ComponentRole::Body), // unused vanilla skin -> MUST STAY HIDDEN!
+            (11, ComponentRole::Body), // vanilla shirt (!has_skin) -> MUST STAY VISIBLE!
+            (12, ComponentRole::Body), // vanilla pants (!has_skin) -> MUST STAY VISIBLE!
+        ];
+        let keep = compute_keep_indices_with_clothing(&roles, &[4, 5, 6], &[11, 12], PackMode::Hybrid);
+        assert_eq!(keep, vec![2, 4, 5, 6, 11, 12]);
+
+        // Switching skin mode or host palette must invalidate the cache:
+        let mut key_vam = key_before_hair.clone();
+        key_vam.skin_mode = crate::vanilla_skin::SkinMode::Vam;
+        assert_ne!(key_before_hair, key_vam);
+
+        let mut key_new_pal = key_before_hair.clone();
+        key_new_pal.host_sigs[0].stock_pal_hash = fnv1a_u32s(&[1, 2, 3, 99]);
+        assert_ne!(key_before_hair, key_new_pal);
+    }
+
+    #[test]
+    fn saved_body_packs_queue_snapshot_and_clear_roundtrip() {
+        let mut mgr = BodyPackManager::new();
+        assert!(mgr.snapshot_persistent().is_empty());
+        assert!(!mgr.has_pending_startup());
+
+        let saved = SavedBodyPacks {
+            player: None,
+            lucia: Some(String::from("lucia")),
+            jason: Some(String::from("jason_pack")),
+            skin_mode: Some(crate::vanilla_skin::SkinMode::VanillaHybrid),
+            wear_vanilla_clothing: Some(true),
+            full_mode: Some(true),
+        };
+        assert_eq!(saved.summary(), "lucia=lucia, jason=jason_pack");
+        assert_eq!(
+            SavedBodyPacks::parse_skin_mode(SavedBodyPacks::format_skin_mode(
+                crate::vanilla_skin::SkinMode::VanillaHybrid
+            )),
+            Some(crate::vanilla_skin::SkinMode::VanillaHybrid)
+        );
+        assert_eq!(
+            SavedBodyPacks::parse_skin_mode(SavedBodyPacks::format_skin_mode(
+                crate::vanilla_skin::SkinMode::Vam
+            )),
+            Some(crate::vanilla_skin::SkinMode::Vam)
+        );
+
+        mgr.queue_startup_restore(saved.clone());
+        assert!(mgr.has_pending_startup());
+        assert!(mgr.full_mode);
+        let snap = mgr.snapshot_persistent();
+        assert_eq!(snap.lucia.as_deref(), Some("lucia"));
+        assert_eq!(snap.jason.as_deref(), Some("jason_pack"));
+        assert_eq!(snap.player, None);
+
+        // Clearing one slot removes only that slot from pending_startup!
+        mgr.clear_slot(TargetSlot::Jason);
+        let snap2 = mgr.snapshot_persistent();
+        assert_eq!(snap2.lucia.as_deref(), Some("lucia"));
+        assert_eq!(snap2.jason, None);
+
+        // Clearing all cancels every pending startup restore cleanly.
+        mgr.clear_all();
+        assert!(!mgr.has_pending_startup());
+        assert!(mgr.snapshot_persistent().is_empty());
     }
 }

@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.4.3-beta.3
+
+- **Fixed: a dark, grainy piece (a leg) on the custom model after a long gun has been on the back (reported by CrAcKy on beta.2) (`src/avatar_swap.rs`).** The holster rebuilds the outfit and gives the pieces carrying the model (and the lender piece) new shader groups. MR's draw-time table, which makes those pieces draw with the lender's skin shader, was keyed on the old groups, so after the rebuild the pieces drew with their own new garment shader (a jeans piece showed its fabric). The table is now rebuilt from the live pieces when their groups change (logged: "got new shader groups ... draw table updated").
+- **Changed: re-binding the textures after an outfit rebuild no longer checks every pointer through the system** (beta.2 on VODKA: about 1 s per holster); the groups come from the live tables.
+- **Changed: `strip_tattoos` (still a test switch, off by default) also empties the material's three texture references while a custom-model piece's material is set up** (`src/ped_tex.rs`). On beta.2 it removed all tattoos except the parachute on the arm and the bird on the belly, which sit on the body piece whose material the model borrows; those come through the per-piece material's texture references (`*(dh + 0x5C0) + comp * 0x80 + 0x30/0x38/0x40`, the material constant buffer's texture indices).
+
+## v0.4.3-beta.2
+
+- **Added (test switch, off by default): `strip_tattoos`** in `mods/viper_model_replacement.toml` under `[mod]` (`src/ped_tex.rs`). Jason's tattoos showed on custom models as dark patches (reported by CrAcKy). GTA VI has no `CLEAR_PED_DECORATIONS`, and every texture slot of the pieces' skin shader already holds MR's own textures, so the tattoos come in another way. With the switch on, while a piece carrying a custom model (or body pack) draws, MR binds the game's empty default for the per-ped buffer the game's material setup takes from the draw handler (global `0x2737F80B`, `dh + 0x880`), the strongest candidate. It is live: change the file while playing and compare. Kept off until a tester confirms it removes the tattoos and nothing else.
+
+## v0.4.3-beta.1
+
+- **Fixed (likely): holes in the custom model (belly, hips) once a long gun has been on the back (reported by CrAcKy with screenshots: fine with the gun in hand the first time, broken after the first holster) (`src/avatar_swap.rs`).** Holstering makes the game rebuild the outfit, and the rebuild rewrites the material state (`RD_META_ARRAY`) of the pieces carrying the custom model back to their garments' own (with the garment's body cutouts and draw-skip bits). MR set those entries once at install only. Now it keeps them every frame (plain reads, a write only when the game changed them): the lender's install-time material words on every host, draw-skip bits clear, LOD 0 visible. Seen on our test: "the game reset the material state of 4 piece(s) ... set back" at every holster. Also logs when the lender piece's material block changes (diagnostic).
+- **Fixed: about 4 ms of MR work every frame with a custom model under VODKA (CrAcKy's beta.37 log: MR frame total 5.4 ms, of which only 0.3 ms in the texture upkeep) (`src/lib.rs`).** The launch gate asked the framework every frame whether the player has outfit pieces, which walks every component with checked reads (about 60 system calls a frame). The answer is only needed until the gate opens; afterwards it is no longer asked.
+- **Changed: the full (checked) skin-table re-check runs every 10 s instead of every 2 s** while the tables keep the same pointers (a pointer change still re-checks at once).
+- **Added: MR's frame cost by phase in the perf line** (`top phases ...`: the three costliest steps of the frame callback over the last 10 s).
+
 ## v0.4.2
 
 Stable release of the 0.4.2 betas (beta.1 to beta.38; the code is beta.38's). Thanks to bobinson, CrAcKy and Anna (Draythianna) for testing every round.

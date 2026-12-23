@@ -118,7 +118,7 @@ pub(crate) fn texture_slot_dump(sg: usize, hash: u32) -> Option<(usize, String)>
         }
         let Some(slot) = viper::native_mesh::shader_var_slot(sh, hash, 0) else { continue };
         let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
-        let tex = viper::native_mesh::instance_get_texture_view(data, slot);
+        let tex = crate::sga_flush::safe_instance_get_texture_view(data, slot).unwrap_or(0);
         if !readable(tex, 0x60) {
             continue;
         }
